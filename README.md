@@ -19,7 +19,7 @@ Windows 版（C# / .NET 10 WinForms）与 macOS 版（SwiftUI）功能与中文�
 - [双平台对照](#双平台对照)
 - [仓库结构](#仓库结构)
 - [快速开始](#快速开始)
-- [五个页面](#五个页面)
+- [七个页面](#七个页面)
 - [从源码构建](#从源码构建)
 - [实现细节与已知坑](#实现细节与已知坑)
 - [常见问题](#常见问题)
@@ -38,7 +38,7 @@ Windows 版（C# / .NET 10 WinForms）与 macOS 版（SwiftUI）功能与中文�
 5. `revwatch.sh` 用 `ssh -R` 把车机 `127.0.0.1:2222` 反向映射到电脑的 `127.0.0.1:2200`
 6. 电脑 `ssh -i id_tesla -p 2200 root@127.0.0.1` → 车机 root shell
 
-隧道建立后，图形界面提供**配置开关表**（读车机 `ldvs` 配置、改值、回读校验）、**自定义命令**、**文件管理**（浏览 / 编辑 / 上传 / 下载，保存前自动 `.bak`）、**AI 帮改**（用你自己的 OpenAI 兼容中转，让 AI 从内置候选里挑要改的项）、**车机补丁**（哨兵回放 / 库补丁组 / SR 显示增强）。
+隧道建立后，图形界面提供**配置开关表**（读车机 `ldvs` 配置、改值、回读校验）、**自定义命令**、**文件管理**（浏览 / 编辑 / 上传 / 下载，保存前自动 `.bak`）、**AI 帮改**（用你自己的 OpenAI 兼容中转，让 AI 从内置候选里挑要改的项）、**车机补丁**（哨兵回放 / 库补丁组 / SR 显示增强）、**车辆模型 / 全屏 UI**（集成 MCU2-Model-Manager，安装/启动/注册/全屏开关）。
 
 ---
 
@@ -76,7 +76,7 @@ Windows 版（C# / .NET 10 WinForms）与 macOS 版（SwiftUI）功能与中文�
 | 防火墙 | `netsh advfirewall` | 首次监听系统弹窗「允许来电连接」 |
 | 业务脚本 | `agent_server.py` / `rev_ssh_server.py` / `fixip.template.sh` / `a.sh` / 密钥 —— **与原版逐字节一致** | 同上，同一份文件 |
 | 卡密验证 | 原版 `trs-activate.pages.dev` + 绑机 —— **已移除** | 同，已移除 |
-| 启动页调试 | 环境变量 `TRS_PAGE=1..5` | 环境变量 `ROOTSSH_PAGE=home/config/cmd/files/ai` |
+| 启动页调试 | 环境变量 `TRS_PAGE=1..7` | 环境变量 `ROOTSSH_PAGE=home/config/cmd/files/ai/mcu/model` |
 | 崩溃日志 | `%APPDATA%\TeslaRootSSH\crash.log` | `~/Library/Application Support/TeslaRootSSH/` |
 
 `car_config.py` 是唯一有平台差异的业务脚本：Windows 分支把备份写到 `%APPDATA%\TeslaRootSSH\backups` 并强制 stdout 为 UTF-8（见[已知坑](#实现细节与已知坑)）。
@@ -88,7 +88,7 @@ Windows 版（C# / .NET 10 WinForms）与 macOS 版（SwiftUI）功能与中文�
 ```
 tesla-rootssh/
 ├── win/                      Windows 版（.NET 10 WinForms）
-│   ├── *.cs                  界面 + 业务（Page*.cs 对应五个页签）
+│   ├── *.cs                  界面 + 业务（Page*.cs 对应七个页签）
 │   ├── TeslaRootSSH.csproj
 │   ├── app.manifest
 │   ├── catalog.tsv           车机配置项候选表（320 项）
@@ -96,8 +96,10 @@ tesla-rootssh/
 │       ├── agent_server.py   HTTP :8000
 │       ├── rev_ssh_server.py 反向 SSH :2222
 │       ├── car_config.py     配置读写 / dump / export
+│       ├── model_manager.py  MCU2-Model-Manager 安装/启停/全屏 UI
 │       ├── fixip.template.sh 车机脚本模板
 │       ├── a.sh              车机常驻 agent（可选）
+│       ├── mcu2/             随包分发的 MCU2-Model-Manager v0.2.0 + mcu2ctl
 │       └── ssh/              密钥对
 ├── mac/                      macOS 版（SwiftUI）
 │   ├── app/RootSSH/main.swift
@@ -109,6 +111,8 @@ tesla-rootssh/
 │   ├── netinfo.py            探测本机私有 IP / MAC
 │   ├── make_fixip.py         用本机 IP 填 fixip.template.sh
 │   ├── connect.sh            连车机 root shell
+│   ├── model_manager.py      ⑦ 车辆模型 / 全屏 UI 后端
+│   ├── mcu2/                 上游 Release 包 + 静态全屏辅助程序
 │   └── ssh/
 ├── docs/
 │   └── 安卓移植可行性.md       Android 端移植可行性调研（含 libaums / MINA SSHD 源码核对）
@@ -159,7 +163,7 @@ sudo .venv/bin/python make_usb.py --device /dev/rdiskN --yes --ips "192.168.x.y"
 
 ---
 
-## 五个页面
+## 七个页面
 
 | 页签 | 作用 |
 |---|---|
@@ -169,8 +173,18 @@ sudo .venv/bin/python make_usb.py --device /dev/rdiskN --yes --ips "192.168.x.y"
 | **④ 文件管理** | `ls -la` 浏览、编辑保存（自动生成 `.bak`）、还原 `.bak`、上传 / 下载（scp 走 :2200） |
 | **⑤ AI 帮改** | 填你自己的 OpenAI 兼容中转地址 / Key / 模型；AI **只从内置候选里选**可改项，写入仍走车机 `sdv` 并回读校验 |
 | **⑥ 车机补丁** | 三类补丁，都是「改组 / 原版二进制 → bind-mount 覆盖 → 重启服务」，不改 `/usr` 原件，车机重启后失效需重跑。**A 哨兵回放**：patch `QtCarServer` 四处字节（含 `hasWebcamFeature→true`）+ `libQtCarGUI` 三处字节绕过 CN 判断与 premium 门控（GUI 那份不做守卫的话 `DashCamManager::remoteFeaturesChanged()` 会 `clearSentinel` 把标志文件删掉 → 标志文件变灰、App 看不了远程视频），建远程录像标志文件，并做**实时哨兵**（`hermes-livestream` 去 factory 门控 + `GUI_mobileCameraAccessEnabled=true`）；**B 库补丁组**：`vent`（副驾出风 / 欢迎动画）、`theater`（剧场 / 全挡视频 / 挡内全屏 / Boombox）、`drivemodes`（加速模式 / 牵引力 / TLSSC / 自动换挡 / AP 限速 / USS 十区）、`otahide`（关闭 OTA / 屏蔽更新弹窗）、`summon`（智能召唤 1000m / 配置变化不重启）、`fsd`（FSD 控制权 / 全能力放开 24 处）、`noelon`（17 个服务桩 + odin 远程执行面封堵）；**C SR 显示增强**：`libApVizGodot` 18 处 dd 补丁 + 注入 lane_smooth 代码页 + `ap_visualization.zip` shader / 配色改写 |
+| **⑦ 车辆模型 / 全屏** | 集成 **MCU2-Model-Manager v0.2.0**（仅 Model 3 Intel MCU2，已验证中国区 2026.26.200.11 / 2025.45.32.1）。安装/更新随包的上游 Release、启动/停止车辆模型进程、注册应用栏图标、恢复原厂 3D 模型；**全屏 UI** 通过 `mcu2ctl` 按 `libQtCarGUI` 符号与代码特征定位后修改 `QtCar` 运行态开关（不写文件、不重启 QtCar）；`2026.26` 自动展开，`2025.45` 需手拖左侧栏。模型浏览、下载、360° 预览、切换和自定义 GitHub/GitLab 订阅仍在车机「车辆模型」App 内操作 |
 
 `catalog.tsv` 格式：`键名 \t 类型 \t 模块 \t 中文说明 \t 默认值 \t ...`（320 项，可自行扩充）。
+
+### ⑦ 车辆模型 / 全屏 UI 使用说明
+
+- 仅支持 **Tesla Model 3 · Intel MCU2（Atom A3950）**；AMD 车机、其他车型/固件不适用。需要先完成 ① 页 U 盘 Root 并保持 SSH 隧道连通。
+- 首次顺序：**安装 / 更新 v0.2.0 → 启动应用 → 注册到应用栏**。`register.sh` 会重启 QtCar，中控屏黑约 10 秒，必须驻车 P 挡操作；之后在车机应用栏打开「车辆模型」，模型下载/预览/切换/自定义仓库都在该 App 内完成。
+- 全屏开关会先暂停车辆模型进程（若正在运行），运行 `mcu2ctl fullscreen on/off` 并同步 `state.json`，再恢复该进程。`mcu2ctl` 是随包分发的静态 x86-64 Linux 程序，源码与测试在 `assets/mcu2/mcu2ctl-src/`；按符号名和机器码特征识别 2026.26 / 2025.45 两种全屏开关，不支持其他版本时不写入并提示。
+- 模型切换与“恢复原厂模型”由上游 App / `mcu2ctl` 使用 `mount --bind` 覆盖 `/usr/tesla/UI/assets/ap_visualization.zip` 并重启 `apviz`；不改写 `/usr` 原件，车机重启后恢复原厂。异常时上游 App 自动回退；模型包可能带 Godot 脚本，只订阅可信仓库。
+- 车机重启后 Root 隧道、车辆模型进程和应用栏图标都会复位；重新 Root 后在本页依次点「启动应用」「注册到应用栏」。已下载模型、订阅仓库和设置保留。切全屏前会短暂重启车辆模型进程，是正常行为。
+- 随包资产的来源、版本、SHA-256 和 GPL-3.0 许可见 `assets/mcu2/` 与 `mac/mcu2/LICENSE-MCU2-Model-Manager.txt`；上游项目：<https://github.com/DooperJ/MCU2-Model-Manager>。
 
 ---
 
