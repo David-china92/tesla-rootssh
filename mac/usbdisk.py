@@ -1034,13 +1034,67 @@ def _classify_backup_record(info, header, data):
     return 'same', ''
 
 
+_LEGACY_MAGIC_FORMATS = (
+    (BACKUP_MAGIC_V2, BACKUP_FORMAT_V2),
+    (BACKUP_MAGIC_V3, BACKUP_FORMAT_V3),
+    (BACKUP_MAGIC_V4, BACKUP_FORMAT_V4),
+    (BACKUP_MAGIC_V5, BACKUP_FORMAT_V5),
+)
+_STRUCTURED_BACKUP_MARKERS = (
+    b'"format"', b'trs-bak-', b'"header_sha256"', b'"identity_key"',
+    b'"media_id"', b'"data_len"', b'"layout_sha256"', b'"sha256"',
+)
+
+
+def _legacy_backup_valid(raw: bytes) -> bool:
+    """旧魔数必须与可解析头里的 format 相符且具备基本完整结构（字段/长度/摘要）。
+    魔数与头矛盾、残缺、JSON 不可解析或摘要不符均不算旧件。"""
+    for magic, fmt in _LEGACY_MAGIC_FORMATS:
+        if not raw.startswith(magic):
+            continue
+        rest = raw[len(magic):]
+        nl = rest.find(b'\n')
+        if nl <= 0:
+            return False
+        try:
+            header = json.loads(rest[:nl].decode('utf-8'))
+        except Exception:
+            return False
+        if not isinstance(header, dict) or header.get('format') != fmt:
+            return False
+        if not isinstance(header.get('media_id'), str) or not header['media_id']:
+            return False
+        if not isinstance(header.get('sha256'), str) or not _is_hex64(header['sha256']):
+            return False
+        bps = header.get('bps')
+        dl = header.get('data_len')
+        total = header.get('total_bytes')
+        lba = header.get('lba')
+        ins = header.get('in_sector')
+        so = header.get('sector_offset')
+        if not all(_is_int(v) for v in (bps, dl, total, lba, ins, so)):
+            return False
+        if bps < 512 or bps > 65536 or (bps & (bps - 1)) != 0:
+            return False
+        if dl != bps or total <= 0 or lba < 0 or so < 0 or ins < 0 or ins + 512 > bps:
+            return False
+        data = rest[nl + 1:]
+        if len(data) != dl:
+            return False
+        return _sha256_hex(data) == header['sha256'].lower()
+    return False
+
+
 def _is_legacy_or_bare_backup(raw: bytes) -> bool:
-    """仅识别旧版 v2-v5 魔数，或符合历史整块长度（512..65536 的 2 的幂）且无 TRSBAK 痕迹的裸件；
-    其它未知/残缺/魔数矛盾均不当作旧件（归 uncertain）。"""
-    if raw.startswith((BACKUP_MAGIC_V2, BACKUP_MAGIC_V3, BACKUP_MAGIC_V4, BACKUP_MAGIC_V5)):
+    """仅旧魔数与可解析格式相符且结构完整时才算旧件；符合历史整块长度（512..65536 的
+    2 的幂）且无明确结构化备份痕迹的才归裸件；矛盾/残缺/损坏一律不当作旧件（归 uncertain）。"""
+    if _legacy_backup_valid(raw):
         return True
     if raw.startswith(b'TRSBAK'):
         return False
+    for marker in _STRUCTURED_BACKUP_MARKERS:
+        if marker in raw:
+            return False
     n = len(raw)
     return 512 <= n <= 65536 and (n & (n - 1)) == 0
 
@@ -1197,8 +1251,43 @@ def backup_usage(info: dict, layout_sha: str = None, deferred_ok: bool = False):
                 legacy_files=legacy_files)
 
 
+def _rename_noreplace(src: str, dst: str):
+    """同目录原子且拒绝覆盖的移动：目标已存在抛 FileExistsError；失败不产生半成品。"""
+    import ctypes
+    try:
+        libc = ctypes.CDLL(None, use_errno=True)
+    except Exception as e:
+        raise OSError(errno.ENOTSUP, '无法加载 C 运行库：%s' % _err_text(e))
+    src_b = os.fsencode(src)
+    dst_b = os.fsencode(dst)
+    ctypes.set_errno(0)
+    if sys.platform == 'darwin':
+        fn = getattr(libc, 'renamex_np', None)
+        if fn is None:
+            raise OSError(errno.ENOTSUP, '当前 macOS 缺少 renamex_np，无法原子无覆盖归档')
+        fn.argtypes = [ctypes.c_char_p, ctypes.c_char_p, ctypes.c_uint]
+        fn.restype = ctypes.c_int
+        rc = fn(src_b, dst_b, 0x00000004)  # RENAME_EXCL
+    elif sys.platform.startswith('linux'):
+        fn = getattr(libc, 'renameat2', None)
+        if fn is None:
+            raise OSError(errno.ENOTSUP, '当前 Linux 缺少 renameat2，无法原子无覆盖归档')
+        fn.argtypes = [ctypes.c_int, ctypes.c_char_p, ctypes.c_int,
+                       ctypes.c_char_p, ctypes.c_uint]
+        fn.restype = ctypes.c_int
+        rc = fn(-100, src_b, -100, dst_b, 1)  # AT_FDCWD, RENAME_NOREPLACE
+    else:
+        raise OSError(errno.ENOTSUP, '当前系统不支持同目录原子无覆盖移动归档')
+    if rc == 0:
+        return
+    err = ctypes.get_errno()
+    if err == errno.EEXIST:
+        raise FileExistsError(err, os.strerror(err), src, None, dst)
+    raise OSError(err, os.strerror(err), src, None, dst)
+
+
 def _archive_backup_old(path: str) -> str:
-    """原子无覆盖归档到 .old/.old.N：用硬链接创建新名（已存在则下一编号），再删原路径。"""
+    """同目录原子且拒绝覆盖地移动到 .old/.old.N（冲突递增编号），不再 link 后 unlink 产生丢件窗口。"""
     os.chmod(path, 0o600)
     if (os.stat(path).st_mode & 0o777) != 0o600:
         raise OSError('无法限制待归档备份权限为仅属主可读写')
@@ -1206,23 +1295,14 @@ def _archive_backup_old(path: str) -> str:
     while True:
         candidate = path + '.old' + ('' if n == 0 else '.%d' % n)
         try:
-            os.link(path, candidate)
-            break
+            _rename_noreplace(path, candidate)
+            return candidate
         except FileExistsError:
             n += 1
             if n > 10000:
                 raise OSError('无法生成不重名的归档文件名')
         except OSError as e:
-            raise OSError('创建归档链接失败（%s）：%s' % (candidate, _err_text(e)))
-    try:
-        os.unlink(path)
-    except OSError as e:
-        try:
-            os.unlink(candidate)
-        except OSError:
-            pass
-        raise OSError('归档后移除原活动路径失败（%s）：%s' % (path, _err_text(e)))
-    return candidate
+            raise OSError('原子移动归档失败（%s）：%s' % (candidate, _err_text(e)))
 
 
 def save_backup(data, info, lba, in_sector, sector_offset, device,
@@ -2315,6 +2395,17 @@ def _write_locked(dev: str, info: dict, cmd: bytes, allow_dedicated: bool, expec
             try:
                 archived_path = _archive_backup_old(existing_path)
             except Exception as ae:
+                orig_ok = False
+                try:
+                    with open(existing_path, 'rb') as ef:
+                        orig_ok = (ef.read() == prev_backup_bytes)
+                except Exception:
+                    orig_ok = False
+                if not orig_ok:
+                    keep_new_backup = True
+                    raise IOError('归档旧原始备份失败，且无法确认原备份仍在（%s，未修改原盘）：%s；'
+                                  '已保留本次可用新备份 %s，请人工核对'
+                                  % (existing_path, _err_text(ae), backup_path))
                 raise IOError('归档旧原始备份失败，已中止写入（未修改原盘）：%s' % ae)
             try:
                 with open(archived_path, 'rb') as af:
@@ -2555,14 +2646,39 @@ def restore_auto(dev: str, expect: dict = None, bak_path: str = None):
             sector_off, in_sector, lba = _payload_offset(int(info['total_bytes']), bps)
             validate_backup_for_disk(header, data, info, lba, in_sector, sector_off)
             path = bak_path
+            legacy_files = []
+            try:
+                sc = _scan_backup_records(info)
+                legacy_files = [p for p, _ in sc.get('legacy_files', [])]
+            except Exception:
+                legacy_files = []
         else:
             path, header, data = find_backup_for_disk(dev, info)
-        legacy_files = []
-        try:
-            sc = _scan_backup_records(info)
-            legacy_files = [p for p, _ in sc.get('legacy_files', [])]
-        except Exception:
-            legacy_files = []
+            # 自动模式以最终扫描为准：扫描错误、不确定项、多份候选或已选原件变化都必须停写
+            try:
+                final_scan = _scan_backup_records(info)
+            except Exception as fe:
+                raise ValueError('恢复前复核备份目录失败（%s）；已停止恢复，请人工核对'
+                                 % _err_text(fe))
+            if final_scan['scan_error']:
+                raise ValueError('恢复前复核备份目录失败（%s）；已停止恢复，请人工核对'
+                                 % final_scan['scan_error'])
+            if final_scan['uncertain']:
+                detail = '；'.join('%s：%s' % (os.path.basename(p), r)
+                                  for p, r in final_scan['uncertain'][:5])
+                raise ValueError('恢复前复核发现无法核实/损坏的候选（%s）；已停止恢复，请人工核对'
+                                 % detail)
+            if len(final_scan['same']) != 1:
+                raise ValueError('恢复前复核发现该盘原始备份数量已变化（%d 份，首次选定 %s）；'
+                                 '无法确认唯一性，已停止恢复，请人工核对'
+                                 % (len(final_scan['same']), os.path.basename(path)))
+            cur_path, cur_header, cur_data, _cur_raw = final_scan['same'][0]
+            if (os.path.abspath(cur_path) != os.path.abspath(path)
+                    or cur_header != header or cur_data != data):
+                raise ValueError('恢复前复核发现已选原始备份与首次扫描不一致（首次 %s，当前 %s）；'
+                                 '已停止恢复，请人工核对'
+                                 % (os.path.basename(path), os.path.basename(cur_path)))
+            legacy_files = [p for p, _ in final_scan['legacy_files']]
         r = _restore_locked(dev, info, header, data, expect)
         r['backup'] = path
         r['legacy_backup_files'] = legacy_files

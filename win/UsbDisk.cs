@@ -955,15 +955,64 @@ public static class UsbDisk
         return raw.Length >= magic.Length && raw.AsSpan(0, magic.Length).SequenceEqual(magic);
     }
 
+    private static bool LegacyBackupValid(byte[] raw, string magic, string fmt)
+    {
+        if (!HasMagic(raw, magic)) return false;
+        int nl = Array.IndexOf(raw, (byte)'\n', magic.Length);
+        if (nl <= magic.Length) return false;
+        string json;
+        try { json = Encoding.UTF8.GetString(raw, magic.Length, nl - magic.Length); }
+        catch { return false; }
+        try
+        {
+            using var doc = JsonDocument.Parse(json);
+            var r = doc.RootElement;
+            if (r.ValueKind != JsonValueKind.Object) return false;
+            if (!TryGetStr(r, "format", out var f) || f != fmt) return false;
+            if (!TryGetStr(r, "media_id", out var mid) || mid.Length == 0) return false;
+            if (!TryGetStr(r, "sha256", out var sha) || !IsHex(sha, 64)) return false;
+            if (!TryGetLong(r, "bps", out var bps) || bps < 512 || bps > 65536
+                || (bps & (bps - 1)) != 0) return false;
+            if (!TryGetLong(r, "data_len", out var dl) || dl != bps) return false;
+            if (!TryGetLong(r, "total_bytes", out var total) || total <= 0) return false;
+            if (!TryGetLong(r, "lba", out var lba) || lba < 0) return false;
+            if (!TryGetLong(r, "in_sector", out var ins) || ins < 0 || ins + PayloadLen > bps)
+                return false;
+            if (!TryGetLong(r, "sector_offset", out var so) || so < 0) return false;
+            int dataOff = nl + 1;
+            int dlen = raw.Length - dataOff;
+            if (dlen != dl) return false;
+            var data = new byte[dlen];
+            Array.Copy(raw, dataOff, data, 0, dlen);
+            return string.Equals(sha, Sha256Hex(data), StringComparison.OrdinalIgnoreCase);
+        }
+        catch { return false; }
+    }
+
+    private static bool ContainsAscii(byte[] raw, string text)
+    {
+        var b = Encoding.ASCII.GetBytes(text);
+        return raw.AsSpan().IndexOf(b) >= 0;
+    }
+
     private static bool IsLegacyOrBareBackup(byte[] raw)
     {
-        foreach (var m in new[] { BackupMagicV2, BackupMagicV3, BackupMagicV4, BackupMagicV5 })
+        foreach (var (m, fmt) in new[]
+                 {
+                     (BackupMagicV2, BackupFormatV2), (BackupMagicV3, BackupFormatV3),
+                     (BackupMagicV4, BackupFormatV4), (BackupMagicV5, BackupFormatV5)
+                 })
         {
-            if (HasMagic(raw, m)) return true;
+            if (HasMagic(raw, m)) return LegacyBackupValid(raw, m, fmt);
         }
-        var prefix = Encoding.ASCII.GetBytes("TRSBAK");
-        if (raw.Length >= prefix.Length && raw.AsSpan(0, prefix.Length).SequenceEqual(prefix))
-            return false;
+        if (HasMagic(raw, "TRSBAK")) return false;
+        // 判裸件前排除明确的结构化备份痕迹（损坏/截断的 v6 等不得被当成裸块忽略）
+        foreach (var marker in new[] { "\"format\"", "trs-bak-", "\"header_sha256\"",
+                     "\"identity_key\"", "\"media_id\"", "\"data_len\"",
+                     "\"layout_sha256\"", "\"sha256\"" })
+        {
+            if (ContainsAscii(raw, marker)) return false;
+        }
         int n = raw.Length;
         return n >= 512 && n <= 65536 && (n & (n - 1)) == 0;
     }
@@ -2039,6 +2088,20 @@ public static class UsbDisk
                 string aerr = ArchiveBackupOld(existingPath, out archivedPath);
                 if (aerr.Length > 0)
                 {
+                    bool origOk = false;
+                    try
+                    {
+                        var chk = File.ReadAllBytes(existingPath);
+                        origOk = chk.AsSpan().SequenceEqual(prevBackupBytes);
+                    }
+                    catch { origOk = false; }
+                    if (!origOk)
+                    {
+                        r.Msg = "归档旧原始备份失败，且无法确认原备份仍在（" + existingPath
+                            + "，未修改原盘）：" + aerr
+                            + "；已保留本次可用新备份 " + newBackupPath
+                            + "，请人工核对；写入=未执行；验证=未执行；回退=不需要。"; return r;
+                    }
                     string rem = DeleteBackupFile(newBackupPath);
                     r.Msg = "归档旧原始备份失败，已中止写入（未修改原盘）：" + aerr
                         + (rem.Length > 0 ? "；" + rem : "")

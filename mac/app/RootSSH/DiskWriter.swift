@@ -1114,14 +1114,46 @@ enum DiskWriter {
         }
     }
 
+    static func legacyBackupValid(_ raw: Data, magic: String, fmt: String) -> Bool {
+        let mb = Data(magic.utf8)
+        guard raw.count >= mb.count, raw.prefix(mb.count) == mb else { return false }
+        let rest = raw.dropFirst(mb.count)
+        guard let nl = rest.firstIndex(of: 0x0A) else { return false }
+        let hdr = Data(rest[rest.startIndex..<nl])
+        guard !hdr.isEmpty,
+              let obj = try? JSONSerialization.jsonObject(with: hdr),
+              let j = obj as? [String: Any] else { return false }
+        guard strVal(j, "format") == fmt,
+              let mediaId = strVal(j, "media_id"), !mediaId.isEmpty,
+              let sha = strVal(j, "sha256"), isHex(sha, 64),
+              let bps = intVal(j, "bps"), bps >= 512, bps <= 65536, (bps & (bps - 1)) == 0,
+              let dl = intVal(j, "data_len"), dl == bps,
+              let total = intVal(j, "total_bytes"), total > 0,
+              let lba = intVal(j, "lba"), lba >= 0,
+              let ins = intVal(j, "in_sector"), ins >= 0, ins + 512 <= bps,
+              let so = intVal(j, "sector_offset"), so >= 0 else { return false }
+        let data = [UInt8](rest[rest.index(after: nl)...])
+        guard data.count == dl else { return false }
+        return sha256Hex(Data(data)) == sha.lowercased()
+    }
+
     static func isLegacyOrBareBackup(_ raw: Data) -> Bool {
-        let oldMagics = ["TRSBAK2\n", "TRSBAK3\n", "TRSBAK4\n", "TRSBAK5\n"]
-        for m in oldMagics {
+        let old: [(String, String)] = [("TRSBAK2\n", "trs-bak-2"), ("TRSBAK3\n", "trs-bak-3"),
+                                       ("TRSBAK4\n", "trs-bak-4"), ("TRSBAK5\n", "trs-bak-5")]
+        for (m, fmt) in old {
             let b = Data(m.utf8)
-            if raw.count >= b.count && raw.prefix(b.count) == b { return true }
+            if raw.count >= b.count && raw.prefix(b.count) == b {
+                return legacyBackupValid(raw, magic: m, fmt: fmt)
+            }
         }
         let prefix = Data("TRSBAK".utf8)
         if raw.count >= prefix.count && raw.prefix(prefix.count) == prefix { return false }
+        // 判裸件前排除明确的结构化备份痕迹（损坏/截断的 v6 等不得被当成裸块忽略）
+        let markers = ["\"format\"", "trs-bak-", "\"header_sha256\"", "\"identity_key\"",
+                       "\"media_id\"", "\"data_len\"", "\"layout_sha256\"", "\"sha256\""]
+        for m in markers {
+            if raw.range(of: Data(m.utf8)) != nil { return false }
+        }
         let n = raw.count
         return n >= 512 && n <= 65536 && (n & (n - 1)) == 0
     }
@@ -1284,23 +1316,18 @@ enum DiskWriter {
             return ("", "待归档备份权限校验失败（需 0600）")
         }
         var n = 0
-        var cand = ""
         while true {
-            cand = path + ".old" + (n == 0 ? "" : ".\(n)")
-            if link(path, cand) == 0 { break }
-            if errno == EEXIST {
+            let cand = path + ".old" + (n == 0 ? "" : ".\(n)")
+            // 同目录原子且拒绝覆盖的移动：目标已存在时失败，绝不产生 link 后 unlink 的丢件窗口
+            if renamex_np(path, cand, UInt32(RENAME_EXCL)) == 0 { return (cand, "") }
+            let e = errno
+            if e == EEXIST {
                 n += 1
                 if n > 10000 { return ("", "无法生成不重名的归档文件名") }
                 continue
             }
-            return ("", "创建归档链接失败（\(cand)）：\(String(cString: strerror(errno)))(\(errno))")
+            return ("", "原子移动归档失败（\(cand)）：\(String(cString: strerror(e)))(\(e))")
         }
-        if unlink(path) != 0 {
-            let e = String(cString: strerror(errno))
-            _ = unlink(cand)
-            return ("", "归档后移除原活动路径失败（\(path)）：\(e)")
-        }
-        return (cand, "")
     }
 
     static func removeBackupFile(_ path: String) -> String {
@@ -1858,8 +1885,16 @@ enum DiskWriter {
             }
             let ar = archiveBackupOld(existingBackupPath)
             if !ar.err.isEmpty {
-                let rem = removeBackupFile(saved.path)
+                var origOk = false
+                if let cur = try? Data(contentsOf: URL(fileURLWithPath: existingBackupPath)),
+                   cur == expectedRaw { origOk = true }
                 close(fd)
+                if !origOk {
+                    msg = "归档旧原始备份失败，且无法确认原备份仍在（\(existingBackupPath)，未修改原盘）："
+                        + "\(ar.err)；已保留本次可用新备份 \(saved.path)，请人工核对"
+                    return done()
+                }
+                let rem = removeBackupFile(saved.path)
                 msg = "归档旧原始备份失败，已中止写入（未修改原盘）：\(ar.err)"
                     + (rem.isEmpty ? "" : "；\(rem)")
                 return done()
