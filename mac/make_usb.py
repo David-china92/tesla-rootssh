@@ -41,10 +41,14 @@ from netinfo import pc_ips
 
 
 def trigger_cmd(ips):
-    return ("/bin/sh -c 'for H in %s; do "
-            "curl -fsS -m 3 -o /home/tesla/fixip.sh http://$H:18000/fixip.sh && break; "
-            "done; chmod 755 /home/tesla/fixip.sh && sh /home/tesla/fixip.sh'"
-            % ' '.join(ips))
+    """下载到 fixip.new → chmod → mv 覆盖 → 执行并 exit；任何一步失败都不执行残留旧 fixip.sh。"""
+    cmd = ("/bin/sh -c 'for H in %s; do "
+           "curl -fsS -m 3 -o /home/tesla/fixip.new http://$H:18000/fixip.sh && "
+           "chmod 755 /home/tesla/fixip.new && mv /home/tesla/fixip.new /home/tesla/fixip.sh && "
+           "sh /home/tesla/fixip.sh && exit; done'" % ' '.join(ips))
+    if len(cmd.encode('utf-8')) > 474:
+        raise ValueError('触发命令长度 %d 字节，超过 474 字节上限' % len(cmd.encode('utf-8')))
+    return cmd
 
 
 def list_disks():

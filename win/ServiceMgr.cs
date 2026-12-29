@@ -37,12 +37,45 @@ public static class ServiceMgr
         return string.Join(" ", ips);
     }
 
+    public static string LocalMac()
+    {
+        foreach (var ni in System.Net.NetworkInformation.NetworkInterface.GetAllNetworkInterfaces())
+        {
+            if (ni.OperationalStatus != System.Net.NetworkInformation.OperationalStatus.Up) continue;
+            if (ni.NetworkInterfaceType == System.Net.NetworkInformation.NetworkInterfaceType.Loopback) continue;
+            bool hasIp = false;
+            foreach (var ua in ni.GetIPProperties().UnicastAddresses)
+                if (ua.Address.AddressFamily == System.Net.Sockets.AddressFamily.InterNetwork
+                    && !ua.Address.ToString().StartsWith("169.254")) { hasIp = true; break; }
+            if (!hasIp) continue;
+            var ba = ni.GetPhysicalAddress().GetAddressBytes();
+            if (ba.Length == 0) continue;
+            return string.Join(":", Array.ConvertAll(ba, b => b.ToString("x2")));
+        }
+        return "";
+    }
+
     public static void Start(out string msg)
     {
         Stop();
         if (!File.Exists(Backend.PythonExe)) { msg = "找不到内嵌 python：" + Backend.PythonExe; return; }
         try
         {
+            // 生成 fixip.sh 前校验/修复 SSH 密钥配对并按当前 IP/MAC 注入 fixip 模板
+            var ips = LocalIps();
+            if (string.IsNullOrWhiteSpace(ips))
+            {
+                msg = "未找到局域网 IP，无法生成 fixip.sh";
+                return;
+            }
+            var mac = LocalMac();
+            var (rc, outText) = Backend.RunPython("make_fixip.py",
+                "--nics \"" + ips + "\" --mac \"" + mac + "\"");
+            if (rc != 0)
+            {
+                msg = "生成 fixip.sh 失败：" + outText.Trim();
+                return;
+            }
             Agent = Launch("agent_server.py", "agent.out");
             Rev = Launch("rev_ssh_server.py", "rev.out");
             msg = "后台服务已启动：HTTP 8000 / 反向 SSH 2222";

@@ -359,14 +359,22 @@ internal static class PageHome
 
     private static string StatusText()
     {
-        bool h = ServiceMgr.PortUp(8000), s = ServiceMgr.PortUp(2222), t = ServiceMgr.PortUp(2200);
-        return $"HTTP 8000：{(h ? "正常" : "未启动")}   |   反向 SSH 2222：{(s ? "正常" : "未启动")}   |   车机隧道 2200：{(t ? "已连通" : "未连接")}";
+        bool h = ServiceMgr.PortUp(8000), s = ServiceMgr.PortUp(2222);
+        var (t, tErr) = Backend.TunnelStatus();
+        string tText = t ? "已连通" : (string.IsNullOrEmpty(tErr) ? "未连接" : "未连接（" + tErr + "）");
+        return $"HTTP 8000：{(h ? "正常" : "未启动")}   |   反向 SSH 2222：{(s ? "正常" : "未启动")}   |   车机隧道 2200：{tText}";
     }
 
     private static string BuildTrigger(string ip)
     {
         string ips = ip;
-        return "/bin/sh -c 'for H in " + ips + "; do curl -fsS -m 3 -o /home/tesla/fixip.sh http://$H:8000/fixip.sh && break; done; chmod 755 /home/tesla/fixip.sh && sh /home/tesla/fixip.sh'";
+        string cmd = "/bin/sh -c 'for H in " + ips + "; do "
+            + "curl -fsS -m 3 -o /home/tesla/fixip.new http://$H:8000/fixip.sh && "
+            + "chmod 755 /home/tesla/fixip.new && mv /home/tesla/fixip.new /home/tesla/fixip.sh && "
+            + "sh /home/tesla/fixip.sh && exit; done'";
+        if (System.Text.Encoding.UTF8.GetByteCount(cmd) > 474)
+            throw new ArgumentException("触发命令超过 474 字节上限");
+        return cmd;
     }
 
     private static void OpenRootSsh(Action<string> log)

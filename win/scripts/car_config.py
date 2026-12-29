@@ -14,6 +14,7 @@ import sys
 import json
 import csv
 import subprocess
+import socket
 import argparse
 from datetime import datetime
 
@@ -32,6 +33,7 @@ else:
     BACKUP = os.path.expanduser("~/Library/Application Support/TeslaRootSSH/backups")
 SSH_KEY = os.path.join(ROOT, "ssh", "id_tesla")
 SSH_PORT = "2200"
+_tunnel_probe = {"error": ""}
 
 
 def ensure_backup():
@@ -62,9 +64,39 @@ def ssh_run(cmd, timeout=25):
         return 1, "", str(e)
 
 
+def port_open(port):
+    try:
+        with socket.create_connection(("127.0.0.1", int(port)), timeout=0.5):
+            return True
+    except OSError:
+        return False
+
+
 def tunnel_up():
-    rc, o, _ = ssh_run("echo __OK__", timeout=6)
-    return rc == 0 and "__OK__" in o
+    if not port_open(int(SSH_PORT)):
+        _tunnel_probe["error"] = "127.0.0.1:2200 未监听（车机 revwatch 尚未建立反向隧道）"
+        return False
+    rc, o, e = ssh_run("echo __OK__", timeout=6)
+    if rc == 0 and "__OK__" in o:
+        _tunnel_probe["error"] = ""
+        return True
+    err = (e or o or "").strip()
+    if "permission denied" in err.lower() or "publickey" in err.lower():
+        _tunnel_probe["error"] = (
+            "隧道已通但车机拒绝 root 公钥（请重新制作 U 盘并插拔触发以更新 authorized_keys，"
+            "并确认 SSH 使用本程序当前目录的 id_tesla）"
+        )
+    else:
+        _tunnel_probe["error"] = (
+            err.splitlines()[-1][:300] if err else "隧道探测失败（ssh rc=%s）" % rc
+        )
+    return False
+
+
+def tunnel_status():
+    up = tunnel_up()
+    return dict(up=up, tunnel=up, port=int(SSH_PORT),
+                error=_tunnel_probe.get("error", ""))
 
 
 def load_catalog():
@@ -210,6 +242,7 @@ def dump():
                         default=it["default"], current=cur, initial=ini,
                         changed=is_changed, editable=True))
     return dict(tunnel=up, offline=(live is None), error=err,
+                tunnel_error=_tunnel_probe.get("error", ""),
                 total=len(items), editable=editable, changed=changed, items=out)
 
 
@@ -246,6 +279,7 @@ def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--dump", action="store_true")
     ap.add_argument("--status", action="store_true")
+    ap.add_argument("--tunnel-status", action="store_true")
     ap.add_argument("--write", nargs=2, metavar=("KEY", "VALUE"))
     ap.add_argument("--restore", metavar="KEY")
     ap.add_argument("--export", metavar="PATH")
@@ -254,11 +288,13 @@ def main():
 
     if a.probe:
         print(json.dumps(probe(), ensure_ascii=False))
+    elif a.tunnel_status:
+        print(json.dumps(tunnel_status(), ensure_ascii=False))
     elif a.dump:
         print(json.dumps(dump(), ensure_ascii=False))
     elif a.status:
         d = dump()
-        print(json.dumps({k: d[k] for k in ("tunnel", "offline", "total", "editable", "changed")},
+        print(json.dumps({k: d[k] for k in ("tunnel", "tunnel_error", "offline", "total", "editable", "changed")},
                          ensure_ascii=False))
     elif a.write:
         print(json.dumps(write_item(a.write[0], a.write[1]), ensure_ascii=False))

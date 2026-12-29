@@ -2,6 +2,7 @@ using System;
 using System.Diagnostics;
 using System.IO;
 using System.Text;
+using System.Text.Json;
 
 namespace TeslaRootSSH;
 
@@ -125,6 +126,27 @@ public static class Backend
     // 异步执行（UI 不卡）
     public static Task<(int code, string output)> SshRunAsync(string command, int timeoutMs = 30000)
         => Task.Run(() => SshRun(command, timeoutMs));
+
+    // 隧道探测：与 mac car_config.py --tunnel-status 一致，失败时带具体原因
+    public static (bool up, string error) TunnelStatus()
+    {
+        var (rc, o) = RunPython("car_config.py", "--tunnel-status");
+        try
+        {
+            using var doc = JsonDocument.Parse(o.Trim());
+            var r = doc.RootElement;
+            if (r.TryGetProperty("up", out var up)
+                && (up.ValueKind == JsonValueKind.True || up.ValueKind == JsonValueKind.False))
+            {
+                string err = "";
+                if (r.TryGetProperty("error", out var er) && er.ValueKind == JsonValueKind.String)
+                    err = er.GetString() ?? "";
+                return (up.GetBoolean(), err);
+            }
+        }
+        catch { }
+        return (ServiceMgr.PortUp(2200), "");
+    }
 
     // scp 上传/下载（文件管理页）
     public static (int code, string output) Scp(string src, string dst, bool up)

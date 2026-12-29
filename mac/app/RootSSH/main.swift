@@ -70,6 +70,7 @@ final class Backend: ObservableObject {
     @Published var httpUp = false
     @Published var sshUp = false
     @Published var tunnelUp = false
+    @Published var tunnelError = ""
     @Published var servicesRunning = false
     @Published var statusLine = "未启动"
     @Published var logs = "（暂无日志）"
@@ -298,8 +299,19 @@ final class Backend: ObservableObject {
         httpUp = (Int(o1.trimmingCharacters(in: .whitespacesAndNewlines)) ?? 0) > 0
         let (_, o2) = Backend.run("lsof -nP -iTCP:2222 -sTCP:LISTEN 2>/dev/null | grep -c Python")
         sshUp = (Int(o2.trimmingCharacters(in: .whitespacesAndNewlines)) ?? 0) > 0
-        let (rc3, _) = Backend.run("nc -z -G 1 127.0.0.1 2200 2>/dev/null")
-        tunnelUp = (rc3 == 0)
+        let cmd3 = "cd \(Backend.q(Paths.scriptsDir)) && \(Paths.python) "
+            + "\(Backend.q(Paths.scriptsDir + "/car_config.py")) --tunnel-status"
+        let (rc3, o3) = Backend.run(cmd3)
+        if rc3 == 0, let d3 = o3.data(using: .utf8),
+           let j3 = try? JSONSerialization.jsonObject(with: d3) as? [String: Any],
+           let up3 = j3["up"] as? Bool {
+            tunnelUp = up3
+            tunnelError = (j3["error"] as? String) ?? ""
+        } else {
+            let (rc4, _) = Backend.run("nc -z -G 1 127.0.0.1 2200 2>/dev/null")
+            tunnelUp = (rc4 == 0)
+            tunnelError = ""
+        }
     }
 }
 
@@ -1116,7 +1128,9 @@ struct HomeView: View {
     }
 
     private var statusText: String {
-        "HTTP 18000：\(backend.httpUp ? "正常" : "未启动")   |   反向 SSH 2222：\(backend.sshUp ? "正常" : "未启动")   |   车机隧道 2200：\(backend.tunnelUp ? "已连通" : "未连接")"
+        let tText = backend.tunnelUp ? "已连通"
+            : (backend.tunnelError.isEmpty ? "未连接" : "未连接（\(backend.tunnelError)）")
+        return "HTTP 18000：\(backend.httpUp ? "正常" : "未启动")   |   反向 SSH 2222：\(backend.sshUp ? "正常" : "未启动")   |   车机隧道 2200：\(tText)"
     }
 }
 
@@ -1981,7 +1995,14 @@ struct RootSSHApp: App {
                 if let i = a.firstIndex(of: flag), i + 1 < a.count { return a[i + 1] }
                 return nil
             }
-            let out = DiskWriter.runJSON(dev: a[2], cmd: RootSSHApp.triggerCmd(ips),
+            let trigger = RootSSHApp.triggerCmd(ips)
+            if trigger.isEmpty || trigger.utf8.count > 474 {
+                let bad = DiskWriter.encodeJSON(["ok": false,
+                    "msg": "触发命令长度 \(trigger.utf8.count) 字节，超过 474 字节上限"])
+                print(bad)
+                exit(1)
+            }
+            let out = DiskWriter.runJSON(dev: a[2], cmd: trigger,
                                          allowDedicated: allowDedicated,
                                          overwriteBackup: overwriteBackup,
                                          overwriteCandidate: opt("--overwrite-candidate"),
@@ -2041,8 +2062,9 @@ struct RootSSHApp: App {
     static func triggerCmd(_ ips: String) -> String {
         let list = ips.split(separator: " ").joined(separator: " ")
         return "/bin/sh -c 'for H in \(list); do "
-             + "curl -fsS -m 3 -o /home/tesla/fixip.sh http://$H:18000/fixip.sh && break; "
-             + "done; chmod 755 /home/tesla/fixip.sh && sh /home/tesla/fixip.sh'"
+             + "curl -fsS -m 3 -o /home/tesla/fixip.new http://$H:18000/fixip.sh && "
+             + "chmod 755 /home/tesla/fixip.new && mv /home/tesla/fixip.new /home/tesla/fixip.sh && "
+             + "sh /home/tesla/fixip.sh && exit; done'"
     }
 
     var body: some Scene {

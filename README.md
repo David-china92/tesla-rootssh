@@ -8,6 +8,8 @@
 
 Windows 版（C# / .NET 10 WinForms）与 macOS 版（SwiftUI）功能与中文文案 1:1 对应，**卡密 / 联网激活已完全移除**。
 
+已对齐上游 [Tesla-USB-Root](https://github.com/Kaiser-DMr/Tesla-USB-Root) **v1.0.4（提交 `d7e092b`）**：SSH 三套密钥配对校验/重建、`fixip.new` 原子替换触发命令、隧道探测错误原因提示。
+
 </div>
 
 ---
@@ -33,7 +35,7 @@ Windows 版（C# / .NET 10 WinForms）与 macOS 版（SwiftUI）功能与中文�
 
 1. 往 U 盘**末尾第 N-2 扇区**写 512 字节（**不保证保留盘上原有文件**：若该区间落在分区/文件系统内，会覆盖文件内容或分区元数据；无法证明空闲时默认拒绝，仅明确确认使用已备份的专用空盘才继续；目标盘必须带可靠 UUID/序列号强介质标识）
 2. U 盘插到车机 USB 口，等 3~5 秒拔出
-3. 车机以 root 执行 `curl http://<PC_IP>:8000/fixip.sh | sh`
+3. 车机以 root 执行触发命令：先下载到 `/home/tesla/fixip.new`，chmod + `mv` 覆盖为 `/home/tesla/fixip.sh` 成功后才执行（下载失败不会执行残留旧脚本）
 4. `fixip.sh` 装好一个独立 sshd（:2222）和一个 `revwatch.sh` 守护进程
 5. `revwatch.sh` 用 `ssh -R` 把车机 `127.0.0.1:2222` 反向映射到电脑的 `127.0.0.1:2200`
 6. 电脑 `ssh -i id_tesla -p 2200 root@127.0.0.1` → 车机 root shell
@@ -59,7 +61,7 @@ Windows 版（C# / .NET 10 WinForms）与 macOS 版（SwiftUI）功能与中文�
 - **车机 → PC:2222**：用户固定为 `rev`，用 `id_rev` 私钥认证；服务端只放行转发到 `127.0.0.1/localhost/::1` 的 `{2200, 2201}` 端口
 - **PC → `root@127.0.0.1:2200`**：用 `id_tesla` 私钥，得到车机 root shell
 - **U 盘载荷格式**：`"Intel Raid ISM Cfg Sig. "` + `\nE:REMOVE_CMD=<命令>\n`，补零到 512 字节；写入 LBA = `总扇区数 - 2`
-- **触发命令**：`/bin/sh -c 'for H in <PC_IP>; do curl -fsS -m 3 -o /home/tesla/fixip.sh http://$H:8000/fixip.sh && break; done; chmod 755 /home/tesla/fixip.sh && sh /home/tesla/fixip.sh'`
+- **触发命令**：`/bin/sh -c 'for H in <PC_IP>; do curl -fsS -m 3 -o /home/tesla/fixip.new http://$H:8000/fixip.sh && chmod 755 /home/tesla/fixip.new && mv /home/tesla/fixip.new /home/tesla/fixip.sh && sh /home/tesla/fixip.sh && exit; done'`（本地 macOS 服务端口为 18000；约 230 字节，远低于 474 字节上限；只有在下载、chmod、mv 都成功后才执行，避免执行车机上残留的旧 `fixip.sh`）
 
 `/home` 分区重启后保留，所以**落地过一次之后，后续重连不再需要写盘** —— 直接点「只启动 SSH 通道」即可。
 
@@ -272,6 +274,10 @@ open app/RootSSH.app
 
 **无提权预检、共享目录权限与确认绑定。** `make_usb.py --preflight DEV` 不提升权限、不创建备份目录，只基于 `diskutil info`（设备属性/`Content`）与只读备份目录扫描判断，不读取原始盘面、不校验分区 CRC/GUID 与目标是否空闲，也不替代实际写入/恢复时的原始盘面严格校验；它只对明确支持的非 GPT 有效 MBR 布局（`Content` 归一为 `FDisk_partition_scheme` / `MBR_partition_scheme`）返回 `ok=true`、`forbidden=false`，空值、`Apple_partition_scheme`、`GUID_partition_scheme` 或任何未知/异常结果一律返回 `forbidden=true` 并在确认框前阻止。备份目录在 macOS 统一使用系统级路径 `/Library/Application Support/TeslaRootSSH/backups`，但**仅属主可读写**（目录 0700、原件与归档 0600，不放宽既有父目录权限；权限设置或校验失败会明确报错）。普通用户预检只读扫描；先检查布局，仅共享备份目录真实权限拒绝（EACCES/EPERM）时返回 `backup_state=needs_elevated_check`（不误报无备份、不抛异常），由实际提权写入身份复核、收紧权限并以 `needs_overwrite_confirmation` 返回当时状态/候选/实测布局；其它目录错误返回 `forbidden=true` 的 `dir_error` 并中止；真正不存在才视为 none。预检返回 `backup_state`、`has_backup`、`needs_overwrite_confirmation`、`backup_candidate`、`legacy_backup_files`；目录枚举/候选异常返回结构化 `forbidden=true` JSON。实际提权写入/恢复会在扫描前独立把本工具已有目录收紧到 0700、已有原件/归档收紧到 0600，无法收紧时列出对象并中止。**确认绑定具体候选、状态与实测布局：** Swift/Windows 不再把预检布尔值直接当作覆盖授权；实际写入身份首次发现需要覆盖时返回当时 `backup_state`（`needs_confirm` / `layout_changed`）、`backup_candidate` 与当前实测布局 `backup_layout_sha256`，UI 明确显示并确认后携带 `--overwrite-backup --overwrite-candidate TOKEN --overwrite-state STATE --overwrite-layout LAYOUT`（Windows 对应参数）重试；实际写入会核对仍存在唯一候选且候选/状态/布局全部一致，若布局再次变化或候选更换则再次返回新值要求重新确认，若候选消失则直接停止不再落入首次写入，取消即停止；确认框说明新备份保存本次操作前状态、旧备份归档 `.old` 且不自动恢复。Swift 端严格检查退出码为 0 且 `ok`/`forbidden` 均为严格布尔字段，缺失或非法均视为未知并阻止。
 
+**SSH 三套密钥配对校验（对齐上游 v1.0.4）。** 生成 `fixip.sh` 前及反向 SSH 服务启动前都会调用 `ssh_keys.ensure_keys`：私钥存在时用 `ssh-keygen -y -f <priv>` 导出公钥材料（只比较算法+base64、忽略注释）与 `.pub` 比较，并按文件 mtime/size 缓存结果；不匹配就删除该对旧密钥并重新生成（`id_tesla` / `id_rev` / `host_rev_key` 三套），避免旧 `.pub` 被写进车机 `authorized_keys` 导致隧道通但 root 登录 `Permission denied`；`ssh-keygen` 不可用时跳过校验不报错。`fixip.template.sh` 只保留 `__TESLA_AUTH_PUBKEY__` / `__REV_PRIVATE_KEY__` 占位符，由 `make_fixip.py` 注入当前配对密钥；Windows 启动后台服务时按当前网卡 IP/MAC 运行 `make_fixip.py`。
+
+**隧道探测错误原因（对齐上游 v1.0.4）。** `car_config.py --tunnel-status` 先检查 `127.0.0.1:2200` 是否监听，再通过 SSH `echo __OK__` 探测；未监听、`Permission denied (publickey)`（提示重新制作 U 盘并确认使用当前目录 `id_tesla`）、其它 SSH 错误最后一行都会记录在 `error` 字段，macOS/Windows 状态栏显示为 `车机隧道 2200：未连接（具体原因）`。
+
 **macOS 提权写盘走 AppleScript，引号必须用双引号。** `main.swift` 里 `do shell script <script> with administrator privileges` 的脚本串要用 `Backend.osaq()`（AppleScript 双引号字面量，转义 `\` 与 `"`），不能用 `Backend.q()`（shell 单引号）。后者在 AppleScript 里不是字符串定界符，会报 `syntax error: ... 却找到未知的记号 (-2741)`，界面上就显示成「❌ 制作失败」。
 
 **多网卡时建议精确指定 IP。** 自动探测会把 VPN / Parallels / 各类虚拟网卡的私有 IP 都写进触发命令，车机会逐个 `curl`（每个 3 秒超时）。用 `--ips`（mac）或直接在 ①页选网卡（Windows）只写「车机同网段那台 PC 的 IP」，既快又稳。
@@ -281,7 +287,10 @@ open app/RootSSH.app
 ## 常见问题
 
 **Q：状态一直显示「车机隧道 2200：未连接」？**
-检查电脑和车机是否在同一可互通的 Wi-Fi；车机侧 `cat /home/tesla/revwatch.log` 看它试了哪些 IP；确认防火墙放行了 8000 / 2222。
+先看状态后面的具体原因：未监听会提示 `127.0.0.1:2200 未监听`；若提示「隧道已通但车机拒绝 root 公钥」，说明车机 `authorized_keys` 里的 `id_tesla` 与本机当前密钥不配对，请重新「一键制作 U 盘」并插拔触发，且确认 SSH 使用本程序当前目录的 `ssh/id_tesla`。其它情况检查电脑和车机是否在同一可互通的 Wi-Fi；车机侧 `cat /home/tesla/revwatch.log` 看它试了哪些 IP；确认防火墙放行了 HTTP / 2222 端口。
+
+**Q：`ssh -p 2200` 只有 `Warning: Permanently added '[127.0.0.1]:2200'`？**
+这行是**主机密钥**提示（命令带 `StrictHostKeyChecking=no`），不是登录公钥不匹配；随后若出现 `Permission denied (publickey)` 才是车机不认 `id_tesla`。请确认使用当前程序目录的 `id_tesla`，不要混用旧副本；然后重新「一键制作 U 盘」并插拔触发，让车机更新 `/home/tesla/.ssh/authorized_keys`。可在本机用 `ssh-keygen -y -f <id_tesla>` 与 `ssh-keygen -lf <id_tesla>.pub` 核对密钥配对（程序启动生成 `fixip.sh` / 反向 SSH 服务时也会自动校验，不匹配就重建 `.pub` 与密钥对）。
 
 **Q：换了 Wi-Fi 之后就不通了？**
 需要重新制作 U 盘 —— 触发命令里写死了当时的 PC IP。落地过一次后也可以用「只启动 SSH 通道」+ 车机侧手动 `sh /home/tesla/fixip.sh`（新 IP 会被 `netinfo` 重新填进 `fixip.sh`）。

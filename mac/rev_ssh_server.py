@@ -3,10 +3,13 @@ import logging
 import os
 import asyncssh
 
+import ssh_keys
+
 BASE = os.path.dirname(os.path.abspath(__file__))
 LOG = os.path.join(BASE, "rev_ssh.log")
-HOST_KEY = os.path.join(BASE, "ssh", "host_rev_key")
-AUTH_PUB_FILE = os.path.join(BASE, "ssh", "id_rev.pub")
+KEYS = ssh_keys.ensure_keys(os.path.join(BASE, "ssh"))
+HOST_KEY = str(KEYS["host_rev"])
+AUTH_PUB_FILE = str(KEYS["rev"]) + ".pub"
 ALLOWED_PORTS = {2200, 2201}
 with open(AUTH_PUB_FILE, "r", encoding="ascii") as _f:
     AUTHORIZED_PUB = asyncssh.import_public_key(_f.read()).export_public_key()
