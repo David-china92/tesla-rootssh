@@ -216,7 +216,7 @@ internal static class PageHome
                 Log($"正在写 PhysicalDrive{target.Index}（LBA {target.Lba}，块内偏移 {target.InSector} 字节），只写末 512 字节…");
                 var cmd = BuildTrigger(ip);
                 bool overwriteBackup = false;
-                string? overwriteCandidate = null, overwriteState = null;
+                string? overwriteCandidate = null, overwriteState = null, overwriteLayout = null;
                 int confirmCount = 0;
                 UsbDisk.OpResult r;
                 while (true)
@@ -224,7 +224,8 @@ internal static class PageHome
                     r = UsbDisk.Write(target.Index, cmd, dedicatedConfirmed: true,
                                       overwriteBackup: overwriteBackup,
                                       overwriteCandidate: overwriteCandidate,
-                                      overwriteState: overwriteState, expected: target);
+                                      overwriteState: overwriteState,
+                                      overwriteLayout: overwriteLayout, expected: target);
                     Log(r.Msg);
                     if (r.Ok || !r.NeedsOverwriteConfirmation) break;
                     if (confirmCount >= 8)
@@ -233,18 +234,16 @@ internal static class PageHome
                         r = new UsbDisk.OpResult { Msg = "备份候选/状态反复变化", IdentityMismatch = false };
                         break;
                     }
-                    if (string.IsNullOrEmpty(r.BackupCandidate))
+                    if (string.IsNullOrEmpty(r.BackupCandidate) || string.IsNullOrEmpty(r.BackupLayoutSha256))
                     {
-                        Log("⚠️ 备份冲突结果缺少候选标识，已停止写入（未修改原盘），请人工核对。");
-                        r = new UsbDisk.OpResult { Msg = "备份冲突结果缺少候选标识", IdentityMismatch = false };
+                        Log("⚠️ 备份冲突结果缺少候选或布局标识，已停止写入（未修改原盘），请人工核对。");
+                        r = new UsbDisk.OpResult { Msg = "备份冲突结果缺少候选或布局标识", IdentityMismatch = false };
                         break;
                     }
                     string extra = r.BackupState == "LayoutChanged"
                         ? "当前磁盘布局与已有备份时不一致，请特别核对是否仍是同一用途的专用盘。\n\n"
-                        : (r.BackupState == "LegacyV5"
-                            ? "发现旧版 v5 原始备份，将在确认后迁移为 v6 并归档原旧件。\n\n"
-                            : (confirmCount > 0
-                                ? "确认后备份候选或磁盘状态已发生变化，请重新核对。\n\n" : ""));
+                        : (confirmCount > 0
+                            ? "确认后备份候选、状态或磁盘布局已发生变化，请重新核对。\n\n" : "");
                     var ow2 = MessageBox.Show(
                         extra + r.Msg + "\n\n继续写入将把当前盘面（本次操作前状态）保存为新的唯一原始备份，并把旧原始备份归档为 .old（不参与自动恢复；若前次尚未恢复，之后自动恢复只会回到上次制作后的盘面）。\n\n确认覆盖原始备份？",
                         "该盘已有原始备份", MessageBoxButtons.YesNo, MessageBoxIcon.Warning,
@@ -258,6 +257,7 @@ internal static class PageHome
                     overwriteBackup = true;
                     overwriteCandidate = r.BackupCandidate;
                     overwriteState = r.BackupState;
+                    overwriteLayout = r.BackupLayoutSha256;
                     confirmCount++;
                     Log($"③ 已确认覆盖候选（{overwriteState}），正在重试写入…");
                 }
@@ -267,6 +267,8 @@ internal static class PageHome
                     Log("⚠️ 设备身份/几何与确认时不一致，已清空选盘。");
                 }
                 else if (r.Ok) MessageBox.Show("制作成功：已写入末 512 字节并回读校验一致。\n注意：不保证保留盘上原有文件，请仅使用专用盘。\n插到车机 USB 口，等 3~5 秒再拔掉。", "Tesla Root SSH");
+                else if (!r.Ok) MessageBox.Show("写入未执行：\n" + r.Msg, "Tesla Root SSH",
+                                                MessageBoxButtons.OK, MessageBoxIcon.Warning);
                 UpdDisk();
             }
             catch (Exception ex) { Log("写盘异常：" + ex.Message); }
@@ -299,7 +301,7 @@ internal static class PageHome
                 return;
             }
             var confirm = MessageBox.Show(
-                $"将把备份的原扇区写回 PhysicalDrive{target.Index}（{target.Model}，{target.DiskLength / 1e9:F1} GB，LBA {target.Lba}，块内偏移 {target.InSector} 字节）。\n\n只接受可靠序列号强身份且与当前盘序列号、容量、块长、位置、布局和摘要匹配的 v6 原始扇区备份（旧版 v2/v3/v4/v5、残缺、身份不足/不符及 GPT 元数据布局一律拒绝）；找不到或多份匹配时停止自动选择并提示人工核对，绝不按时间/随机数/内容特征猜测；恢复前核对布局与盘面状态，只替换目标区并整块回读验证；已是原文直接返回不写。\n\n恢复写入仍可能覆盖该盘当前内容，请确认这是要恢复的专用盘。\n确认继续恢复？",
+                $"将把备份的原扇区写回 PhysicalDrive{target.Index}（{target.Model}，{target.DiskLength / 1e9:F1} GB，LBA {target.Lba}，块内偏移 {target.InSector} 字节）。\n\n只接受可靠序列号强身份且与当前盘序列号、容量、块长、位置、布局和摘要匹配的当前版本（v6）原始扇区备份（旧版 v2/v3/v4/v5 及裸 .bak 不兼容，需先用原盘重新制作备份后再恢复；残缺、身份不足/不符及 GPT 元数据布局一律拒绝）；找不到或多份匹配时停止自动选择并提示人工核对，绝不按时间/随机数/内容特征猜测；恢复前核对布局与盘面状态，只替换目标区并整块回读验证；已是原文直接返回不写。\n\n恢复写入仍可能覆盖该盘当前内容，请确认这是要恢复的专用盘。\n确认继续恢复？",
                 "确认恢复 U 盘原扇区", MessageBoxButtons.YesNo, MessageBoxIcon.Warning, MessageBoxDefaultButton.Button2);
             if (confirm != DialogResult.Yes) { Log("已取消恢复。"); return; }
             SetBusy(true);

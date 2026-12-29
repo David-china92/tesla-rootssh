@@ -155,7 +155,7 @@ def make_backup_bytes(info, data, layout_sha=None, payload=None, **kw):
 
 
 def make_legacy_v5_bytes(info, data, layout_sha=None, payload=None, **kw):
-    """上一版 trs-bak-5 原始备份（无 identity_key/header_sha256，仅用于迁移/旧版拒绝测试）。"""
+    """上一版 trs-bak-5 原始备份（无 identity_key/header_sha256，仅用于旧版不兼容/列出路径测试）。"""
     sector_off, in_sector, lba = geometry(info["total_bytes"], info["bps"])
     data = bytes(data)
     if payload is None:
@@ -291,6 +291,30 @@ class BackupFormatTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             usbdisk.validate_backup_for_disk(hse, dse, info, lba, in_sector, sector_off)
 
+    def test_non_ascii_fixed_header_and_candidate_vector(self):
+        data = bytes([0x5A] * 512)
+        h = {
+            "format": "trs-bak-6", "identity_key": "1" * 32,
+            "media_id": "a" * 64, "media_name": "Tesla专用U盘",
+            "id_source": "uuid", "total_bytes": 65536, "bps": 512,
+            "lba": 126, "in_sector": 0, "sector_offset": 64512,
+            "created": "2026-01-01T00:00:00", "created_epoch": 1767225600,
+            "sha256": sha(data), "data_len": 512, "device": "/dev/disk9",
+            "layout_sha256": "b" * 64, "post_sha256": "c" * 64,
+            "payload_sha256": "d" * 64,
+        }
+        self.assertEqual(usbdisk._header_integrity(h),
+                         "d9a1db473d58916cee596d969ef9e30888b3e6d5c0d7480da858389e46f12cad")
+        self.assertEqual(usbdisk._backup_candidate_token(h),
+                         "8eb91c1dcd62ec352c04f23dc6916dd40432d78b844c7b8a750928beec723044")
+        # C# 静态核对同算法使用 UTF-8 字节数（非字符数）
+        with open(os.path.join(ROOT, "win", "UsbDisk.cs"), encoding="utf-8") as f:
+            src = f.read()
+        for fn in ("private static string HeaderIntegrity(", "private static string BackupCandidateToken("):
+            j = src.index(fn)
+            body = src[j:src.index("\n    }", j)]
+            self.assertIn("Encoding.UTF8.GetByteCount(v)", body)
+
     def test_find_backup_unique_match_only_no_time_or_content_guess(self):
         total, bps = 65536, 512
         td = tempfile.TemporaryDirectory()
@@ -324,8 +348,7 @@ class BackupFormatTests(unittest.TestCase):
             with open(p, "wb") as f:
                 f.write(raw)
             return p
-        with mock.patch.object(usbdisk, "backup_root", return_value=bdir), \
-             mock.patch.object(usbdisk, "_legacy_backup_dirs", return_value=[]):
+        with mock.patch.object(usbdisk, "backup_root", return_value=bdir):
             with self.assertRaises(ValueError) as cm:
                 usbdisk.find_backup_for_disk(dev_path, info)
             self.assertIn("没有找到", str(cm.exception))
@@ -418,13 +441,12 @@ class BackupFormatTests(unittest.TestCase):
         self.assertTrue(usbdisk._validate_backup_record(hse, dse))
         with self.assertRaises(ValueError):
             usbdisk.validate_backup_for_disk(hse, dse, info, lba, in_sector, sector_off)
-        # 旧版 v5 可通过专用迁移解析器识别，但当前 parse_backup 拒绝
+        # 旧版 v5/裸备份一律不兼容，拒绝并提示用原盘重新制作（不迁移）
         legacy = make_legacy_v5_bytes(info, data)
         with self.assertRaises(ValueError) as cm:
             usbdisk.parse_backup(legacy)
-        self.assertIn("trs-bak-5", str(cm.exception))
-        lh, ld = usbdisk.parse_legacy_v5_backup(legacy)
-        self.assertEqual(lh["format"], "trs-bak-5"); self.assertEqual(ld, data)
+        self.assertIn("旧版备份不兼容", str(cm.exception))
+        self.assertIn("请先用原盘重新制作备份后再恢复", str(cm.exception))
 
 
     def test_permissions_not_relax_parent_and_report_failure(self):
@@ -718,7 +740,6 @@ class DeviceFlowTests(unittest.TestCase):
             mock.patch.object(usbdisk, "disk_flags", return_value={}),
             mock.patch.object(usbdisk, "_handle_geometry", side_effect=lambda fd: (self.total, self.bps)),
             mock.patch.object(usbdisk, "_external_physical_nodes", side_effect=lambda: [self.info["node"]]),
-            mock.patch.object(usbdisk, "_legacy_backup_dirs", return_value=[]),
         ]
         for p in self.patches:
             p.start()
@@ -792,7 +813,7 @@ class DeviceFlowTests(unittest.TestCase):
                 raise
             return usbdisk.write_tail("/dev/rdisk9", cmd, allow_dedicated=allow_dedicated,
                                       overwrite_backup=True, overwrite_candidate=e.candidate,
-                                      overwrite_state=e.state, **kw)
+                                      overwrite_state=e.state, overwrite_layout=e.layout_sha, **kw)
 
     def test_write_original_backup_refuse_overwrite_archive_restore_noop(self):
         r = usbdisk.write_tail("/dev/rdisk9", b"/bin/true")
@@ -1394,7 +1415,7 @@ class DeviceFlowTests(unittest.TestCase):
         msg = str(cm.exception)
         self.assertIn("回读校验失败", msg)
         self.assertIn("回退=成功", msg)
-        self.assertIn("已还原原活动备份", msg)
+        self.assertIn("已还原并校验原活动备份", msg)
         self.assertEqual(self.read_dev(), before)
         self.assertEqual(sorted(os.listdir(self.bdir)), [r1["backup"]])
         p, _, _ = usbdisk.find_backup_for_disk("/dev/rdisk9", self.info)
@@ -1444,6 +1465,20 @@ class DeviceFlowTests(unittest.TestCase):
         by = {it["device"]: it for it in res}
         self.assertFalse(by["/dev/disk9"]["eligible"])
         self.assertIn("无法核实可靠 UUID", by["/dev/disk9"]["reason"])
+        # 只读但 UUID 有效且不同的外接盘是“已知只读同伴”，不应让其他可写盘消失
+        ro = dict(self._info(make_info(uuid=UUID2, name="ReadOnlyPeer")))
+        ro.update(node="/dev/disk8", raw="/dev/rdisk8", readonly_media=True,
+                  writable_media=False)
+        ro["media_id"] = usbdisk.media_identity(ro)
+        with mock.patch.object(usbdisk, "_external_physical_nodes",
+                               return_value=["/dev/disk9", "/dev/disk8"]), \
+             mock.patch.object(usbdisk, "disk_info",
+                               side_effect=lambda dev: ro if "disk8" in dev else a):
+            res = make_usb.list_disks()
+        by = {it["device"]: it for it in res}
+        self.assertFalse(by["/dev/disk8"]["eligible"])
+        self.assertIn("只读", by["/dev/disk8"]["reason"])
+        self.assertTrue(by["/dev/disk9"]["eligible"], by["/dev/disk9"])
         # 单一有效盘正常可用
         with mock.patch.object(usbdisk, "_external_physical_nodes",
                                return_value=["/dev/disk9"]), \
@@ -1485,6 +1520,47 @@ class DeviceFlowTests(unittest.TestCase):
                                    overwrite_backup=True)
         self.assertIn("无法枚举备份目录", str(cm.exception))
         self.assertIn("人工核对", str(cm.exception))
+        # 非权限 OSError（如 EIO/非目录）不能被当成需提权，必须返回 dir_error 并中止
+        def eio_listdir(p):
+            if os.path.abspath(str(p)) == os.path.abspath(self.bdir):
+                raise OSError(5, "input/output error", self.bdir)
+            return real_listdir(p)
+        with mock.patch.object(usbdisk, "validate_target", return_value=mm), \
+             mock.patch.object(usbdisk.os, "listdir", side_effect=eio_listdir):
+            res = make_usb.preflight("/dev/rdisk9")
+        self.assertFalse(res["ok"]); self.assertTrue(res["forbidden"])
+        self.assertEqual(res["backup_state"], "dir_error")
+        self.assertIn("人工核对", res["reason"])
+        # GPT/不支持布局即使备份目录 PermissionError 也先按布局禁止
+        bad_lay = dict(self.info); bad_lay["content"] = "GUID_partition_scheme"
+        with mock.patch.object(usbdisk, "validate_target", return_value=bad_lay), \
+             mock.patch.object(usbdisk.os, "listdir", side_effect=bad_listdir):
+            res = make_usb.preflight("/dev/rdisk9")
+        self.assertFalse(res["ok"]); self.assertTrue(res["forbidden"])
+        self.assertIn("不支持的布局", res["reason"])
+        # 提权端独立收紧已有目录(0700)/文件(0600)，包括旧权限与归档文件；失败列出对象
+        os.chmod(self.bdir, 0o755)
+        active = os.path.join(self.bdir, r["backup"])
+        os.chmod(active, 0o644)
+        arch = active + ".old"
+        with open(arch, "wb") as f:
+            f.write(b"old")
+        os.chmod(arch, 0o644)
+        with self.assertRaises(usbdisk.BackupConflict):
+            usbdisk.write_tail("/dev/rdisk9", b"/bin/false", allow_dedicated=True)
+        self.assertEqual(os.stat(self.bdir).st_mode & 0o777, 0o700)
+        self.assertEqual(os.stat(active).st_mode & 0o777, 0o600)
+        self.assertEqual(os.stat(arch).st_mode & 0o777, 0o600)
+        real_chmod = os.chmod
+        def fail_chmod(p, mode, *a, **kw):
+            if os.path.abspath(str(p)) == os.path.abspath(active):
+                raise PermissionError(13, "denied", active)
+            return real_chmod(p, mode, *a, **kw)
+        with mock.patch.object(usbdisk.os, "chmod", side_effect=fail_chmod):
+            with self.assertRaises(IOError) as cm:
+                usbdisk._tighten_backup_permissions()
+        self.assertIn(active, str(cm.exception))
+        self.assertIn("无法收紧", str(cm.exception))
 
     def test_identity_header_integrity_and_normalized_ownership(self):
         uuidx = "abcdef12-3456-7890-abcd-ef1234567890"
@@ -1564,101 +1640,50 @@ class DeviceFlowTests(unittest.TestCase):
             usbdisk.find_backup_for_disk("/dev/rdisk9", self.info)
         self.assertIn("几何", str(cm.exception))
 
-    def test_legacy_v5_home_discovery_and_migration(self):
-        olddir = os.path.join(self.td.name, "old_home_backups")
-        os.makedirs(olddir)
+    def test_old_version_backup_rejected_listed_and_untouched(self):
         layout_sha = image_layout_fp(self.initial, 512)
         orig = self.initial[self.sector_off:self.sector_off + self.bps]
-        raw_legacy = make_legacy_v5_bytes(self.info, orig, layout_sha=layout_sha)
-        legacy_path = os.path.join(olddir, "legacy.bak")
-        with open(legacy_path, "wb") as f:
-            f.write(raw_legacy)
-        with mock.patch.object(usbdisk, "_legacy_backup_dirs", return_value=[olddir]):
-            usage = usbdisk.backup_usage(self.info, layout_sha)
-            self.assertEqual(usage["state"], "legacy_v5")
-            tok = usage.get("candidate") or ""
-            self.assertTrue(tok)
-            self.assertIn("旧版 v5", usage["reason"])
-            self.assertIn("迁移", usage["reason"])
-            mm = dict(self.info); mm["content"] = "FDisk_partition_scheme"
-            with mock.patch.object(usbdisk, "validate_target", return_value=mm):
-                pre = make_usb.preflight("/dev/rdisk9")
-            self.assertTrue(pre["ok"]); self.assertTrue(pre["has_backup"])
-            self.assertEqual(pre["backup_state"], "legacy_v5")
-            self.assertTrue(pre["needs_overwrite_confirmation"])
-            self.assertEqual(pre["backup_candidate"], tok)
-            # 默认写入拒绝且不迁移；用错状态确认也拒绝；均不改盘
-            with self.assertRaises(usbdisk.BackupConflict) as cm:
-                usbdisk.write_tail("/dev/rdisk9", b"/bin/true", allow_dedicated=True)
-            self.assertEqual(cm.exception.state, "legacy_v5")
-            self.assertEqual(cm.exception.candidate, tok)
-            with self.assertRaises(usbdisk.BackupConflict) as cm:
-                usbdisk.write_tail("/dev/rdisk9", b"/bin/true", allow_dedicated=True,
-                                   overwrite_backup=True, overwrite_candidate=tok,
-                                   overwrite_state="needs_confirm")
-            self.assertIn("已发生变化", str(cm.exception))
-            self.assertEqual(os.listdir(self.bdir), [])
-            self.assertTrue(os.path.exists(legacy_path))
-            # 正确绑定 legacy_v5 才迁移并覆盖：旧 v5 归档 .v5.old，迁移件归档 .old，只留一份新 .bak
-            r = usbdisk.write_tail("/dev/rdisk9", b"/bin/true", allow_dedicated=True,
-                                   overwrite_backup=True, overwrite_candidate=tok,
-                                   overwrite_state="legacy_v5")
-            self.assertEqual(r["write_state"], "成功")
-            self.assertEqual(self.read_dev()[self.sector_off:self.sector_off + 512],
-                             usbdisk.build_payload_sector(b"/bin/true"))
-            self.assertTrue(os.path.exists(legacy_path + ".v5.old"))
-            self.assertEqual(os.stat(legacy_path + ".v5.old").st_mode & 0o777, 0o600)
-            baks = [f for f in os.listdir(self.bdir) if f.endswith(".bak")]
-            olds = [f for f in os.listdir(self.bdir) if ".bak.old" in f]
-            self.assertEqual(len(baks), 1); self.assertEqual(len(olds), 1)
-            with open(os.path.join(self.bdir, olds[0]), "rb") as f:
-                mh, _ = usbdisk.parse_backup(f.read())
-            self.assertEqual(mh["format"], "trs-bak-6")
-            self.assertEqual(mh["identity_key"], usbdisk._norm_uuid(UUID1))
-        # 旧 v5 无法证明归属（不同组合标识）-> uncertain/人工核对，不能当其他盘忽略
-        self._clear_backups()
-        for f in os.listdir(olddir):
-            os.remove(os.path.join(olddir, f))
-        other = dict(self.info); other["uuid"] = UUID2; other["media_id"] = usbdisk.media_identity(other)
-        with open(legacy_path, "wb") as f:
-            f.write(make_legacy_v5_bytes(other, orig, layout_sha=layout_sha))
-        with mock.patch.object(usbdisk, "_legacy_backup_dirs", return_value=[olddir]):
-            u2 = usbdisk.backup_usage(self.info, layout_sha)
-            self.assertEqual(u2["state"], "uncertain")
-            self.assertIn("旧版 v5", u2["reason"])
-            self.assertIn("人工核对", u2["reason"])
-            with self.assertRaises(ValueError) as cm:
-                usbdisk.find_backup_for_disk("/dev/rdisk9", self.info)
-            self.assertIn("人工核对", str(cm.exception))
-        # 旧 v5 且布局已变化：默认报 layout_changed；确认后仍先迁移再覆盖，旧 .old 为 v6 可恢复格式
-        self._clear_backups()
-        for f in os.listdir(olddir):
-            os.remove(os.path.join(olddir, f))
-        self.initial = self._make_initial(self.total, 512)
-        self.write_dev(self.initial)
-        old_layout = image_layout_fp(self.initial, 512)
-        with open(legacy_path, "wb") as f:
-            f.write(make_legacy_v5_bytes(self.info, orig, layout_sha=old_layout))
-        changed = bytearray(self.initial)
-        struct.pack_into("<I", changed, 446 + 12, 99)
-        self.write_dev(bytes(changed))
-        self.initial = bytes(changed)
-        with mock.patch.object(usbdisk, "_legacy_backup_dirs", return_value=[olddir]):
-            with self.assertRaises(usbdisk.BackupConflict) as cm:
-                usbdisk.write_tail("/dev/rdisk9", b"/bin/true", allow_dedicated=True)
-            self.assertEqual(cm.exception.state, "layout_changed")
-            tok2 = cm.exception.candidate
-            r2 = usbdisk.write_tail("/dev/rdisk9", b"/bin/true", allow_dedicated=True,
-                                    overwrite_backup=True, overwrite_candidate=tok2,
-                                    overwrite_state="layout_changed")
-            self.assertEqual(r2["write_state"], "成功")
-            self.assertTrue(os.path.exists(legacy_path + ".v5.old"))
-            baks = [f for f in os.listdir(self.bdir) if f.endswith(".bak")]
-            olds = [f for f in os.listdir(self.bdir) if ".bak.old" in f]
-            self.assertEqual(len(baks), 1); self.assertEqual(len(olds), 1)
-            with open(os.path.join(self.bdir, olds[0]), "rb") as f:
-                oh, _ = usbdisk.parse_backup(f.read())
-            self.assertEqual(oh["format"], "trs-bak-6")
+        old_v5 = make_legacy_v5_bytes(self.info, orig, layout_sha=layout_sha)
+        p_old = os.path.join(self.bdir, "old_v5.bak")
+        p_bare = os.path.join(self.bdir, "bare.bak")
+        with open(p_old, "wb") as f:
+            f.write(old_v5)
+        with open(p_bare, "wb") as f:
+            f.write(b"garbage-not-v6")
+        # 旧版/裸 .bak 不算候选、不计已有备份，但列出路径并提示重新制作
+        usage = usbdisk.backup_usage(self.info, layout_sha)
+        self.assertEqual(usage["state"], "none")
+        self.assertEqual(sorted(usage["legacy_files"]), sorted([p_old, p_bare]))
+        self.assertIn("旧版备份不兼容，请先用原盘重新制作备份后再恢复", usage["reason"])
+        self.assertIn(p_old, usage["reason"]); self.assertIn(p_bare, usage["reason"])
+        mm = dict(self.info); mm["content"] = "FDisk_partition_scheme"
+        with mock.patch.object(usbdisk, "validate_target", return_value=mm):
+            pre = make_usb.preflight("/dev/rdisk9")
+        self.assertTrue(pre["ok"])
+        self.assertFalse(pre["has_backup"])
+        self.assertEqual(pre["backup_state"], "none")
+        self.assertIn(p_old, pre["legacy_backup_files"])
+        self.assertIn("旧版备份不兼容", pre["reason"])
+        with self.assertRaises(ValueError) as cm:
+            usbdisk.find_backup_for_disk("/dev/rdisk9", self.info)
+        msg = str(cm.exception)
+        self.assertIn("旧版备份不兼容，请先用原盘重新制作备份后再恢复", msg)
+        self.assertIn(p_old, msg); self.assertIn(p_bare, msg)
+        res = make_usb.restore("/dev/rdisk9", confirmed=True)
+        self.assertFalse(res["ok"])
+        self.assertIn("旧版备份不兼容", res["msg"]); self.assertIn(p_old, res["msg"])
+        with self.assertRaises(ValueError) as cm:
+            usbdisk.restore_auto("/dev/rdisk9", bak_path=p_old)
+        self.assertIn("旧版备份不兼容", str(cm.exception)); self.assertIn(p_old, str(cm.exception))
+        # 制作新备份视为首次（旧文件不计已有备份），但提示旧文件路径且绝不删除/改写旧文件
+        r = usbdisk.write_tail("/dev/rdisk9", b"/bin/true")
+        self.assertEqual(r["write_state"], "成功")
+        self.assertEqual(sorted(r["legacy_backup_files"]), sorted([p_old, p_bare]))
+        with open(p_old, "rb") as f:
+            self.assertEqual(f.read(), old_v5)
+        with open(p_bare, "rb") as f:
+            self.assertEqual(f.read(), b"garbage-not-v6")
+        self.assertEqual(len([f for f in os.listdir(self.bdir) if f.endswith(".bak")]), 3)
 
     def test_restore_active_backup_failure_preserves_files_and_not_first(self):
         r1 = usbdisk.write_tail("/dev/rdisk9", b"/bin/true")
@@ -1666,18 +1691,21 @@ class DeviceFlowTests(unittest.TestCase):
         before = self.read_dev()
         with self.assertRaises(usbdisk.BackupConflict) as cm:
             usbdisk.write_tail("/dev/rdisk9", b"/bin/false", allow_dedicated=True)
-        tok, st = cm.exception.candidate, cm.exception.state
-        real_rename = os.rename
-        def fail_restore_rename(a, b):
+        tok, st, lay = cm.exception.candidate, cm.exception.state, cm.exception.layout_sha
+        real_link = os.link
+        restore_calls = {"n": 0}
+        def fail_restore_link(a, b):
             if str(a).endswith(".bak.old") and str(b).endswith(".bak"):
-                raise OSError(5, "simulated restore rename fail")
-            return real_rename(a, b)
+                restore_calls["n"] += 1
+                raise FileExistsError(17, "simulated no-overwrite restore fail")
+            return real_link(a, b)
         with mock.patch.object(usbdisk, "_verify_block", return_value="模拟校验失败"), \
-             mock.patch.object(usbdisk.os, "rename", side_effect=fail_restore_rename):
+             mock.patch.object(usbdisk.os, "link", side_effect=fail_restore_link):
             with self.assertRaises(IOError) as cm:
                 usbdisk.write_tail("/dev/rdisk9", b"/bin/false", allow_dedicated=True,
                                    overwrite_backup=True, overwrite_candidate=tok,
-                                   overwrite_state=st)
+                                   overwrite_state=st, overwrite_layout=lay)
+        self.assertGreaterEqual(restore_calls["n"], 1)
         msg = str(cm.exception)
         self.assertIn("还原原活动备份失败", msg)
         self.assertIn("人工核对", msg)
@@ -1691,58 +1719,161 @@ class DeviceFlowTests(unittest.TestCase):
             usbdisk.write_tail("/dev/rdisk9", b"/bin/false", allow_dedicated=True)
         self.assertIn("该盘已有原始备份", str(cm2.exception))
 
+    def test_restore_old_backup_content_truncated_or_racing_keeps_new(self):
+        r1 = usbdisk.write_tail("/dev/rdisk9", b"/bin/true")
+        old_path = os.path.join(self.bdir, r1["backup"])
+        before = self.read_dev()
+        with self.assertRaises(usbdisk.BackupConflict) as cm:
+            usbdisk.write_tail("/dev/rdisk9", b"/bin/false", allow_dedicated=True)
+        tok, st, lay = cm.exception.candidate, cm.exception.state, cm.exception.layout_sha
+        real_archive = usbdisk._archive_backup_old
+        def archive_then_truncate(path):
+            ap = real_archive(path)
+            with open(ap, "r+b") as f:
+                f.truncate(10)
+            return ap
+        with mock.patch.object(usbdisk, "_archive_backup_old", side_effect=archive_then_truncate), \
+             mock.patch.object(usbdisk, "_verify_block", return_value="模拟校验失败"):
+            with self.assertRaises(IOError) as cm:
+                usbdisk.write_tail("/dev/rdisk9", b"/bin/false", allow_dedicated=True,
+                                   overwrite_backup=True, overwrite_candidate=tok,
+                                   overwrite_state=st, overwrite_layout=lay)
+        msg = str(cm.exception)
+        self.assertIn("还原原活动备份内容校验失败", msg)
+        self.assertIn("不会删除本次新备份", msg)
+        self.assertIn("人工核对", msg)
+        # 旧归档被截断导致核验失败：新备份仍保留，未被当首次制作
+        files = os.listdir(self.bdir)
+        self.assertTrue(any(f.endswith(".bak") for f in files))
+        self.assertIn(r1["backup"] + ".old", files)
+        self.assertEqual(self.read_dev(), before)
+        with self.assertRaises(usbdisk.BackupConflict):
+            usbdisk.write_tail("/dev/rdisk9", b"/bin/false", allow_dedicated=True)
+        # 无覆盖还原：归档后出现同名原路径文件时 link 必须失败（不得替换），保留全部文件
+        self._clear_backups()
+        self.write_dev(self.initial)
+        r1b = usbdisk.write_tail("/dev/rdisk9", b"/bin/true")
+        old2 = os.path.join(self.bdir, r1b["backup"])
+        before2 = self.read_dev()
+        with self.assertRaises(usbdisk.BackupConflict) as cmb:
+            usbdisk.write_tail("/dev/rdisk9", b"/bin/false", allow_dedicated=True)
+        t2, s2, l2 = cmb.exception.candidate, cmb.exception.state, cmb.exception.layout_sha
+        def archive_then_race(path):
+            ap = real_archive(path)
+            with open(path, "wb") as f:
+                f.write(b"racing-file")
+            return ap
+        with mock.patch.object(usbdisk, "_archive_backup_old", side_effect=archive_then_race), \
+             mock.patch.object(usbdisk, "_verify_block", return_value="模拟校验失败"):
+            with self.assertRaises(IOError) as cm:
+                usbdisk.write_tail("/dev/rdisk9", b"/bin/false", allow_dedicated=True,
+                                   overwrite_backup=True, overwrite_candidate=t2,
+                                   overwrite_state=s2, overwrite_layout=l2)
+        msg2 = str(cm.exception)
+        self.assertIn("还原原活动备份失败", msg2)
+        self.assertIn("现有文件", msg2)
+        self.assertIn(old2, msg2)
+        self.assertEqual(self.read_dev(), before2)
+        self.assertTrue(any(f.endswith(".bak") for f in os.listdir(self.bdir)))
+        self.assertIn(r1b["backup"] + ".old", os.listdir(self.bdir))
+        with open(old2, "rb") as f:
+            self.assertEqual(f.read(), b"racing-file")
+
     def test_confirmation_token_state_binding_and_double_prompt_contract(self):
         usbdisk.write_tail("/dev/rdisk9", b"/bin/true")
-        # 布局变化后默认冲突给出 layout_changed 候选；错用旧状态/候选必须再次核对
-        changed = bytearray(self.read_dev())
-        struct.pack_into("<I", changed, 446 + 12, 99)
-        self.write_dev(bytes(changed))
+        # 布局 A -> B：默认冲突绑定当时候选、状态与实测布局 B
+        l1 = bytearray(self.read_dev()); struct.pack_into("<I", l1, 446 + 12, 99)
+        self.write_dev(bytes(l1))
         with self.assertRaises(usbdisk.BackupConflict) as cm:
             usbdisk.write_tail("/dev/rdisk9", b"/bin/false", allow_dedicated=True)
         tok = cm.exception.candidate
         self.assertEqual(cm.exception.state, "layout_changed")
-        self.assertTrue(tok)
+        layout_b = cm.exception.layout_sha
+        self.assertTrue(tok and layout_b)
+        # 形态/状态或布局不匹配都不能沿用旧确认
         with self.assertRaises(usbdisk.BackupConflict) as cm2:
             usbdisk.write_tail("/dev/rdisk9", b"/bin/false", allow_dedicated=True,
                                overwrite_backup=True, overwrite_candidate=tok,
-                               overwrite_state="needs_confirm")
+                               overwrite_state="needs_confirm", overwrite_layout=layout_b)
         self.assertIn("已发生变化", str(cm2.exception))
-        self.assertEqual(cm2.exception.state, "layout_changed")
+        with self.assertRaises(usbdisk.BackupConflict) as cm2b:
+            usbdisk.write_tail("/dev/rdisk9", b"/bin/false", allow_dedicated=True,
+                               overwrite_backup=True, overwrite_candidate=tok,
+                               overwrite_state="layout_changed", overwrite_layout="0" * 64)
+        self.assertIn("已发生变化", str(cm2b.exception))
         self.assertEqual(len(os.listdir(self.bdir)), 1)
-        # 候选在确认之间被更换：旧 token 必须被拒绝并返回新 token，绝不沿用旧确认
-        other_orig = bytearray(self.initial[self.sector_off:self.sector_off + self.bps])
-        other_orig[self.in_sector] ^= 0x33
-        layout_sha = image_layout_fp(self.read_dev(), 512)
-        payload = usbdisk.build_payload_sector(b"/bin/false")
-        post_other = bytearray(other_orig); post_other[self.in_sector:self.in_sector + 512] = payload
-        raw_other = usbdisk.build_backup_bytes(bytes(other_orig), self.info, self.lba,
-                                               self.in_sector, self.sector_off, self.info["node"],
-                                               layout_sha, sha(post_other), sha(payload))
-        active = [f for f in os.listdir(self.bdir) if f.endswith(".bak")][0]
-        with open(os.path.join(self.bdir, active), "wb") as f:
-            f.write(raw_other)
+        # 布局 B -> C（B/C 都是 layout_changed）：旧确认的 layout_sha 必须失效并返回新布局
+        l2 = bytearray(self.read_dev()); struct.pack_into("<I", l2, 446 + 12, 98)
+        self.write_dev(bytes(l2))
         with self.assertRaises(usbdisk.BackupConflict) as cm3:
             usbdisk.write_tail("/dev/rdisk9", b"/bin/false", allow_dedicated=True,
                                overwrite_backup=True, overwrite_candidate=tok,
-                               overwrite_state="layout_changed")
+                               overwrite_state="layout_changed", overwrite_layout=layout_b)
         self.assertIn("已发生变化", str(cm3.exception))
-        self.assertEqual(cm3.exception.state, "needs_confirm")
-        self.assertNotEqual(cm3.exception.candidate, tok)
-        # 用新返回的候选/状态才允许覆盖
+        self.assertEqual(cm3.exception.state, "layout_changed")
+        self.assertEqual(cm3.exception.candidate, tok)
+        self.assertNotEqual(cm3.exception.layout_sha, layout_b)
+        self.assertEqual(len(os.listdir(self.bdir)), 1)
         r = usbdisk.write_tail("/dev/rdisk9", b"/bin/false", allow_dedicated=True,
                                overwrite_backup=True, overwrite_candidate=cm3.exception.candidate,
-                               overwrite_state=cm3.exception.state)
+                               overwrite_state="layout_changed",
+                               overwrite_layout=cm3.exception.layout_sha)
         self.assertEqual(r["write_state"], "成功")
-        # Swift/C# 确认绑定与二次弹窗契约
+        # 确认后候选消失：重试不得落入首次操作，必须停止且不写盘
+        before = self.read_dev()
+        with self.assertRaises(usbdisk.BackupConflict) as cm4:
+            usbdisk.write_tail("/dev/rdisk9", b"/bin/true", allow_dedicated=True)
+        tok4, st4, lay4 = cm4.exception.candidate, cm4.exception.state, cm4.exception.layout_sha
+        active = [f for f in os.listdir(self.bdir) if f.endswith(".bak")][0]
+        os.remove(os.path.join(self.bdir, active))
+        with self.assertRaises(usbdisk.BackupConflict) as cm5:
+            usbdisk.write_tail("/dev/rdisk9", b"/bin/true", allow_dedicated=True,
+                               overwrite_backup=True, overwrite_candidate=tok4,
+                               overwrite_state=st4, overwrite_layout=lay4)
+        self.assertEqual(cm5.exception.state, "candidate_missing")
+        self.assertIn("候选已消失", str(cm5.exception))
+        self.assertEqual(self.read_dev(), before)
+        self.assertEqual([f for f in os.listdir(self.bdir) if f.endswith(".bak")], [])
+        # 正常重新制作新备份后，确认之间候选被更换：旧 token 失效并返回新 token
+        rnew = usbdisk.write_tail("/dev/rdisk9", b"/bin/false", allow_dedicated=True)
+        self.assertEqual(rnew["write_state"], "成功")
+        with self.assertRaises(usbdisk.BackupConflict) as cm6:
+            usbdisk.write_tail("/dev/rdisk9", b"/bin/true", allow_dedicated=True)
+        tok6, st6, lay6 = cm6.exception.candidate, cm6.exception.state, cm6.exception.layout_sha
+        other_orig = bytearray(self.initial[self.sector_off:self.sector_off + self.bps])
+        other_orig[self.in_sector] ^= 0x33
+        layout_cur = image_layout_fp(self.read_dev(), 512)
+        payload = usbdisk.build_payload_sector(b"/bin/true")
+        post_other = bytearray(other_orig); post_other[self.in_sector:self.in_sector + 512] = payload
+        raw_other = usbdisk.build_backup_bytes(bytes(other_orig), self.info, self.lba,
+                                               self.in_sector, self.sector_off, self.info["node"],
+                                               layout_cur, sha(post_other), sha(payload))
+        active = [f for f in os.listdir(self.bdir) if f.endswith(".bak")][0]
+        with open(os.path.join(self.bdir, active), "wb") as f:
+            f.write(raw_other)
+        with self.assertRaises(usbdisk.BackupConflict) as cm7:
+            usbdisk.write_tail("/dev/rdisk9", b"/bin/true", allow_dedicated=True,
+                               overwrite_backup=True, overwrite_candidate=tok6,
+                               overwrite_state=st6, overwrite_layout=lay6)
+        self.assertIn("已发生变化", str(cm7.exception))
+        self.assertNotEqual(cm7.exception.candidate, tok6)
+        r7 = usbdisk.write_tail("/dev/rdisk9", b"/bin/true", allow_dedicated=True,
+                                overwrite_backup=True, overwrite_candidate=cm7.exception.candidate,
+                                overwrite_state=cm7.exception.state,
+                                overwrite_layout=cm7.exception.layout_sha)
+        self.assertEqual(r7["write_state"], "成功")
+        # Swift/C# 确认绑定（含 layout）与二次弹窗契约
         for path, tokens in (
             (os.path.join(ROOT, "mac/app/RootSSH/main.swift"),
-             ("--overwrite-candidate", "--overwrite-state", "backup_candidate",
-              "backup_state", "layout_changed", "legacy_v5",
-              "确认后备份候选或磁盘状态已发生变化", "确认覆盖原始备份")),
+             ("--overwrite-candidate", "--overwrite-state", "--overwrite-layout",
+              "backup_candidate", "backup_layout_sha256", "backup_state",
+              "layout_changed", "确认后备份候选、状态或磁盘布局已发生变化",
+              "确认覆盖原始备份")),
             (os.path.join(ROOT, "mac/app/RootSSH/DiskWriter.swift"),
-             ("backupCandidateToken", "stateConfirmed", "backup_candidate",
-              "overwriteCandidate", "overwriteState",
-              "确认绑定的备份候选或磁盘状态已发生变化")),
+             ("backupCandidateToken", "backup_layout_sha256", "backup_candidate",
+              "overwriteCandidate", "overwriteState", "overwriteLayout",
+              "确认绑定的备份候选、状态或磁盘布局已发生变化",
+              "tightenBackupPermissions", "legacyBackupFiles")),
         ):
             with open(path, encoding="utf-8") as f:
                 src = f.read()
@@ -1754,9 +1885,9 @@ class DeviceFlowTests(unittest.TestCase):
         self.assertIn("confirmCount", main_src)
         with open(os.path.join(ROOT, "win", "PageHome.cs"), encoding="utf-8") as f:
             page_src = f.read()
-        self.assertIn("confirmCount", page_src)
-        self.assertIn("overwriteCandidate", page_src)
-        self.assertIn("overwriteState", page_src)
+        for t in ("confirmCount", "overwriteCandidate", "overwriteState", "overwriteLayout",
+                  "BackupLayoutSha256"):
+            self.assertIn(t, page_src, t)
 
     def test_preflight_contract(self):
         info = self.info
@@ -1764,9 +1895,6 @@ class DeviceFlowTests(unittest.TestCase):
         need_usage = dict(state='needs_confirm',
                           reason='该盘已有原始备份，请先恢复或确认用途；覆盖原始备份需显式 --overwrite-backup / 界面明确确认（未修改原盘）',
                           backups=[], candidate='a' * 64)
-        layout_usage = dict(state='layout_changed',
-                            reason='该盘已有原始备份，但当前磁盘布局与备份时不一致，需要人工核对',
-                            backups=[])
         for content in ("FDisk_partition_scheme", "fdisk_partition_scheme",
                         "MBR_partition_scheme", "mbr_partition_scheme"):
             mm = dict(info); mm["content"] = content
@@ -1788,6 +1916,14 @@ class DeviceFlowTests(unittest.TestCase):
             self.assertFalse(res["ok"], content)
             self.assertTrue(res["forbidden"], content)
             self.assertIn("不支持的布局", res["reason"])
+        # 布局检查先于备份目录权限：即使目录无权列出，GPT/空 Content 也必须先被禁止
+        with mock.patch.object(usbdisk, "validate_target",
+                               return_value=dict(info, content="GUID_partition_scheme")), \
+             mock.patch.object(usbdisk, "backup_usage", side_effect=AssertionError("不应检查备份目录")):
+            res = make_usb.preflight("/dev/rdisk9")
+        self.assertFalse(res["ok"]); self.assertTrue(res["forbidden"])
+        self.assertIn("不支持的布局", res["reason"])
+        self.assertNotIn("needs_elevated_check", str(res))
         # validate_target 失败/异常 -> 结构化阻止 JSON
         with mock.patch.object(usbdisk, "validate_target", side_effect=IOError("禁止设备")):
             res = make_usb.preflight("/dev/rdisk9")
@@ -1855,7 +1991,8 @@ class DeviceFlowTests(unittest.TestCase):
                       "TESLA_ROOTSSH_BACKUP_DIR"):
             self.assertIn(token, dw_src, token)
         self.assertNotIn('if pi.id == cur.id', dw_src)
-        self.assertIn("legacyBackupDirs", dw_src)
+        self.assertNotIn("legacyBackupDirs", dw_src)
+        self.assertNotIn("migrateLegacyFile", dw_src)
         self.assertNotIn("let d = NSHomeDirectory()", dw_src)
 
     def test_alias_and_empty_peer_enumeration(self):
@@ -1976,7 +2113,8 @@ class DeviceFlowTests(unittest.TestCase):
         res4 = make_usb.make_tail("/dev/rdisk9", "127.0.0.1", True, allow_dedicated=True,
                                   overwrite_backup=True,
                                   overwrite_candidate=res3["backup_candidate"],
-                                  overwrite_state=res3["backup_state"])
+                                  overwrite_state=res3["backup_state"],
+                                  overwrite_layout=res3["layout_sha256"])
         self.assertTrue(res4["ok"], res4)
         self.assertTrue(res4["overwritten"])
         self.assertEqual(len([f for f in os.listdir(self.bdir) if f.endswith(".bak")]), 1)
@@ -2057,14 +2195,6 @@ class DeviceFlowTests(unittest.TestCase):
             bad_gpt[446 + 4] = 0x0C  # 保护分区类型损坏但主备 GPT 头完整
             with open(bad_gpt_path, "wb") as f:
                 f.write(bad_gpt)
-            olddir = os.path.join(td, "old_home_backups")
-            os.makedirs(olddir)
-            legacy_info = dict(media_id="e" * 64, media_name="LegacyUSB",
-                               total_bytes=65536, bps=512, node="/dev/disk9")
-            legacy_src = os.path.join(td, "legacy_source.bak")
-            with open(legacy_src, "wb") as f:
-                f.write(make_legacy_v5_bytes(legacy_info, b"\x00" * 512,
-                                             layout_sha="b" * 64))
             harness = os.path.join(td, "main.swift")
             with open(harness, "w", encoding="utf-8") as f:
                 f.write(r'''
@@ -2105,6 +2235,27 @@ if let b = DiskWriter.buildBackupBytes(data: data, dev: "/dev/disk9",
     try! b.write(to: URL(fileURLWithPath: CommandLine.arguments[1] + ".bak"))
     print("WROTE=\(b.count)")
 }
+if let bu = DiskWriter.buildBackupBytes(data: data, dev: "/dev/disk9",
+    identityKey: String(repeating: "1", count: 32),
+    mediaId: String(repeating: "a", count: 64), mediaName: "Tesla专用U盘", idSource: "uuid",
+    total: 65536, bps: 512, lba: 126, inSector: 0, sectorOff: 64512,
+    layoutSha: String(repeating: "b", count: 64), postSha: String(repeating: "c", count: 64),
+    payloadSha: String(repeating: "d", count: 64),
+    created: "2026-01-01T00:00:00", createdEpoch: 1767225600) {
+    try! bu.write(to: URL(fileURLWithPath: CommandLine.arguments[1] + ".unicode.bak"))
+    print("WROTEU=\(bu.count)")
+}
+let uhd: [String: Any] = [
+    "media_id": String(repeating: "a", count: 64), "media_name": "Tesla专用U盘",
+    "total_bytes": 65536, "bps": 512, "lba": 126, "in_sector": 0,
+    "sector_offset": 64512, "created": "2026-01-01T00:00:00",
+    "created_epoch": 1767225600, "device": "/dev/disk9",
+    "layout_sha256": String(repeating: "b", count: 64),
+    "post_sha256": String(repeating: "c", count: 64),
+    "payload_sha256": String(repeating: "d", count: 64),
+    "sha256": DiskWriter.sha256Hex(Data([UInt8](repeating: 0x5A, count: 512)))
+]
+print("UTOK=\(DiskWriter.backupCandidateToken(uhd))")
 let bdir = CommandLine.arguments[4]
 let mid = String(repeating: "a", count: 64)
 let lsha = String(repeating: "b", count: 64)
@@ -2119,6 +2270,7 @@ let s1 = DiskWriter.saveBackupVerified(data: [UInt8](repeating: 0x33, count: 512
     total: 65536, bps: 512, lba: 126, inSector: 0, sectorOff: 64512,
     layoutSha: lsha, postSha: post, payloadSha: pay)
 print("SS1=\(s1.err.isEmpty)|\(s1.path.isEmpty ? "" : (s1.path as NSString).lastPathComponent)")
+let s1Data = try? Data(contentsOf: URL(fileURLWithPath: s1.path))
 let u1 = DiskWriter.scanBackupUsage(mediaId: mid, identityKey: ikey, mediaName: "TestUSB",
     total: 65536, bps: 512, lba: 126, inSector: 0, sectorOff: 64512, layoutSha: lsha)
 print("SU1=\(u1.state)|\(u1.paths.count)")
@@ -2137,13 +2289,19 @@ let u4 = DiskWriter.scanBackupUsage(mediaId: mid, identityKey: ikey, mediaName: 
     total: 65536, bps: 512, lba: 126, inSector: 0, sectorOff: 64512,
     layoutSha: String(repeating: "e", count: 64))
 print("SU4=\(u4.state)")
-FileManager.default.createFile(atPath: bdir + "/bad.bak", contents: Data("garbage".utf8))
+FileManager.default.createFile(atPath: bdir + "/bad_v6.bak", contents: Data("TRSBAK6\ngarbage".utf8))
 let u5 = DiskWriter.scanBackupUsage(mediaId: mid, identityKey: ikey, mediaName: "TestUSB",
     total: 65536, bps: 512, lba: 126, inSector: 0, sectorOff: 64512, layoutSha: lsha)
 print("SU5=\(u5.state)|\(u5.reason.contains("人工核对"))")
-try? FileManager.default.removeItem(atPath: bdir + "/bad.bak")
+try? FileManager.default.removeItem(atPath: bdir + "/bad_v6.bak")
+let oldBak = bdir + "/old.bak"
+FileManager.default.createFile(atPath: oldBak, contents: Data("TRSBAK5\n{}".utf8))
+let uold = DiskWriter.scanBackupUsage(mediaId: mid, identityKey: ikey, mediaName: "TestUSB",
+    total: 65536, bps: 512, lba: 126, inSector: 0, sectorOff: 64512, layoutSha: lsha)
+print("SUOLD=\(uold.state)|\(uold.legacyFiles.count)|\(FileManager.default.fileExists(atPath: oldBak))")
+try? FileManager.default.removeItem(atPath: oldBak)
 let rr1 = DiskWriter.restoreActiveBackupAfterRollback(prevPath: s1.path,
-    archivedPath: ar.path, newPath: s2.path)
+    archivedPath: ar.path, newPath: s2.path, prevData: s1Data)
 print("SR1=\(rr1.ok)|\(FileManager.default.fileExists(atPath: s1.path))|\(!FileManager.default.fileExists(atPath: s2.path))|\(!FileManager.default.fileExists(atPath: ar.path))")
 chmod(s1.path, 0o000)
 let u6 = DiskWriter.scanBackupUsage(mediaId: mid, identityKey: ikey, mediaName: "TestUSB",
@@ -2155,14 +2313,19 @@ let u7 = DiskWriter.scanBackupUsage(mediaId: mid, identityKey: ikey, mediaName: 
     total: 65536, bps: 512, lba: 126, inSector: 0, sectorOff: 64512, layoutSha: lsha)
 chmod(bdir, 0o700)
 print("SU7=\(u7.state)|\(u7.reason.contains("人工核对"))")
-print("SC=\(DiskWriter.stateConfirmed("legacy_v5", "needs_confirm"))|\(DiskWriter.stateConfirmed("needs_confirm", "layout_changed"))|\(DiskWriter.stateConfirmed(nil, "needs_confirm"))")
+chmod(bdir, 0o755); chmod(s1.path, 0o644)
+let te = DiskWriter.tightenBackupPermissions()
+var stDir = stat(); var stFile = stat()
+_ = stat(bdir, &stDir); _ = stat(s1.path, &stFile)
+print("TIGHT=\(te.isEmpty)|\((stDir.st_mode & 0o777) == 0o700)|\((stFile.st_mode & 0o777) == 0o600)")
+print("SC=\(DiskWriter.stateConfirmed("needs_confirm", "needs_confirm"))|\(DiskWriter.stateConfirmed("needs_confirm", "layout_changed"))|\(DiskWriter.stateConfirmed(nil, "needs_confirm"))")
 let failPrev = bdir + "/fail_prev.tmp"
 let failOld = bdir + "/fail_old.tmp"
 let failNew = bdir + "/fail_new.tmp"
 FileManager.default.createFile(atPath: failPrev, contents: Data())
 FileManager.default.createFile(atPath: failOld, contents: Data())
 FileManager.default.createFile(atPath: failNew, contents: Data())
-let fr = DiskWriter.restoreActiveBackupAfterRollback(prevPath: failPrev, archivedPath: failOld, newPath: failNew)
+let fr = DiskWriter.restoreActiveBackupAfterRollback(prevPath: failPrev, archivedPath: failOld, newPath: failNew, prevData: Data())
 let failKept = FileManager.default.fileExists(atPath: failPrev)
     && FileManager.default.fileExists(atPath: failOld)
     && FileManager.default.fileExists(atPath: failNew)
@@ -2170,18 +2333,6 @@ print("FR=\(fr.ok)|\(failKept)")
 try? FileManager.default.removeItem(atPath: failPrev)
 try? FileManager.default.removeItem(atPath: failOld)
 try? FileManager.default.removeItem(atPath: failNew)
-let olddir = CommandLine.arguments[5]
-try? FileManager.default.copyItem(atPath: CommandLine.arguments[6], toPath: olddir + "/legacy.bak")
-let lmid = String(repeating: "e", count: 64)
-let lkey = String(repeating: "2", count: 32)
-let lu0 = DiskWriter.scanBackupUsage(mediaId: lmid, identityKey: lkey, mediaName: "LegacyUSB",
-    total: 65536, bps: 512, lba: 126, inSector: 0, sectorOff: 64512, layoutSha: lsha, migrate: false)
-print("LU0=\(lu0.state)|\(lu0.candidate.count)")
-let lu1 = DiskWriter.scanBackupUsage(mediaId: lmid, identityKey: lkey, mediaName: "LegacyUSB",
-    total: 65536, bps: 512, lba: 126, inSector: 0, sectorOff: 64512, layoutSha: lsha, migrate: true)
-print("LU1=\(lu1.state)|\(lu1.paths.count)|\(lu0.candidate == lu1.candidate)")
-print("LOLD=\(FileManager.default.fileExists(atPath: olddir + "/legacy.bak"))|\(FileManager.default.fileExists(atPath: olddir + "/legacy.bak.v5.old"))")
-if let lp = lu1.paths.first { try? FileManager.default.removeItem(atPath: lp) }
 let p1 = ResultParser.parse("{\"ok\":true,\"write_state\":\"成功\",\"verify_state\":\"一致\"}\r__EXIT=1\r")
 print("P1=\(p1.markerCount)|\(p1.exitCode ?? -9)|\(p1.json != nil)")
 let p2 = ResultParser.parse("{\"ok\":true}\n__EXIT=1\n__EXIT=0\n")
@@ -2200,8 +2351,7 @@ print("STRICT=\(ResultParser.strictBool(sj, "b") ?? false)|\(ResultParser.strict
             self.assertEqual(cp.returncode, 0, cp.stderr)
             env = dict(os.environ)
             env["TESLA_ROOTSSH_BACKUP_DIR"] = bdir
-            env["TESLA_ROOTSSH_LEGACY_BACKUP_DIRS"] = olddir
-            run = subprocess.run([exe, disk_path, gpt_path, bad_gpt_path, bdir, olddir, legacy_src],
+            run = subprocess.run([exe, disk_path, gpt_path, bad_gpt_path, bdir],
                                  capture_output=True, text=True, env=env)
             self.assertEqual(run.returncode, 0, run.stderr)
             out = run.stdout.splitlines()
@@ -2236,13 +2386,32 @@ print("STRICT=\(ResultParser.strictBool(sj, "b") ?? false)|\(ResultParser.strict
             self.assertIn("SR1=true|true|true|true", out)
             self.assertIn("SU6=uncertain|true", out)
             self.assertIn("SU7=dir_error|true", out)
+            self.assertIn("SUOLD=needs_confirm|1|true", out)
+            self.assertIn("TIGHT=true|true|true", out)
             self.assertIn("SC=true|false|false", out)
             self.assertIn("FR=false|true", out)
-            self.assertTrue(any(x.startswith("LU0=legacy_v5|") and not x.endswith("|0") for x in out))
-            self.assertIn("LU1=needs_confirm|1|true", out)
-            self.assertIn("LOLD=false|true", out)
             self.assertEqual(os.stat(bdir).st_mode & 0o777, 0o700)
-            self.assertTrue(os.path.exists(os.path.join(olddir, "legacy.bak.v5.old")))
+            # 非 ASCII 头部完整性/候选标识固定向量与 Python 对齐
+            unicode_path = disk_path + ".unicode.bak"
+            with open(unicode_path, "rb") as f:
+                uh, ud = usbdisk.parse_backup(f.read())
+            self.assertEqual(uh["media_name"], "Tesla专用U盘")
+            self.assertEqual(ud, bytes([0x5A]) * 512)
+            self.assertEqual(uh["header_sha256"],
+                             "d9a1db473d58916cee596d969ef9e30888b3e6d5c0d7480da858389e46f12cad")
+            self.assertEqual(uh["header_sha256"], usbdisk._header_integrity(uh))
+            expected_tok = usbdisk._backup_candidate_token({
+                "media_id": "a" * 64, "media_name": "Tesla专用U盘",
+                "total_bytes": 65536, "bps": 512, "lba": 126, "in_sector": 0,
+                "sector_offset": 64512, "created": "2026-01-01T00:00:00",
+                "created_epoch": 1767225600, "device": "/dev/disk9",
+                "layout_sha256": "b" * 64, "post_sha256": "c" * 64,
+                "payload_sha256": "d" * 64, "sha256": sha(bytes([0x5A] * 512)),
+            })
+            self.assertEqual(expected_tok,
+                             "8eb91c1dcd62ec352c04f23dc6916dd40432d78b844c7b8a750928beec723044")
+            self.assertIn("UTOK=" + expected_tok, out)
+            self.assertTrue(any(x.startswith("WROTEU=") for x in out))
             # Swift 原生保存文件权限 0644，普通用户预检与提权操作可读同一路径
             natives = [f for f in os.listdir(bdir) if f.endswith(".bak")]
             self.assertEqual(len(natives), 1)
@@ -2254,8 +2423,8 @@ print("STRICT=\(ResultParser.strictBool(sj, "b") ?? false)|\(ResultParser.strict
         with open(os.path.join(ROOT, "win", "UsbDisk.cs"), encoding="utf-8") as f:
             src = f.read()
         for token in ("TRSBAK6", "trs-bak-6", "TRSBAK5", "trs-bak-5", "identity_key",
-                      "header_sha256", "HeaderIntegrity", "TryParseLegacyV5Backup",
-                      "TryMigrateLegacyV5", "BackupCheckState.LegacyV5", "created_epoch",
+                      "header_sha256", "HeaderIntegrity", "LegacyFiles",
+                      "LegacyBackupFiles", "created_epoch",
                       "layout_sha256", "post_sha256", "payload_sha256", "Crc32",
                       "CheckPreflight", "PreflightState", "IsValidSerial", "DuplicateSerial",
                       "IOCTL_STORAGE_QUERY_PROPERTY", "IsBoot", "IsSystem", "PreflightState.Occupied",
@@ -2273,12 +2442,19 @@ print("STRICT=\(ResultParser.strictBool(sj, "b") ?? false)|\(ResultParser.strict
                       "out bool exclusive, out int err",
                       "NormSerial", "DuplicateSerial", "IsValidSerial",
                       "BackupCandidateToken", "StateConfirmed", "overwriteCandidate",
-                      "overwriteState", "BackupCandidate", "LegacyV5",
+                      "overwriteState", "overwriteLayout", "BackupCandidate",
+                      "BackupLayoutSha256",
+                      "旧版备份不兼容，请先用原盘重新制作备份后再恢复",
+                      "确认绑定的备份候选、状态或磁盘布局已发生变化",
+                      "确认绑定的备份候选已消失",
+                      "已还原并校验原活动备份",
                       "LayoutTargetMetaOverlap"):
             self.assertIn(token, src, token)
         for removed in ("prepared", "record_id", "chain_id",
                         "prev_record_id", "prev_sha256", "TryResolvePrevRecord",
                         "AllowedPostStates", "ConfirmBackup", "ClassifySectorKind",
+                        "TryParseLegacyV5Backup", "TryMigrateLegacyV5", "LegacySame",
+                        "LegacyV5", "migrateLegacy",
                         "VerifyBlockRead", "IsActive", "请用显式备份文件明确指定"):
             self.assertNotIn(removed, src, removed)
         self.assertNotIn("return 512;", src)
@@ -2320,50 +2496,66 @@ print("STRICT=\(ResultParser.strictBool(sj, "b") ?? false)|\(ResultParser.strict
         self.assertNotIn("overrideData = null,\n                                                       out string err", src)
         # 独占打开仅共享冲突回退
         self.assertIn("if (err != 32 && err != 33) return new IntPtr(-1);", src)
+        # 非 ASCII 头部/候选完整性必须按 UTF-8 字节数（不是字符数）计算
+        for fn in ("private static string HeaderIntegrity(", "private static string BackupCandidateToken("):
+            j = src.index(fn)
+            body = src[j:src.index("\n    }", j)]
+            self.assertIn("Encoding.UTF8.GetByteCount(v)", body, fn)
+            self.assertNotIn("v.Length", body, fn)
         # 写入顺序（限定在 Write 函数内）：按盘扫描占用 -> 保存新备份 -> 最终复检 -> 归档旧件 -> 写盘
         i_write_fn = src.index("public static OpResult Write(")
         i_restore_fn = src.index("public static OpResult Restore(")
         i_usage = src.index("var bstate = CheckBackupUsage(bdir", i_write_fn)
         i_save = src.index("bname = SaveBackupVerified(backupBytes", i_usage)
         i_pre = src.index("// 写入前再次核对句柄身份、布局与目标块未被外部修改（此时尚未归档旧件）", i_save)
-        i_arch = src.index("string aerr = ArchiveBackupOld(existingPath", i_pre)
+        i_prev = src.index("prevBackupBytes = File.ReadAllBytes(existingPath)", i_pre)
+        i_arch = src.index("string aerr = ArchiveBackupOld(existingPath", i_prev)
         i_write = src.index("buf = (byte[])expectedPost.Clone()", i_arch)
         self.assertLess(i_usage, i_save)
         self.assertLess(i_save, i_pre)
-        self.assertLess(i_pre, i_arch)
+        self.assertLess(i_pre, i_prev)
+        self.assertLess(i_prev, i_arch)
         self.assertLess(i_arch, i_write)
         self.assertLess(i_write, i_restore_fn)
-        # 覆盖确认绑定候选/状态；迁移发生在确认后
+        # 覆盖确认绑定候选/状态/实测布局；候选消失停止
         self.assertIn("StateConfirmed(overwriteState, bstate)", src)
+        self.assertIn("string.Equals(overwriteLayout, layoutSha", src)
+        self.assertIn("确认绑定的备份候选已消失", src)
         self.assertIn("BackupCandidateToken", src)
         # 回退成功/未知都经 FinalizeRollbackState 结构化处理活动备份
         self.assertGreaterEqual(src.count("FinalizeRollbackState(rb0"), 3)
         self.assertIn("FinalizeRollbackState(rb0.code, rb0.msg", src)
         self.assertNotIn("StartsWith(\"成功\"", src)
-        # 恢复（限定 Restore 内）先完整扫描唯一候选/迁移旧 v5，再做布局/摘要校验
+        # 恢复（限定 Restore 内）：先完整扫描唯一 v6 候选，旧文件仅列路径；再做布局/摘要校验
         i_scan = src.index("var scan = ScanBackups(bdir, hi, di2.Model)", i_restore_fn)
-        i_migrate = src.index("TryMigrateLegacyV5(scan.LegacySame[0]", i_scan)
-        i_vbd = src.index("ValidateBackupForDisk(best", i_migrate)
+        i_legacy = src.index("if (scan.LegacyFiles.Count > 0)", i_scan)
+        i_vbd = src.index("ValidateBackupForDisk(best", i_legacy)
         i_lay = src.index("AnalyzeHandleLayout(h, bs, hi.Len, out _", i_vbd)
-        self.assertLess(i_scan, i_migrate)
-        self.assertLess(i_migrate, i_vbd)
+        self.assertLess(i_scan, i_legacy)
+        self.assertLess(i_legacy, i_vbd)
         self.assertLess(i_vbd, i_lay)
-        # 活动备份还原顺序：先无覆盖恢复旧件并验证，再删除新备份
+        # 活动备份还原顺序：先无覆盖移动恢复旧件，再回读内容比对，确认完整后才删除新备份
         i_restore = src.index("private static (bool ok, string note) RestoreActiveBackupAfterRollback(")
         i_move_old = src.index("File.Move(archivedPath, prevPath)", i_restore)
-        i_del_new = src.index("string rem = DeleteBackupFile(newPath)", i_restore)
-        self.assertLess(i_move_old, i_del_new)
+        i_read_old = src.index("got = File.ReadAllBytes(prevPath)", i_move_old)
+        i_cmp_old = src.index("got.AsSpan().SequenceEqual(prevBytes)", i_read_old)
+        i_del_new = src.index("string rem = DeleteBackupFile(newPath)", i_cmp_old)
+        self.assertLess(i_move_old, i_read_old)
+        self.assertLess(i_read_old, i_cmp_old)
+        self.assertLess(i_cmp_old, i_del_new)
         self.assertIn("无法自动确定备份", src)
         self.assertNotIn("catch { return Array.Empty<string>(); }", src)
         with open(os.path.join(ROOT, "win", "PageHome.cs"), encoding="utf-8") as f:
             page = f.read()
         for token in ("CheckExistingBackup", "NeedsOverwriteConfirmation",
-                      "overwriteCandidate", "overwriteState", "confirmCount",
-                      "BackupCandidate", "LayoutChanged", "LegacyV5",
+                      "overwriteCandidate", "overwriteState", "overwriteLayout",
+                      "confirmCount", "BackupCandidate", "BackupLayoutSha256",
+                      "LayoutChanged", "确认后备份候选、状态或磁盘布局已发生变化",
                       "该盘已有原始备份", "本次操作前状态",
                       ".old（不参与自动恢复；若前次尚未恢复",
-                      "v6 原始扇区备份", "旧版 v2/v3/v4/v5"):
+                      "当前版本（v6）原始扇区备份", "旧版 v2/v3/v4/v5"):
             self.assertIn(token, page, token)
+        self.assertNotIn("LegacyV5", page)
         self.assertNotIn("overwriteBackup: true", page)
         for removed in ("confirmed v4", "记录链", "快照", "断链"):
             self.assertNotIn(removed, page, removed)

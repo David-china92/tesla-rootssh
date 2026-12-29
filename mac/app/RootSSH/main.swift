@@ -379,6 +379,7 @@ extension Backend {
         var overwriteBackup = false
         var overwriteCandidate = ""
         var overwriteState = ""
+        var overwriteLayout = ""
         var confirmCount = 0
         busy = true
         defer { busy = false }
@@ -390,7 +391,8 @@ extension Backend {
         let exe = Bundle.main.executablePath ?? Paths.scriptsDir + "/../MacOS/RootSSH"
         while true {
             let owArg = overwriteBackup
-                ? " --overwrite-backup --overwrite-candidate \(Backend.q(overwriteCandidate)) --overwrite-state \(Backend.q(overwriteState))"
+                ? " --overwrite-backup --overwrite-candidate \(Backend.q(overwriteCandidate))"
+                    + " --overwrite-state \(Backend.q(overwriteState)) --overwrite-layout \(Backend.q(overwriteLayout))"
                 : ""
             let inner = "\(Backend.q(exe)) --write-tail \(Backend.q(target.device)) \(Backend.q(ip)) --allow-dedicated\(owArg) \(expectArgs(target))"
             let wrapped = inner + "; echo __EXIT=$?"
@@ -426,17 +428,16 @@ extension Backend {
                     }
                     let st = Backend.jsonString(res.json, "backup_state") ?? ""
                     let tok = Backend.jsonString(res.json, "backup_candidate") ?? ""
-                    if tok.isEmpty {
-                        usbMsg = "❌ 备份冲突结果缺少候选标识，已停止写入（未修改原盘），请人工核对。"
+                    let lay = Backend.jsonString(res.json, "backup_layout_sha256") ?? ""
+                    if tok.isEmpty || lay.isEmpty {
+                        usbMsg = "❌ 备份冲突结果缺少候选或布局标识，已停止写入（未修改原盘），请人工核对。"
                         return
                     }
                     let extra: String
                     if st == "layout_changed" {
                         extra = "当前磁盘布局与已有备份时不一致，请特别核对是否仍是同一用途的专用盘；旧备份布局与当前不符。\n\n"
-                    } else if st == "legacy_v5" {
-                        extra = "发现旧版 v5 原始备份，将在确认后迁移为 v6 并归档旧文件。\n\n"
                     } else if confirmCount > 0 {
-                        extra = "确认后备份候选或磁盘状态已发生变化，请重新核对。\n\n"
+                        extra = "确认后备份候选、状态或磁盘布局已发生变化，请重新核对。\n\n"
                     } else {
                         extra = ""
                     }
@@ -447,6 +448,7 @@ extension Backend {
                         overwriteBackup = true
                         overwriteCandidate = tok
                         overwriteState = st
+                        overwriteLayout = lay
                         confirmCount += 1
                         usbMsg = "③ 已确认覆盖候选（\(st)），正在重试写入…"
                         continue
@@ -499,7 +501,7 @@ extension Backend {
         let desc = diskDesc(target)
         if !confirmDedicated(
             title: "确认恢复 U 盘原扇区",
-            text: "将把唯一的原始扇区备份写回 \(desc)。\n\n只接受与当前盘 UUID 强标识、容量、块长、位置、布局和摘要均匹配的 v5 原始扇区备份（旧版 v2/v3/v4、残缺、身份不符及 GPT 元数据布局一律拒绝）；找不到或多份匹配时停止自动选择并提示人工核对；恢复前核对布局与盘面状态，只替换目标区并整块回读验证；盘面已是原文时直接返回不写。\n\n恢复写入仍可能覆盖该盘当前内容，请确认这是要恢复的专用盘。确认继续恢复？",
+            text: "将把唯一的原始扇区备份写回 \(desc)。\n\n只接受与当前盘 UUID 强标识、容量、块长、位置、布局和摘要均匹配的当前版本（v6）原始扇区备份（旧版 v2/v3/v4/v5 及裸 .bak 不兼容，需先用原盘重新制作备份后再恢复；残缺、身份不符及 GPT 元数据布局一律拒绝）；找不到或多份匹配时停止自动选择并提示人工核对；恢复前核对布局与盘面状态，只替换目标区并整块回读验证；盘面已是原文时直接返回不写。\n\n恢复写入仍可能覆盖该盘当前内容，请确认这是要恢复的专用盘。确认继续恢复？",
             okTitle: "继续恢复") {
             usbMsg = "已取消恢复。"; return
         }
@@ -1969,7 +1971,7 @@ struct ModelManagerView: View {
 struct RootSSHApp: App {
     init() {
         // 隐藏子命令：以 RootSSH.app 自身身份写盘（TCC 归属才会是本 App）。
-        // 用法：RootSSH --write-tail /dev/rdiskN "IP1 IP2" [--allow-dedicated] [--overwrite-backup --overwrite-candidate TOKEN --overwrite-state STATE] [--expect-id ...]
+        // 用法：RootSSH --write-tail /dev/rdiskN "IP1 IP2" [--allow-dedicated] [--overwrite-backup --overwrite-candidate TOKEN --overwrite-state STATE --overwrite-layout LAYOUT] [--expect-id ...]
         let a = CommandLine.arguments
         if a.count >= 3, a[1] == "--write-tail" {
             let ips = a.count >= 4 ? a[3] : ""
@@ -1984,6 +1986,7 @@ struct RootSSHApp: App {
                                          overwriteBackup: overwriteBackup,
                                          overwriteCandidate: opt("--overwrite-candidate"),
                                          overwriteState: opt("--overwrite-state"),
+                                         overwriteLayout: opt("--overwrite-layout"),
                                          expectId: opt("--expect-id"),
                                          expectTotal: opt("--expect-total").flatMap(Int.init),
                                          expectBps: opt("--expect-bps").flatMap(Int.init),
