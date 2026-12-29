@@ -161,7 +161,7 @@ internal static class PageHome
         }; Add(log);
         void Log(string t) => log.AppendText($"[{DateTime.Now:HH:mm:ss}] {t}\r\n");
         y += 216;
-        var usage = Ui.Sub1("用法：插好专用 U 盘（空盘或已完整备份）→ 点「一键制作」并确认 → 把 U 盘插到车机等 3~5 秒再拔掉 → 通道连通后自动读取配置。电脑和车机必须在同一个可互通的 Wi-Fi；换 Wi-Fi 后要重新制作一次 U 盘。");
+        var usage = Ui.Sub1("用法：插好带可靠且不重复序列号、有效 MBR 布局的专用 U 盘（空盘；已有原始备份时需明确确认覆盖）→ 点「一键制作」并确认 → 把 U 盘插到车机等 3~5 秒再拔掉 → 通道连通后自动读取配置。电脑和车机必须在同一个可互通的 Wi-Fi；换 Wi-Fi 后要重新制作一次 U 盘。");
         usage.Location = new Point(20, y); usage.MaximumSize = new Size(1040, 0); Add(usage);
 
         void RefreshStatus() { status.Text = StatusText(); }
@@ -196,16 +196,27 @@ internal static class PageHome
                 ? "目标扇区：位于所有分区/分区表元数据之外且当前为空（可证明空闲）。"
                 : $"目标扇区：有效布局但无法证明空闲（{preReason}），继续可能覆盖文件内容或分区元数据。";
             var confirm = MessageBox.Show(
-                $"将向 PhysicalDrive{target.Index}（{target.Model}，{target.DiskLength / 1e9:F1} GB，LBA {target.Lba}，逻辑块 {target.BytesPerSector} 字节，块内偏移 {target.InSector} 字节）写入触发载荷。\n\n{idleText}\n\n仅支持带可靠且不重复序列号、非 GPT（有效 MBR）布局的专用空盘（弱身份/占位/GPT 元数据布局已由预检阻止）。本工具不保证保留盘上原有文件；请仅使用专用空盘或已完整备份的盘。\n确认继续写入？",
+                $"将向 PhysicalDrive{target.Index}（{target.Model}，{target.DiskLength / 1e9:F1} GB，LBA {target.Lba}，逻辑块 {target.BytesPerSector} 字节，块内偏移 {target.InSector} 字节）写入触发载荷。\n\n{idleText}\n\n仅支持带可靠且不重复序列号、非 GPT（有效 MBR）布局的专用空盘（弱身份/占位/GPT 元数据布局已由预检阻止）。本工具不保证保留盘上原有文件；请仅使用专用空盘。\n确认继续写入？",
                 "确认写入专用 U 盘", MessageBoxButtons.YesNo, MessageBoxIcon.Warning, MessageBoxDefaultButton.Button2);
             if (confirm != DialogResult.Yes) { Log("已取消写入。"); return; }
+            bool overwriteBackup = false;
+            if (UsbDisk.HasExistingOriginalBackup(target.Index))
+            {
+                var ow = MessageBox.Show(
+                    "该盘已有原始备份。请先恢复或确认用途；继续写入将把旧原始备份归档为 .old（不参与自动恢复），并保存一份新的原始备份。\n\n确认覆盖原始备份？",
+                    "该盘已有原始备份", MessageBoxButtons.YesNo, MessageBoxIcon.Warning,
+                    MessageBoxDefaultButton.Button2);
+                if (ow != DialogResult.Yes) { Log("已取消写入（该盘已有原始备份，未修改原盘）。"); return; }
+                overwriteBackup = true;
+            }
             SetBusy(true);
             try
             {
                 ServiceMgr.Start(out var sm); Log(sm);
                 Log($"正在写 PhysicalDrive{target.Index}（LBA {target.Lba}，块内偏移 {target.InSector} 字节），只写末 512 字节…");
                 var cmd = BuildTrigger(ip);
-                var r = UsbDisk.Write(target.Index, cmd, dedicatedConfirmed: true, expected: target);
+                var r = UsbDisk.Write(target.Index, cmd, dedicatedConfirmed: true,
+                                      overwriteBackup: overwriteBackup, expected: target);
                 Log(r.Msg);
                 if (r.IdentityMismatch)
                 {
@@ -245,7 +256,7 @@ internal static class PageHome
                 return;
             }
             var confirm = MessageBox.Show(
-                $"将把备份的原扇区写回 PhysicalDrive{target.Index}（{target.Model}，{target.DiskLength / 1e9:F1} GB，LBA {target.Lba}，块内偏移 {target.InSector} 字节）。\n\n只接受可靠序列号强身份且与当前盘序列号匹配的 confirmed v4 原始扇区备份（旧版 v2/v3、预备未确认、残缺、快照、断链、多原件歧义、身份不足/不符及 GPT 元数据布局一律拒绝）；恢复前核对布局与已验证记录链，只替换目标区并整块回读验证；已是原文直接返回不写。\n\n恢复写入仍可能覆盖该盘当前内容，请确认这是要恢复的专用盘。\n确认继续恢复？",
+                $"将把备份的原扇区写回 PhysicalDrive{target.Index}（{target.Model}，{target.DiskLength / 1e9:F1} GB，LBA {target.Lba}，块内偏移 {target.InSector} 字节）。\n\n只接受可靠序列号强身份且与当前盘序列号、容量、块长、位置、布局和摘要匹配的 v5 原始扇区备份（旧版 v2/v3/v4、残缺、身份不足/不符及 GPT 元数据布局一律拒绝）；找不到或多份匹配时停止自动选择并提示人工核对，绝不按时间/随机数/内容特征猜测；恢复前核对布局与盘面状态，只替换目标区并整块回读验证；已是原文直接返回不写。\n\n恢复写入仍可能覆盖该盘当前内容，请确认这是要恢复的专用盘。\n确认继续恢复？",
                 "确认恢复 U 盘原扇区", MessageBoxButtons.YesNo, MessageBoxIcon.Warning, MessageBoxDefaultButton.Button2);
             if (confirm != DialogResult.Yes) { Log("已取消恢复。"); return; }
             SetBusy(true);

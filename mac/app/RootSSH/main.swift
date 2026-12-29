@@ -208,21 +208,26 @@ final class Backend: ObservableObject {
                          json: p.json, raw: p.raw, msg: p.msg)
     }
 
-    /// 确认前无提权预检：GPT 等禁止布局在确认框前就阻止（写入时仍会做完整严格校验）
-    nonisolated static func preflight(_ dev: String) -> (blocked: Bool, reason: String) {
+    /// 确认前无提权预检（不提升权限，仅基于 diskutil 信息与备份目录，不读原始盘面/不校验 CRC 与空闲）：
+    /// 只对明确支持的非 GPT MBR 布局允许进入确认；退出码非 0、JSON 缺字段/类型不对或未知结果一律阻止。
+    nonisolated static func preflight(_ dev: String) -> (blocked: Bool, reason: String, hasBackup: Bool) {
         let cmd = "cd \(q(Paths.scriptsDir)) && \(Paths.python) "
             + "\(q(Paths.scriptsDir + "/make_usb.py")) --preflight \(q(dev))"
-        let (_, o) = run(cmd, env: ["PYTHONPATH": Paths.vendor])
+        let (rc, o) = run(cmd, env: ["PYTHONPATH": Paths.vendor])
         let p = ResultParser.parse(o)
-        guard let j = p.json, let okV = ResultParser.strictBool(j, "ok") else {
-            return (true, "预检失败/结果未知：" + String(o.suffix(200)))
+        guard let j = p.json else {
+            return (true, "预检失败/结果未知（退出码 \(rc)）：" + String(o.suffix(200)), false)
         }
-        let forbidden = ResultParser.strictBool(j, "forbidden") ?? false
+        guard let okV = ResultParser.strictBool(j, "ok"),
+              let forbiddenV = ResultParser.strictBool(j, "forbidden") else {
+            return (true, "预检结果缺少严格布尔字段 ok/forbidden，已阻止：" + String(o.suffix(200)), false)
+        }
+        let hasBackup = ResultParser.strictBool(j, "has_backup") ?? false
         let reason = ResultParser.strictString(j, "reason") ?? ""
-        if forbidden || !okV {
-            return (true, reason.isEmpty ? "预检未通过（禁止的布局或目标盘不可用）" : reason)
+        if rc != 0 || forbiddenV || !okV {
+            return (true, reason.isEmpty ? "预检未通过（退出码 \(rc)，禁止的布局或目标盘不可用）" : reason, hasBackup)
         }
-        return (false, reason)
+        return (false, reason, hasBackup)
     }
 
     /// 写入/恢复前的明确确认（默认按钮为取消，必须主动点继续）
@@ -360,9 +365,19 @@ extension Backend {
         let desc = diskDesc(target)
         if !confirmDedicated(
             title: "确认写入专用 U 盘",
-            text: "将向 \(desc) 的末尾 N-2 扇区写入触发载荷。\n\n本工具不保证保留盘上原有文件：若目标区间落在分区/文件系统内，可能覆盖文件内容或分区元数据。\n\n仅支持带可靠 UUID、非 GPT（目标不得落在 GPT 元数据区域）的有效布局专用空盘（或已完整备份的盘）。确认继续写入？",
+            text: "将向 \(desc) 的末尾 N-2 扇区写入触发载荷。\n\n本工具不保证保留盘上原有文件：若目标区间落在分区/文件系统内，可能覆盖文件内容或分区元数据。\n\n仅支持带可靠 UUID、非 GPT（目标不得落在 GPT 元数据区域）的有效 MBR 布局专用空盘。预检不提升权限，也不替代实际写入前的严格校验。确认继续写入？",
             okTitle: "继续写入") {
             usbMsg = "已取消写入。"; return
+        }
+        var overwriteBackup = false
+        if pre.hasBackup {
+            if !confirmDedicated(
+                title: "该盘已有原始备份",
+                text: "该盘已有原始备份。请先恢复或确认用途；继续写入将把旧原始备份归档为 .old（不参与自动恢复），并保存一份新的原始备份。确认覆盖原始备份？",
+                okTitle: "确认覆盖原始备份") {
+                usbMsg = "已取消写入（该盘已有原始备份，未修改原盘）。"; return
+            }
+            overwriteBackup = true
         }
         busy = true
         defer { busy = false }
@@ -372,7 +387,8 @@ extension Backend {
         // 用 App 自身二进制写盘（不是 python）：TCC 的授权归属是真正执行 open() 的进程，
         // 走 python 时归属 python3.13，用户在「完全磁盘访问」里给 RootSSH.app 勾选不生效。
         let exe = Bundle.main.executablePath ?? Paths.scriptsDir + "/../MacOS/RootSSH"
-        let inner = "\(Backend.q(exe)) --write-tail \(Backend.q(target.device)) \(Backend.q(ip)) --allow-dedicated \(expectArgs(target))"
+        let owArg = overwriteBackup ? " --overwrite-backup" : ""
+        let inner = "\(Backend.q(exe)) --write-tail \(Backend.q(target.device)) \(Backend.q(ip)) --allow-dedicated\(owArg) \(expectArgs(target))"
         let wrapped = inner + "; echo __EXIT=$?"
         let osa = "do shell script \(Backend.osaq(wrapped)) with administrator privileges"
         let (rc, o) = Backend.run("osascript -e \(Backend.q(osa))")
@@ -442,7 +458,7 @@ extension Backend {
         let desc = diskDesc(target)
         if !confirmDedicated(
             title: "确认恢复 U 盘原扇区",
-            text: "将把备份的原扇区写回 \(desc)。\n\n只接受与当前盘 UUID 强标识、容量、块长、位置完全匹配的 confirmed v4 原始扇区备份（旧版 v2/v3、预备未确认、残缺、快照、断链、身份不符及 GPT 元数据布局一律拒绝）；多个不同原件均匹配时停止自动选择；恢复前核对布局与已验证记录链，只替换目标区并整块回读验证；盘面已是原文时直接返回不写。\n\n恢复写入仍可能覆盖该盘当前内容，请确认这是要恢复的专用盘。确认继续恢复？",
+            text: "将把唯一的原始扇区备份写回 \(desc)。\n\n只接受与当前盘 UUID 强标识、容量、块长、位置、布局和摘要均匹配的 v5 原始扇区备份（旧版 v2/v3/v4、残缺、身份不符及 GPT 元数据布局一律拒绝）；找不到或多份匹配时停止自动选择并提示人工核对；恢复前核对布局与盘面状态，只替换目标区并整块回读验证；盘面已是原文时直接返回不写。\n\n恢复写入仍可能覆盖该盘当前内容，请确认这是要恢复的专用盘。确认继续恢复？",
             okTitle: "继续恢复") {
             usbMsg = "已取消恢复。"; return
         }
@@ -1912,17 +1928,19 @@ struct ModelManagerView: View {
 struct RootSSHApp: App {
     init() {
         // 隐藏子命令：以 RootSSH.app 自身身份写盘（TCC 归属才会是本 App）。
-        // 用法：RootSSH --write-tail /dev/rdiskN "IP1 IP2" [--allow-dedicated] [--expect-id ... --expect-total ... --expect-bps ... --expect-lba ... --expect-in-sector ...]
+        // 用法：RootSSH --write-tail /dev/rdiskN "IP1 IP2" [--allow-dedicated] [--overwrite-backup] [--expect-id ... --expect-total ... --expect-bps ... --expect-lba ... --expect-in-sector ...]
         let a = CommandLine.arguments
         if a.count >= 3, a[1] == "--write-tail" {
             let ips = a.count >= 4 ? a[3] : ""
             let allowDedicated = a.contains("--allow-dedicated")
+            let overwriteBackup = a.contains("--overwrite-backup")
             func opt(_ flag: String) -> String? {
                 if let i = a.firstIndex(of: flag), i + 1 < a.count { return a[i + 1] }
                 return nil
             }
             let out = DiskWriter.runJSON(dev: a[2], cmd: RootSSHApp.triggerCmd(ips),
                                          allowDedicated: allowDedicated,
+                                         overwriteBackup: overwriteBackup,
                                          expectId: opt("--expect-id"),
                                          expectTotal: opt("--expect-total").flatMap(Int.init),
                                          expectBps: opt("--expect-bps").flatMap(Int.init),

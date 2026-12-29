@@ -5,21 +5,25 @@
 只写 U 盘「倒数第 2 扇区」(512 字节)。不保证保留盘内原有文件：无法证明
 目标区间空闲时默认拒绝，仅确认使用已备份的专用盘（--force-dedicated）才继续。
 只支持有效 MBR/非 GPT 布局；目标落在 GPT 元数据区域的新写入与恢复均被禁止。
-写入前把原扇区按带合法 UUID 介质标识/容量/块长/位置/布局/写后状态/载荷/记录链/
-严格时间戳/状态（prepared→confirmed）的 v4（TRSBAK4 / trs-bak-4）格式备份并校验，
-写入后整块回读一致才原子确认记录，失败按身份核对回退；另有「扇区检查 / 恢复原扇区」。
+写入前把原扇区按带合法 UUID 介质标识/容量/块长/位置/布局/写后/载荷/严格时间戳的
+v5（TRSBAK5 / trs-bak-5）唯一原始备份格式原子写入并回读校验，成功后才修改原盘；
+改盘失败用这份唯一原始备份回退；没有快照链或两阶段状态机。
+同一磁盘已有有效原始备份时默认拒绝并提示「该盘已有原始备份，请先恢复或确认用途」；
+仅显式 --overwrite-backup（或界面明确确认）才允许覆盖，旧原件归档为 .old（不参与自动恢复）。
 目标盘必须带可靠且不重复的合法 UUID；弱身份/占位/重复盘不列出、拒绝操作并在刷新清空选择。
-显式 --bak 恢复同样要求强身份与 confirmed v4 原件；旧版 v2/v3、prepared、残缺、断链、
-快照、多原件歧义及 GPT 元数据布局备份一律拒绝（本版不提供 GPT 元数据备份的生成/恢复路径）。
+自动恢复只在能唯一确定一份可信原始备份时进行；0 份/多份/不确定一律拒绝并提示人工核对；
+显式 --bak 同样要求强身份与摘要校验；旧版 v2/v3/v4、残缺及 GPT 元数据布局备份一律拒绝。
 
 子命令（供 SwiftUI app 调用）：
   --info                 输出 JSON 数组（可用盘/排除原因），成功退出码 0
-  --preflight DEV        无提权预检：GPT 等禁止布局在确认前即返回 forbidden=true，失败退出码 1
+  --preflight DEV        无提权预检（不提升权限，仅基于 diskutil 信息）：仅明确支持的
+                         非 GPT MBR 布局返回 ok=true；未知/GPT/异常结果 forbidden=true 退出码 1；
+                         并返回 has_backup 供界面确认是否覆盖原始备份。实际写入仍严格读盘校验
   --inspect DEV          输出单个 JSON 对象（ok=true/false）；失败退出码 1
   --diag DEV             输出单个 JSON 对象（ok=true/false）；失败退出码 1
-  --restore DEV --yes [--bak F]  恢复 confirmed v4 原件；先核对期望再在设备锁内选择/校验备份，
+  --restore DEV --yes [--bak F]  恢复唯一/显式原始备份；先核对期望再在设备锁内选择/校验备份，
                          必须 --yes；失败输出 ok=false JSON 且退出码 1
-  --device DEV --ips "..." --yes [--force-dedicated]  写入；失败 JSON ok=false 退出码 1
+  --device DEV --ips "..." --yes [--force-dedicated] [--overwrite-backup]  写入；失败 JSON ok=false
   --image/--size-mb/--hex  旧造整盘镜像路径（测试/离线，不触碰真实设备）
 """
 import argparse
@@ -111,18 +115,22 @@ def find_backup(dev):
 
 
 def preflight(dev):
-    """无提权预检：先排除系统盘/弱身份/重复标识/GPT 等禁止布局，供确认框前调用。"""
+    """无提权预检（不提升权限，仅基于 diskutil 信息与备份目录，不读取原始盘面/不校验 CRC 与空闲）：
+    仅明确支持的非 GPT MBR 布局允许进入确认；未知/异常结果一律 forbid，供确认框前调用。"""
     try:
         info = usbdisk.validate_target(dev)
     except Exception as e:
-        return dict(ok=False, forbidden=True, state='forbidden', reason=str(e))
-    content = str(info.get('content') or '')
-    if 'GUID_partition_scheme' in content or 'GPT' in content.upper():
+        return dict(ok=False, forbidden=True, state='forbidden', reason=str(e), has_backup=False)
+    content = str(info.get('content') or '').strip()
+    norm = content.lower()
+    if norm not in ('fdisk_partition_scheme', 'mbr_partition_scheme'):
         return dict(ok=False, forbidden=True, state='forbidden',
-                    reason='不支持的布局：该盘为 GPT 分区表（目标扇区 N-2 落在 GPT 元数据区域），'
-                           '本版本禁止覆盖 GPT 元数据，已拒绝；请换用 MBR/非 GPT 专用盘')
+                    reason='不支持的布局（Content=%r）：仅支持非 GPT 的有效 MBR 布局；'
+                           '预检不提升权限，不替代写入时的原始盘面严格校验' % content,
+                    has_backup=usbdisk.has_existing_backup(info))
     return dict(ok=True, forbidden=False, state='confirm',
-                reason='目标盘为非 GPT 布局；写入时仍会严格核对分区/CRC/GUID/空闲并需明确确认专用盘')
+                has_backup=usbdisk.has_existing_backup(info),
+                reason='目标盘为非 GPT MBR 布局；预检不提升权限，实际写入仍会严格核对分区/CRC/GUID/空闲并需确认专用盘')
 
 
 def restore(dev, bak=None, confirmed=False, expect=None):
@@ -175,19 +183,20 @@ def _write_diag_log(dev, exc):
         return ''
 
 
-def make_tail(dev, ips, yes, allow_dedicated=False, expect=None):
+def make_tail(dev, ips, yes, allow_dedicated=False, expect=None, overwrite_backup=False):
     if not yes:
         return dict(ok=False, msg='需要 --yes 确认', identity_mismatch=False)
     if not ips:
         return dict(ok=False, msg='没有候选 IP', identity_mismatch=False)
     try:
         r = usbdisk.write_tail(dev, trigger_cmd(ips).encode(),
-                               allow_dedicated=allow_dedicated, expect=expect)
-        return dict(ok=True, lba=r['lba'], backup=r['backup'], kind=r['kind'],
+                               allow_dedicated=allow_dedicated, expect=expect,
+                               overwrite_backup=overwrite_backup)
+        return dict(ok=True, lba=r['lba'], backup=r['backup'],
                     model=r['info']['model'], sectors=r['info']['sectors'],
                     unmounted=r.get('unmounted') or [],
                     idle=r.get('idle'), idle_reason=r.get('idle_reason') or '',
-                    in_sector=r.get('in_sector'),
+                    in_sector=r.get('in_sector'), overwritten=r.get('overwritten', False),
                     write_state=r['write_state'], verify_state=r['verify_state'],
                     rollback_state=r['rollback_state'], identity_mismatch=False)
     except usbdisk.IdentityMismatch as e:
@@ -212,6 +221,7 @@ def main():
     ap.add_argument('--ips', default=None)
     ap.add_argument('--yes', action='store_true')
     ap.add_argument('--force-dedicated', action='store_true')
+    ap.add_argument('--overwrite-backup', action='store_true')
     ap.add_argument('--image', metavar='IMG')
     ap.add_argument('--size-mb', type=int, default=64)
     ap.add_argument('--hex', action='store_true')
@@ -254,7 +264,7 @@ def main():
         sys.exit(0 if res.get('ok') else 1)
     if a.device:
         ips = a.ips.split() if a.ips else pc_ips()
-        res = make_tail(a.device, ips, a.yes, a.force_dedicated, expect)
+        res = make_tail(a.device, ips, a.yes, a.force_dedicated, expect, a.overwrite_backup)
         print(json.dumps(res, ensure_ascii=False))
         sys.exit(0 if res.get('ok') else 1)
 
