@@ -60,5 +60,5 @@ class H(BaseHTTPRequestHandler):
         pass
 
 if __name__ == '__main__':
-    log('READY port=8000')
-    ThreadingHTTPServer(('0.0.0.0', 8000), H).serve_forever()
+    log('READY port=18000')
+    ThreadingHTTPServer(('0.0.0.0', 18000), H).serve_forever()

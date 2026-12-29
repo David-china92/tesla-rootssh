@@ -33,3 +33,6 @@ Thumbs.db
 desktop.ini
 .vscode/
 .idea/
+
+# ── 本地车机备份（含个人车辆数据，不入库）──
+backups/

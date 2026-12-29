@@ -204,8 +204,9 @@ def apply_lib(gid):
     g = BY_ID[gid]
     steps = []
 
-    ok, o, e = ssh_ok("echo 0 > %s && cat %s" % (XPIN, XPIN), timeout=20)
-    steps.append({"step": "关闭 xpin", "ok": ok, "detail": (o or e).strip()})
+    ok, o, e = ssh_ok("if [ -e %s ]; then echo 0 > %s && cat %s; else echo SKIP_NO_XPIN; fi" % (XPIN, XPIN, XPIN), timeout=20)
+    _xpin_skip = "SKIP_NO_XPIN" in (o or "")
+    steps.append({"step": "关闭 xpin" + ("（本机无 xpin 模块，跳过）" if _xpin_skip else ""), "ok": ok, "detail": (o or e).strip()})
     if not ok:
         return {"ok": False, "msg": "关闭 xpin 失败：%s" % e, "steps": steps}
 

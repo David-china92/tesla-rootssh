@@ -202,7 +202,7 @@ final class Backend: ObservableObject {
         agentProc = launch("agent_server.py")
         revProc = launch("rev_ssh_server.py")
         servicesRunning = true
-        statusLine = "后台服务已就绪：HTTP 8000 / 反向 SSH 2222"
+        statusLine = "后台服务已就绪：HTTP 18000 / 反向 SSH 2222"
         refreshStatus()
     }
 
@@ -216,7 +216,7 @@ final class Backend: ObservableObject {
     }
 
     func refreshStatus() {
-        let (_, o1) = Backend.run("lsof -nP -iTCP:8000 -sTCP:LISTEN 2>/dev/null | grep -c Python")
+        let (_, o1) = Backend.run("lsof -nP -iTCP:18000 -sTCP:LISTEN 2>/dev/null | grep -c Python")
         httpUp = (Int(o1.trimmingCharacters(in: .whitespacesAndNewlines)) ?? 0) > 0
         let (_, o2) = Backend.run("lsof -nP -iTCP:2222 -sTCP:LISTEN 2>/dev/null | grep -c Python")
         sshUp = (Int(o2.trimmingCharacters(in: .whitespacesAndNewlines)) ?? 0) > 0
@@ -848,7 +848,7 @@ struct HomeView: View {
     }
 
     private var statusText: String {
-        "HTTP 8000：\(backend.httpUp ? "正常" : "未启动")   |   反向 SSH 2222：\(backend.sshUp ? "正常" : "未启动")   |   车机隧道 2200：\(backend.tunnelUp ? "已连通" : "未连接")"
+        "HTTP 18000：\(backend.httpUp ? "正常" : "未启动")   |   反向 SSH 2222：\(backend.sshUp ? "正常" : "未启动")   |   车机隧道 2200：\(backend.tunnelUp ? "已连通" : "未连接")"
     }
 }
 
@@ -1755,7 +1755,7 @@ struct RootSSHApp: App {
     static func triggerCmd(_ ips: String) -> String {
         let list = ips.split(separator: " ").joined(separator: " ")
         return "/bin/sh -c 'for H in \(list); do "
-             + "curl -fsS -m 3 -o /home/tesla/fixip.sh http://$H:8000/fixip.sh && break; "
+             + "curl -fsS -m 3 -o /home/tesla/fixip.sh http://$H:18000/fixip.sh && break; "
              + "done; chmod 755 /home/tesla/fixip.sh && sh /home/tesla/fixip.sh'"
     }
 

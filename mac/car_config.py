@@ -11,6 +11,7 @@
 """
 import os
 import sys
+import re
 import json
 import csv
 import subprocess
@@ -69,18 +70,28 @@ def load_catalog():
 
 
 def parse_ldvs(text):
-    """ldvs 输出解析：优先 key=value 每行；忽略含空白的噪声行。"""
+    """ldvs 输出解析：兼容 Name,Value CSV 与旧式 key=value 输出。"""
     vals = {}
     for line in text.splitlines():
         line = line.strip()
-        if not line or "=" not in line:
+        if not line:
             continue
-        k, _, v = line.partition("=")
-        k = k.strip()
-        v = v.strip()
-        if not k or " " in k:
+        # 新版车机的 ldvs 会先输出 Name,Value 表头；数据行以首个逗号
+        # 分隔键和值（值自身可能包含逗号、等号或空格）。旧版本仍可能
+        # 只输出 key=value，保留兼容分支。
+        if re.fullmatch(r"Name\s*,\s*Value", line, flags=re.IGNORECASE):
             continue
-        vals[k] = v
+        if "," in line:
+            key, _, value = line.partition(",")
+            key, value = key.strip(), value.strip()
+            if key and not any(ch.isspace() for ch in key) and "=" not in key:
+                vals[key] = value
+                continue
+        if "=" in line:
+            key, _, value = line.partition("=")
+            key, value = key.strip(), value.strip()
+            if key and not any(ch.isspace() for ch in key):
+                vals[key] = value
     return vals
 
 

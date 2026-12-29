@@ -760,8 +760,8 @@ def apply_live(do_restart=True):
 
     # 5) 打开摄像头的 DataValue（Debug 服务可能刚起，带重试）
     cmd = ("i=0; ok=0; while [ $i -lt 10 ]; do "
-           "sdv %s true >/dev/null 2>&1; sleep 1; "
-           "v=$(lv %s 2>/dev/null); case \"$v\" in *true*) ok=1; break;; esac; "
+           "/usr/local/bin/sdv %s true >/dev/null 2>&1; sleep 1; "
+           "v=$(/usr/local/bin/lv %s 2>/dev/null); case \"$v\" in *true*) ok=1; break;; esac; "
            "i=$((i+1)); done; echo \"cam=$ok\"" % (CAM_DV, CAM_DV))
     ok, o, e = ssh_ok(cmd, timeout=60)
     steps.append({"step": "打开 %s" % CAM_DV, "ok": "cam=1" in (o or ""),
@@ -779,7 +779,7 @@ def revert_live():
         steps.append({"step": "卸载 hermes-livestream run", "ok": uok, "detail": udet})
     ok, o, e = ssh_ok("rm -f %s %s; echo cleaned" % (HL_PATCHED, HL_ORIG), timeout=30)
     steps.append({"step": "清理 hermes-livestream 副本", "ok": ok, "detail": (o or e).strip()})
-    ok, o, e = ssh_ok("sdv %s false; echo done" % CAM_DV, timeout=30)
+    ok, o, e = ssh_ok("/usr/local/bin/sdv %s false; echo done" % CAM_DV, timeout=30)
     steps.append({"step": "关闭 %s" % CAM_DV, "ok": ok, "detail": (o or e).strip()})
     return steps
 
@@ -806,8 +806,8 @@ def status():
         "echo \"sv=$(sv list 2>/dev/null | grep -c . )\";"
         "echo \"hlmount=$(awk '$2==\"%s\"{print \"yes\"}' /proc/mounts)\";"
         "echo \"hlrun=$(sv status %s 2>/dev/null | head -1)\";"
-        "echo \"camdv=$(lv %s 2>/dev/null || echo NA)\";"
-        "sdv 2>/dev/null | grep -E 'CamViewerServiceEnabled' || true;"
+        "echo \"camdv=$(/usr/local/bin/lv %s 2>/dev/null || echo NA)\";"
+        "/usr/local/bin/sdv 2>/dev/null | grep -E 'CamViewerServiceEnabled' || true;"
         "echo '__END__'"
     ) % (XPIN, BINPATH, PATCHED, BINPATH, FLAG, SVC, HERMES_RUN, HERMES_SVC, CAM_DV)
 
@@ -891,8 +891,9 @@ def apply(patches=None, do_restart=True):
                       "detail": "找不到符号，跳过 webcam 能力补丁：%s" % loc.get("msg", "")})
 
     # 1) 关 xpin：bind-mount 覆盖可执行文件会被 xpin 拒（buried_kind="verity"）
-    ok, o, e = ssh_ok("echo 0 > %s && cat %s" % (XPIN, XPIN), timeout=20)
-    steps.append({"step": "关闭 xpin", "ok": ok, "detail": (o or e).strip()})
+    ok, o, e = ssh_ok("if [ -e %s ]; then echo 0 > %s && cat %s; else echo SKIP_NO_XPIN; fi" % (XPIN, XPIN, XPIN), timeout=20)
+    _xpin_skip = "SKIP_NO_XPIN" in (o or "")
+    steps.append({"step": "关闭 xpin" + ("（本机无 xpin 模块，跳过）" if _xpin_skip else ""), "ok": ok, "detail": (o or e).strip()})
     if not ok:
         return {"ok": False, "msg": "关闭 xpin 失败：%s" % e, "steps": steps}
 
@@ -964,8 +965,8 @@ def apply(patches=None, do_restart=True):
                   "detail": (o or e).strip()})
 
     # 8) 持久开关
-    ok, o, e = ssh_ok("sdv FEATURE_CamViewerServiceEnabled true; "
-                      "sdv GUI_CamViewerServiceEnabled true; echo sdv_ok", timeout=40)
+    ok, o, e = ssh_ok("/usr/local/bin/sdv FEATURE_CamViewerServiceEnabled true; "
+                      "/usr/local/bin/sdv GUI_CamViewerServiceEnabled true; echo sdv_ok", timeout=40)
     steps.append({"step": "持久开关（sdv）", "ok": ok, "detail": (o or e).strip()[-300:]})
 
     # 9) 实时画面（Live Camera）：hermes-livestream 去 factory 门控 + GUI_mobileCameraAccessEnabled
@@ -1004,11 +1005,11 @@ def revert():
     cmds = [
         ("删除补丁文件", "rm -f %s; echo removed" % PATCHED),
         ("删除标志文件", "rm -f %s; echo removed" % FLAG),
-        ("恢复 xpin", "echo 1 > %s; cat %s" % (XPIN, XPIN)),
+        ("恢复 xpin", "if [ -e %s ]; then echo 1 > %s; cat %s; else echo SKIP_NO_XPIN; fi" % (XPIN, XPIN, XPIN)),
         ("重启用原版", "sv start %s 2>/dev/null || sv restart %s 2>/dev/null; sleep 6; "
                    "sv status %s 2>/dev/null | head -1" % (SVC, SVC, SVC)),
-        ("还原配置开关", "sdv FEATURE_CamViewerServiceEnabled false; "
-                    "sdv GUI_CamViewerServiceEnabled false; echo done"),
+        ("还原配置开关", "/usr/local/bin/sdv FEATURE_CamViewerServiceEnabled false; "
+                    "/usr/local/bin/sdv GUI_CamViewerServiceEnabled false; echo done"),
     ]
     for name, c in cmds:
         ok, o, e = ssh_ok(c, timeout=60)
