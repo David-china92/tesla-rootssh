@@ -24,6 +24,8 @@ struct DiskInfo: Decodable, Identifiable {
     let size_gb: Double?
     let bps: Int?
     let lba: Int?
+    let eligible: Bool?
+    let reason: String?
     var id: String { device }
     var label: String {
         let m = model ?? "外接盘"
@@ -171,6 +173,27 @@ final class Backend: ObservableObject {
         return out
     }
 
+    nonisolated static func jsonMsg(_ o: String) -> String {
+        guard let s = o.range(of: "{"),
+              let d = String(o[s.lowerBound...]).data(using: .utf8),
+              let j = try? JSONSerialization.jsonObject(with: d) as? [String: Any] else { return "" }
+        return (j["msg"] as? String) ?? ""
+    }
+
+    /// 写入/恢复前的明确确认（默认按钮为取消，必须主动点继续）
+    @MainActor
+    func confirmDedicated(title: String, text: String, okTitle: String) -> Bool {
+        let alert = NSAlert()
+        alert.alertStyle = .warning
+        alert.messageText = title
+        alert.informativeText = text
+        let cancel = alert.addButton(withTitle: "取消")
+        let ok = alert.addButton(withTitle: okTitle)
+        cancel.keyEquivalent = "\r"
+        ok.keyEquivalent = ""
+        return alert.runModal() == .alertSecondButtonReturn
+    }
+
     func pyScript(_ name: String, _ args: [String] = []) async -> (Int32, String) {
         let a = args.map(Backend.q).joined(separator: " ")
         let cmd = "cd \(Backend.q(Paths.scriptsDir)) && \(Paths.python) \(Backend.q(name)) \(a)"
@@ -241,10 +264,19 @@ extension Backend {
         let (rc, o) = await pyScript("make_usb.py", ["--info"])
         guard rc == 0, let d = o.data(using: .utf8),
               let arr = try? JSONDecoder().decode([DiskInfo].self, from: d) else { return }
-        disks = arr
-        if !arr.contains(where: { $0.device == selectedDisk }) {
-            selectedDisk = arr.first?.device ?? ""
+        let usable = arr.filter { $0.eligible ?? false }
+        disks = usable
+        // 初始不选盘；刷新后保留仍在列表中的原选择，否则清空（不自动选第一项）
+        if !usable.contains(where: { $0.device == selectedDisk }) {
+            selectedDisk = ""
         }
+    }
+
+    func diskDesc(_ dev: String) -> String {
+        guard let d = disks.first(where: { $0.device == dev }) else { return dev }
+        let m = d.model ?? "外接盘"
+        let gb = d.size_gb.map { String(format: "%.1f GB", $0) } ?? "?"
+        return "\(dev) | \(m) | \(gb)"
     }
 
     // MARK: 一键制作 U 盘并启动 SSH
@@ -252,6 +284,13 @@ extension Backend {
         guard !selectedDisk.isEmpty else { usbMsg = "⚠️ 先选择 U 盘（点“刷新 U 盘”）"; return }
         let ip = selectedNic.isEmpty ? (nics.first?.ip ?? "") : selectedNic
         guard !ip.isEmpty else { usbMsg = "⚠️ 未探测到电脑 IP，请检查网络"; return }
+        let desc = diskDesc(selectedDisk)
+        if !confirmDedicated(
+            title: "确认写入专用 U 盘",
+            text: "将向 \(desc) 的末尾 N-2 扇区写入触发载荷。\n\n本工具不保证保留盘上原有文件：若目标区间落在分区/文件系统内，可能覆盖文件内容或分区元数据。\n\n请仅使用专用空盘（或已完整备份的盘）。确认继续写入？",
+            okTitle: "继续写入") {
+            usbMsg = "已取消写入。"; return
+        }
         busy = true
         usbMsg = "① 准备后台服务…"
         await startServices(silent: true)
@@ -259,13 +298,14 @@ extension Backend {
         // 用 App 自身二进制写盘（不是 python）：TCC 的授权归属是真正执行 open() 的进程，
         // 走 python 时归属 python3.13，用户在「完全磁盘访问」里给 RootSSH.app 勾选不生效。
         let exe = Bundle.main.executablePath ?? Paths.scriptsDir + "/../MacOS/RootSSH"
-        let inner = "\(Backend.q(exe)) --write-tail \(Backend.q(selectedDisk)) \(Backend.q(ip))"
+        let inner = "\(Backend.q(exe)) --write-tail \(Backend.q(selectedDisk)) \(Backend.q(ip)) --allow-dedicated"
         let osa = "do shell script \(Backend.osaq(inner)) with administrator privileges"
         let (rc, o) = Backend.run("osascript -e \(Backend.q(osa))")
         busy = false
         if o.contains("-128") { usbMsg = "已取消写入。"; return }
         if rc == 0 && o.contains("\"ok\": true") {
-            usbMsg = "✅ 制作成功：只写末 512 字节，未清空 U 盘。插到车机 USB 口，等 3~5 秒再拔掉。"
+            let detail = Backend.jsonMsg(o)
+            usbMsg = "✅ 制作成功：插到车机 USB 口，等 3~5 秒再拔掉。\n" + detail
         } else {
             usbMsg = "❌ 制作失败：\n\(Backend.friendly(o))"
         }
@@ -282,11 +322,23 @@ extension Backend {
 
     func restoreDisk() async {
         guard !selectedDisk.isEmpty else { usbMsg = "⚠️ 先选择 U 盘"; return }
-        let py = "\(Paths.python) \(Backend.q(Paths.scriptsDir + "/make_usb.py")) --restore \(Backend.q(selectedDisk))"
+        let desc = diskDesc(selectedDisk)
+        if !confirmDedicated(
+            title: "确认恢复 U 盘原扇区",
+            text: "将把备份的原扇区写回 \(desc)。\n\n只会恢复与当前盘介质标识、容量、块长、位置完全匹配的原始扇区备份；找不到、身份不符或是写入后的快照都会拒绝恢复。\n\n恢复写入仍可能覆盖该盘当前内容，请确认这是要恢复的专用盘。确认继续恢复？",
+            okTitle: "继续恢复") {
+            usbMsg = "已取消恢复。"; return
+        }
+        let py = "\(Paths.python) \(Backend.q(Paths.scriptsDir + "/make_usb.py")) --restore \(Backend.q(selectedDisk)) --yes"
         let script = "cd \(Backend.q(Paths.scriptsDir)) && " + py
         let osa = "do shell script \(Backend.osaq(script)) with administrator privileges"
         let (_, o) = Backend.run("osascript -e \(Backend.q(osa))")
-        usbMsg = "恢复原扇区：\n" + o
+        if o.contains("\"ok\": true") {
+            let detail = Backend.jsonMsg(o)
+            usbMsg = "✅ 恢复成功：" + (detail.isEmpty ? "已写回原扇区并完整回读校验一致" : detail)
+        } else {
+            usbMsg = "❌ 恢复失败：\n\(Backend.friendly(o))"
+        }
     }
 
     // MARK: Root SSH
@@ -790,14 +842,14 @@ struct HomeView: View {
                             }.labelsHidden()
                             Button("刷新 U 盘") { Task { await backend.refreshDisks() } }
                         }
-                        Text("目标 LBA = \(curDisk?.lba.map(String.init) ?? "—")（总扇区 \(curDisk?.sectors.map(String.init) ?? "—") - 2，扇区 \(curDisk?.bps.map(String.init) ?? "512") 字节），只写末尾 512 字节，不会清空文件")
+                        Text("目标 LBA = \(curDisk?.lba.map(String.init) ?? "—")（总扇区 \(curDisk?.sectors.map(String.init) ?? "—") - 2，扇区 \(curDisk?.bps.map(String.init) ?? "512") 字节），只写末尾 512 字节；不保证保留盘上原有文件，仅用专用空盘")
                             .font(.system(.caption, design: .monospaced)).foregroundStyle(.secondary)
                         HStack(spacing: 10) {
                             Button("扇区检查") { Task { await backend.inspectDisk() } }
                             Button("恢复 U 盘原扇区") { Task { await backend.restoreDisk() } }
                         }
                     }.padding(4)
-                } label: { Label("2. 专用 U 盘（只写末尾 N-2 扇区，不会清空现有文件）", systemImage: "sdcard") }
+                } label: { Label("2. 专用 U 盘（只写末尾 N-2 扇区，不保证保留现有文件，仅用专用空盘）", systemImage: "sdcard") }
 
                 GroupBox {
                     VStack(alignment: .leading, spacing: 10) {
@@ -833,7 +885,7 @@ struct HomeView: View {
                     }.padding(4)
                 } label: { Label("3. 一键操作", systemImage: "gearshape.2") }
 
-                Text("用法：插好专用 U 盘 → 点「一键制作」→ 把 U 盘插到车机等 3~5 秒再拔掉 → 通道连通后自动读取配置。电脑和车机必须在同一个可互通的 Wi-Fi；换 Wi-Fi 后要重新制作一次 U 盘。")
+                Text("用法：插好专用 U 盘（空盘或已完整备份）→ 点「一键制作」并确认 → 把 U 盘插到车机等 3~5 秒再拔掉 → 通道连通后自动读取配置。电脑和车机必须在同一个可互通的 Wi-Fi；换 Wi-Fi 后要重新制作一次 U 盘。")
                     .font(.caption).foregroundStyle(.secondary)
             }
             .padding(22)
@@ -1703,11 +1755,13 @@ struct ModelManagerView: View {
 struct RootSSHApp: App {
     init() {
         // 隐藏子命令：以 RootSSH.app 自身身份写盘（TCC 归属才会是本 App）。
-        // 用法：RootSSH --write-tail /dev/rdiskN "IP1 IP2" [--no-root-check]
+        // 用法：RootSSH --write-tail /dev/rdiskN "IP1 IP2" [--allow-dedicated]
         let a = CommandLine.arguments
         if a.count >= 3, a[1] == "--write-tail" {
             let ips = a.count >= 4 ? a[3] : ""
-            print(DiskWriter.runJSON(dev: a[2], cmd: RootSSHApp.triggerCmd(ips)))
+            let allowDedicated = a.contains("--allow-dedicated")
+            print(DiskWriter.runJSON(dev: a[2], cmd: RootSSHApp.triggerCmd(ips),
+                                     allowDedicated: allowDedicated))
             exit(0)
         }
         if a.count >= 2, a[1] == "--write-probe" {

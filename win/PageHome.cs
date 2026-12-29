@@ -72,24 +72,35 @@ internal static class PageHome
         y += 70;
 
         // 组2 专用 U 盘
-        var g2 = Ui.Group("2. 专用 U 盘（只写末尾 N-2 扇区，不会清空现有文件）"); g2.Location = new Point(20, y); Add(g2); y += 26;
+        var g2 = Ui.Group("2. 专用 U 盘（只写末尾 N-2 扇区，不保证保留现有文件，仅用专用空盘）"); g2.Location = new Point(20, y); Add(g2); y += 26;
         var dl = Ui.Text("U 盘"); dl.Location = new Point(24, y + 4); Add(dl);
         var disk = new ComboBox { DropDownStyle = ComboBoxStyle.DropDownList, Width = 460, Location = new Point(70, y) }; Add(disk);
         var dr = Ui.Btn("刷新 U 盘", 84); dr.Location = new Point(540, y); Add(dr);
-        var dinfo = Ui.Sub1("目标 LBA = —（总扇区 — - 2），只写末尾 512 字节，不会清空文件"); dinfo.Location = new Point(24, y + 34); Add(dinfo);
+        var dinfo = Ui.Sub1("未选择 U 盘（请刷新后选择专用 U 盘）；只写末尾 512 字节，不保证保留盘上原有文件，仅用专用空盘"); dinfo.Location = new Point(24, y + 34); Add(dinfo);
         var bChk = Ui.Btn("扇区检查", 84); bChk.Location = new Point(24, y + 60); Add(bChk);
         var bRes = Ui.Btn("恢复 U 盘原扇区", 120); bRes.Location = new Point(114, y + 60); Add(bRes);
         void LoadDisks()
         {
+            int prevIndex = (disk.SelectedIndex >= 0 && disk.SelectedIndex < disks.Count) ? disks[disk.SelectedIndex].Index : -1;
             disk.Items.Clear(); disks.Clear();
-            foreach (var d in UsbDisk.List()) { disks.Add(d); disk.Items.Add(d.Label + (d.Removable ? "  [可移动]" : "")); }
-            if (disk.Items.Count == 0) { disk.Items.Add("（未检测到物理磁盘）"); }
+            // 排除系统盘与不适用介质，只列可用外接盘
+            foreach (var d in UsbDisk.List()) if (d.Eligible) disks.Add(d);
+            if (disks.Count == 0)
+            {
+                disk.Items.Add("（未检测到可用的外接物理磁盘）");
+                disk.Enabled = false;
+                disk.SelectedIndex = -1;
+            }
             else
             {
-                // 优先选中可移动盘
-                for (int i = 0; i < disks.Count; i++) if (disks[i].Removable) { disk.SelectedIndex = i; break; }
+                disk.Enabled = true;
+                foreach (var d in disks) disk.Items.Add(d.Label + "  [可移动]");
+                // 初始不选盘；刷新后保留仍在列表中的原选择，否则清空
+                int pick = -1;
+                if (prevIndex >= 0)
+                    for (int i = 0; i < disks.Count; i++) if (disks[i].Index == prevIndex) { pick = i; break; }
+                disk.SelectedIndex = pick;
             }
-            disk.SelectedIndex = 0;
         }
         void UpdDisk()
         {
@@ -98,12 +109,12 @@ internal static class PageHome
                 var d = disks[disk.SelectedIndex];
                 string txt;
                 if (UsbDisk.TryGeometry(d.Index, out long dl, out long bs, out long lba, out string gerr))
-                    txt = $"目标 LBA = {lba}（设备 {dl / 512} 个 512B 块，扇区 {bs} 字节），只写末尾 512 字节，不会清空文件";
+                    txt = $"目标 LBA = {lba}（设备 {dl / 512} 个 512B 块，扇区 {bs} 字节）；只写末尾 512 字节，不保证保留盘上原有文件，仅用专用空盘";
                 else
-                    txt = $"目标 LBA = {d.Lba}（WMI 总扇区 {d.Sectors} - 2，未能读取设备几何：{gerr}），只写末尾 512 字节，不会清空文件";
+                    txt = $"目标 LBA = {d.Lba}（WMI 总扇区 {d.Sectors} - 2，未能读取设备几何：{gerr}）；只写末尾 512 字节，不保证保留盘上原有文件，仅用专用空盘";
                 dinfo.Text = txt;
             }
-            else dinfo.Text = "目标 LBA = —（总扇区 — - 2），只写末尾 512 字节，不会清空文件";
+            else dinfo.Text = "未选择 U 盘（请刷新后选择专用 U 盘）；只写末尾 512 字节，不保证保留盘上原有文件，仅用专用空盘";
         }
         disk.SelectedIndexChanged += (s, e) => UpdDisk();
         dr.Click += (s, e) => { LoadDisks(); UpdDisk(); };
@@ -131,7 +142,7 @@ internal static class PageHome
         }; Add(log);
         void Log(string t) => log.AppendText($"[{DateTime.Now:HH:mm:ss}] {t}\r\n");
         y += 216;
-        var usage = Ui.Sub1("用法：插好专用 U 盘 → 点「一键制作」→ 把 U 盘插到车机等 3~5 秒再拔掉 → 通道连通后自动读取配置。电脑和车机必须在同一个可互通的 Wi-Fi；换 Wi-Fi 后要重新制作一次 U 盘。");
+        var usage = Ui.Sub1("用法：插好专用 U 盘（空盘或已完整备份）→ 点「一键制作」并确认 → 把 U 盘插到车机等 3~5 秒再拔掉 → 通道连通后自动读取配置。电脑和车机必须在同一个可互通的 Wi-Fi；换 Wi-Fi 后要重新制作一次 U 盘。");
         usage.Location = new Point(20, y); usage.MaximumSize = new Size(1040, 0); Add(usage);
 
         void RefreshStatus() { status.Text = StatusText(); }
@@ -145,14 +156,29 @@ internal static class PageHome
             if (!ServiceMgr.IsAdmin()) { Log("⚠️ 写盘需要管理员权限：请关闭程序，右键「以管理员身份运行」后再试。"); MessageBox.Show("写 U 盘需要管理员权限，请右键「以管理员身份运行」本程序。", "Tesla Root SSH"); return; }
             var ip = (nic.SelectedIndex >= 0 && nic.SelectedIndex < nics.Count) ? nics[nic.SelectedIndex].ip : "";
             if (ip == "") { Log("⚠️ 未探测到电脑 IP"); return; }
+            // 目标复核（系统盘/介质/容量）
+            if (!UsbDisk.ValidateTarget(d.Index, out var target, out string verr) || target == null)
+            {
+                Log("⚠️ " + verr);
+                MessageBox.Show(verr, "Tesla Root SSH", MessageBoxButtons.OK, MessageBoxIcon.Warning);
+                return;
+            }
+            UsbDisk.TryCheckIdle(target.Index, out bool idle, out string idleReason);
+            string idleText = idle
+                ? "目标扇区：位于所有分区/分区表元数据之外（可证明空闲）。"
+                : $"目标扇区：无法证明空闲（{idleReason}），继续可能覆盖文件内容或分区元数据。";
+            var confirm = MessageBox.Show(
+                $"将向 PhysicalDrive{target.Index}（{target.Model}，{target.Size / 1e9:F1} GB）写入触发载荷。\n\n{idleText}\n\n本工具不保证保留盘上原有文件；请仅使用专用空盘或已完整备份的盘。\n确认继续写入？",
+                "确认写入专用 U 盘", MessageBoxButtons.YesNo, MessageBoxIcon.Warning, MessageBoxDefaultButton.Button2);
+            if (confirm != DialogResult.Yes) { Log("已取消写入。"); return; }
             ServiceMgr.Start(out var sm); Log(sm);
-            Log($"正在写 PhysicalDrive{d.Index}（LBA {d.Lba}），只写末 512 字节…");
+            Log($"正在写 PhysicalDrive{target.Index}（LBA {target.Lba}），只写末 512 字节…");
             try
             {
                 var cmd = BuildTrigger(ip);
-                var r = UsbDisk.Write(d.Index, cmd);
-                Log(r.Msg + (r.Ok ? "" : ""));
-                if (r.Ok) MessageBox.Show("制作成功！只写末 512 字节，未清空 U 盘。\n插到车机 USB 口，等 3~5 秒再拔掉。", "Tesla Root SSH");
+                var r = UsbDisk.Write(target.Index, cmd, dedicatedConfirmed: true);
+                Log(r.Msg);
+                if (r.Ok) MessageBox.Show("制作成功：已写入末 512 字节并回读校验一致。\n注意：不保证保留盘上原有文件，请仅使用专用盘。\n插到车机 USB 口，等 3~5 秒再拔掉。", "Tesla Root SSH");
                 UpdDisk();
             }
             catch (Exception ex) { Log("写盘异常：" + ex.Message); }
@@ -170,7 +196,19 @@ internal static class PageHome
         {
             var d = SelDisk(); if (d == null) { Log("先选 U 盘"); return; }
             if (!ServiceMgr.IsAdmin()) { Log("⚠️ 恢复需管理员权限"); return; }
-            var r = UsbDisk.Restore(d.Index); Log(r.Msg);
+            if (!UsbDisk.ValidateTarget(d.Index, out var target, out string verr) || target == null)
+            {
+                Log("⚠️ " + verr);
+                MessageBox.Show(verr, "Tesla Root SSH", MessageBoxButtons.OK, MessageBoxIcon.Warning);
+                return;
+            }
+            var confirm = MessageBox.Show(
+                $"将把备份的原扇区写回 PhysicalDrive{target.Index}（{target.Model}，{target.Size / 1e9:F1} GB）。\n\n只会恢复与当前盘介质标识、容量、块长、位置完全匹配的原始扇区备份；找不到、身份不符或是写入后的快照都会拒绝恢复。\n恢复写入仍可能覆盖该盘当前内容，请确认这是要恢复的专用盘。\n确认继续恢复？",
+                "确认恢复 U 盘原扇区", MessageBoxButtons.YesNo, MessageBoxIcon.Warning, MessageBoxDefaultButton.Button2);
+            if (confirm != DialogResult.Yes) { Log("已取消恢复。"); return; }
+            var r = UsbDisk.Restore(target.Index, confirmed: true);
+            Log(r.Msg);
+            if (r.Ok) MessageBox.Show("恢复成功：已写回原扇区并完整回读校验一致。", "Tesla Root SSH");
         };
         bRoot.Click += (s, e) => OpenRootSsh(Log);
 

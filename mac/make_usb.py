@@ -2,8 +2,10 @@
 # -*- coding: utf-8 -*-
 """制作/维护 Tesla REMOVE_CMD 触发 U 盘（macOS）。
 
-原版行为：只写 U 盘「倒数第 2 扇区」(512 字节)，保留盘内其他文件；
-写入前备份原扇区、写入后回读校验、失败自动写回。另有「扇区检查 / 恢复原扇区」。
+只写 U 盘「倒数第 2 扇区」(512 字节)。不保证保留盘内原有文件：无法证明
+目标区间空闲时默认拒绝，仅确认使用已备份的专用盘（--force-dedicated）才继续。
+写入前把原扇区按带介质标识/容量/块长/位置/校验值的 v2 格式备份并校验，
+写入后整块回读校验、失败自动回退；另有「扇区检查 / 恢复原扇区」。
 
 子命令（供 SwiftUI app 调用，输出 JSON）：
   --info                 列出外接物理盘（型号/容量/总扇区/目标 LBA）
@@ -17,7 +19,6 @@ import subprocess
 import sys
 import os
 import json
-import glob
 import time
 
 import usbdisk
@@ -45,13 +46,19 @@ def list_disks():
         try:
             info = usbdisk.disk_info(n)
             bps = info['bps'] or 512
-            _, _, lba = usbdisk._payload_offset(info['total_bytes'], bps)
-            res.append(dict(device=info['node'], model=info['model'],
-                            sectors=info['sectors'],
-                            size_gb=round(info['total_bytes'] / 1e9, 1),
-                            bps=bps, lba=lba))
+            reason = usbdisk.eligible_reason(info)
+            lba = None
+            if reason == '':
+                _, _, lba = usbdisk._payload_offset(info['total_bytes'], bps)
+            item = dict(device=info['node'], model=info['model'],
+                        sectors=info['sectors'],
+                        size_gb=round(info['total_bytes'] / 1e9, 1),
+                        bps=bps, lba=lba, eligible=(reason == ''))
+            if reason:
+                item['reason'] = reason
+            res.append(item)
         except Exception as e:
-            res.append(dict(device=n, error=str(e)))
+            res.append(dict(device=n, error=str(e), eligible=False))
     return res
 
 
@@ -71,19 +78,36 @@ def inspect(dev, lba=None):
 
 
 def find_backup(dev):
-    node = usbdisk.disk_info(dev)['node'].split('/')[-1]
-    files = sorted(glob.glob(os.path.join(usbdisk.backup_root(), node + '_LBA*.bak')))
-    return files[-1] if files else None
-
-
-def restore(dev, bak=None):
-    path = bak or find_backup(dev)
-    if not path or not os.path.exists(path):
-        return dict(ok=False, msg='没有找到该盘的扇区备份')
-    data = open(path, 'rb').read()
     try:
-        lba = usbdisk.restore_sector(dev, data)
-        return dict(ok=True, lba=lba, backup=path)
+        path, _, _ = usbdisk.find_backup_for_disk(dev)
+        return path
+    except Exception:
+        return None
+
+
+def restore(dev, bak=None, confirmed=False):
+    if not confirmed:
+        return dict(ok=False, msg='需要 --yes 明确确认恢复操作（未修改原盘）')
+    try:
+        info = usbdisk.validate_target(dev)
+        bps = int(info['bps'] or 512)
+        sector_off, in_sector, lba = usbdisk._payload_offset(int(info['total_bytes']), bps)
+        if bak:
+            if not os.path.exists(bak):
+                return dict(ok=False, msg='备份文件不存在：%s' % bak)
+            with open(bak, 'rb') as f:
+                header, data = usbdisk.parse_backup(f.read())
+            usbdisk.validate_backup_for_disk(header, data, info, lba, in_sector, sector_off)
+            path = bak
+        else:
+            path, header, data = usbdisk.find_backup_for_disk(dev, info)
+        r = usbdisk.restore_sector(dev, header, data)
+        return dict(ok=True, lba=r['lba'], backup=path,
+                    write_state=r['write_state'], verify_state=r['verify_state'],
+                    rollback_state=r['rollback_state'],
+                    msg='已恢复原扇区并完整回读校验一致：%s（写入=%s；验证=%s；回退=%s）'
+                        % (os.path.basename(path), r['write_state'],
+                           r['verify_state'], r['rollback_state']))
     except PermissionError as e:
         return dict(ok=False, msg='写盘被内核拒绝：%s' % (str(e) or '权限不足'))
     except Exception as e:
@@ -114,16 +138,20 @@ def _write_diag_log(dev, exc):
         return ''
 
 
-def make_tail(dev, ips, yes):
+def make_tail(dev, ips, yes, allow_dedicated=False):
     if not yes:
         return dict(ok=False, msg='需要 --yes 确认')
     if not ips:
         return dict(ok=False, msg='没有候选 IP')
     try:
-        r = usbdisk.write_tail(dev, trigger_cmd(ips).encode())
-        return dict(ok=True, lba=r['lba'], backup=r['backup'],
+        r = usbdisk.write_tail(dev, trigger_cmd(ips).encode(),
+                               allow_dedicated=allow_dedicated)
+        return dict(ok=True, lba=r['lba'], backup=r['backup'], kind=r['kind'],
                     model=r['info']['model'], sectors=r['info']['sectors'],
-                    unmounted=r.get('unmounted') or [])
+                    unmounted=r.get('unmounted') or [],
+                    idle=r.get('idle'), idle_reason=r.get('idle_reason') or '',
+                    write_state=r['write_state'], verify_state=r['verify_state'],
+                    rollback_state=r['rollback_state'])
     except PermissionError as e:
         log = _write_diag_log(dev, e)
         return dict(ok=False, msg=str(e) or '权限不足',
@@ -142,6 +170,7 @@ def main():
     ap.add_argument('--device', metavar='DEV')
     ap.add_argument('--ips', default=None)
     ap.add_argument('--yes', action='store_true')
+    ap.add_argument('--force-dedicated', action='store_true')
     ap.add_argument('--image', metavar='IMG')
     ap.add_argument('--size-mb', type=int, default=64)
     ap.add_argument('--hex', action='store_true')
@@ -155,10 +184,10 @@ def main():
     if a.diag:
         print(json.dumps(diagnose(a.diag), ensure_ascii=False)); return
     if a.restore:
-        print(json.dumps(restore(a.restore, a.bak), ensure_ascii=False)); return
+        print(json.dumps(restore(a.restore, a.bak, a.yes), ensure_ascii=False)); return
     if a.device:
         ips = a.ips.split() if a.ips else pc_ips()
-        print(json.dumps(make_tail(a.device, ips, a.yes), ensure_ascii=False)); return
+        print(json.dumps(make_tail(a.device, ips, a.yes, a.force_dedicated), ensure_ascii=False)); return
 
     # 旧造镜像路径（测试/离线）
     ips = a.ips.split() if a.ips else pc_ips()

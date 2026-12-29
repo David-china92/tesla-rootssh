@@ -24,7 +24,7 @@
 写入真实盘请用整盘设备（/dev/rdiskN 或 /dev/diskN），非分区。专用测试盘！
 """
 
-import argparse, os, struct, sys, time
+import argparse, glob, hashlib, json, os, struct, sys, time
 
 SIG = b"Intel Raid ISM Cfg Sig. "
 assert len(SIG) == 24
@@ -334,7 +334,7 @@ if __name__ == "__main__":
     main()
 
 
-# ─────────────────── 真实设备：只写末 512B（保留 U 盘原文件）───────────────────
+# ─────────────────── 真实设备：只写末 512B（不保证保留原文件）───────────────────
 import subprocess as _sp
 import plistlib as _plist
 import re as _re
@@ -347,18 +347,87 @@ def _base_disk(dev: str) -> str:
     return m.group(1)
 
 
+def media_identity(info: dict) -> str:
+    """稳定介质标识（hex sha256）。优先 DiskUUID/VolumeUUID/MediaUUID，
+    没有 UUID 时回落到型号+容量+块长。缺少型号/UUID/容量返回空串（身份不明）。
+    与 Swift DiskWriter.mediaIdentity、C# UsbDisk.MediaIdentity 各自按平台规则一致。"""
+    uuid = str(info.get('uuid') or '').strip()
+    name = str(info.get('media_name') or '').strip()
+    total = int(info.get('total_bytes') or 0)
+    bps = int(info.get('bps') or 0)
+    if total <= 0 or bps <= 0 or (not uuid and not name):
+        return ''
+    canon = 'mac|uuid=%s|name=%s|total=%d|bps=%d' % (uuid, name, total, bps)
+    return hashlib.sha256(canon.encode('utf-8')).hexdigest()
+
+
 def disk_info(dev: str) -> dict:
-    """读磁盘真实物理容量(优先 TotalSize)，算总扇区数。"""
+    """读磁盘真实物理容量(优先 TotalSize)、块长、型号与稳定介质标识。"""
     base = _base_disk(dev)
     diskname = base.replace('rdisk', 'disk')
     out = _sp.run(['diskutil', 'info', '-plist', '/dev/' + diskname], capture_output=True)
     pl = _plist.loads(out.stdout)
     total = int(pl.get('TotalSize') or pl.get('Size') or 0)
     bps = int(pl.get('DeviceBlockSize') or 512)
-    model = pl.get('MediaName') or pl.get('IORegistryEntryName') or diskname
-    return dict(node='/dev/' + base, raw='/dev/' + diskname.replace('disk', 'rdisk', 1),
-                model=str(model).strip(), total_bytes=total, bps=bps,
-                sectors=total // 512)
+    media_name = str(pl.get('MediaName') or pl.get('IORegistryEntryName') or '').strip()
+    model = media_name or diskname
+    uuid = ''
+    for k in ('DiskUUID', 'VolumeUUID', 'MediaUUID'):
+        v = pl.get(k)
+        if v is not None:
+            t = str(v).strip()
+            if t:
+                uuid = t
+                break
+    info = dict(
+        node='/dev/' + base,
+        raw='/dev/' + diskname.replace('disk', 'rdisk', 1),
+        model=str(model).strip(), total_bytes=total, bps=bps,
+        sectors=total // 512,
+        media_name=media_name, uuid=uuid,
+        id_source=('uuid' if uuid else ('attributes' if media_name else '')),
+        internal=bool(pl.get('Internal')),
+        os_internal=bool(pl.get('OSInternalMedia')),
+        whole_disk=bool(pl.get('WholeDisk', True)),
+        content=str(pl.get('Content') or ''),
+        removable=bool(pl.get('RemovableMedia') or pl.get('Removable')),
+        readonly_media=bool(pl.get('ReadOnlyMedia') or pl.get('WritableMedia') is False),
+    )
+    info['media_id'] = media_identity(info)
+    return info
+
+
+def eligible_reason(info: dict) -> str:
+    """返回不可用原因；空串表示该盘可用于本工具（外接整盘、块长/容量/身份有效）。"""
+    if info.get('internal') or info.get('os_internal'):
+        return '内置/系统盘，已排除'
+    if not info.get('whole_disk', True):
+        return '不是整盘设备，已排除'
+    bps = int(info.get('bps') or 0)
+    if bps < 512 or bps > 65536 or (bps & (bps - 1)) != 0:
+        return '块长 %d 字节不受支持（光学/特殊介质），已排除' % bps
+    if int(info.get('total_bytes') or 0) < 4 * 512:
+        return '容量过小，已排除'
+    if not (info.get('media_id') or media_identity(info)):
+        return '无法确定介质标识，已排除'
+    return ''
+
+
+def validate_target(dev: str, info: dict = None) -> dict:
+    """写入与恢复共用的目标复核：拒绝内置/系统盘、分区设备、异常块长/容量/身份。"""
+    info = info or disk_info(dev)
+    if info.get('internal') or info.get('os_internal'):
+        raise IOError('拒绝操作内置/系统盘：%s。请选择外接 U 盘。' % info.get('node'))
+    if not info.get('whole_disk', True):
+        raise IOError('拒绝操作分区设备：%s。请选择整盘设备（/dev/rdiskN 或 /dev/diskN）。' % info.get('node'))
+    bps = int(info.get('bps') or 0)
+    if bps < 512 or bps > 65536 or (bps & (bps - 1)) != 0:
+        raise IOError('不支持的介质块长（%d 字节），已拒绝操作：%s' % (bps, info.get('node')))
+    if int(info.get('total_bytes') or 0) < 4 * 512:
+        raise IOError('磁盘容量过小，无法定位末尾扇区：%s' % info.get('node'))
+    if not (info.get('media_id') or media_identity(info)):
+        raise IOError('无法确定介质标识（缺少型号/UUID/容量），已拒绝操作：%s' % info.get('node'))
+    return info
 
 
 def backup_root() -> str:
@@ -373,6 +442,304 @@ def _payload_offset(total_bytes: int, bps: int):
     off = (total_bytes // 512 - 2) * 512
     sector_off = off // bps * bps
     return sector_off, off - sector_off, sector_off // bps
+
+
+# ─────────────────── 备份格式 v2 / 介质标识 / 分区空闲判定 ───────────────────
+BACKUP_MAGIC = b"TRSBAK2\n"
+BACKUP_FORMAT = "trs-bak-2"
+
+
+def classify_sector_kind(sector_payload: bytes) -> str:
+    """当前载荷区已含触发签名/命令 → 本次备份是写入后的快照；否则是原始备份。"""
+    if sector_payload.startswith(SIG) or b'E:REMOVE_CMD=' in sector_payload:
+        return 'snapshot'
+    return 'original'
+
+
+def build_backup_bytes(kind, data, info, lba, in_sector, sector_offset, device):
+    if kind not in ('original', 'snapshot'):
+        raise ValueError('未知的备份类型：%r' % (kind,))
+    media_id = info.get('media_id') or media_identity(info)
+    if not media_id:
+        raise ValueError('无法确定介质标识（缺少型号/UUID/容量），已中止')
+    header = {
+        'format': BACKUP_FORMAT,
+        'kind': kind,
+        'media_id': media_id,
+        'media_name': str(info.get('media_name') or info.get('model') or ''),
+        'id_source': str(info.get('id_source') or ''),
+        'total_bytes': int(info['total_bytes']),
+        'bps': int(info['bps']),
+        'lba': int(lba),
+        'in_sector': int(in_sector),
+        'sector_offset': int(sector_offset),
+        'created': time.strftime('%Y-%m-%dT%H:%M:%S'),
+        'sha256': hashlib.sha256(bytes(data)).hexdigest(),
+        'data_len': len(data),
+        'device': str(device),
+    }
+    return (BACKUP_MAGIC
+            + json.dumps(header, ensure_ascii=False, sort_keys=True).encode('utf-8')
+            + b'\n' + bytes(data))
+
+
+def parse_backup(raw: bytes):
+    """严格解析备份文件；只接受已识别格式的精确长度，拒绝残缺/损坏/空文件。"""
+    if not raw.startswith(BACKUP_MAGIC):
+        raise ValueError('未识别的备份格式（缺少 TRSBAK2 头，可能是旧版或残缺文件）')
+    rest = raw[len(BACKUP_MAGIC):]
+    nl = rest.find(b'\n')
+    if nl <= 0:
+        raise ValueError('备份文件头残缺')
+    try:
+        header = json.loads(rest[:nl].decode('utf-8'))
+    except Exception as e:
+        raise ValueError('备份文件头无法解析：%s' % e)
+    if not isinstance(header, dict):
+        raise ValueError('备份文件头格式错误')
+    if header.get('format') != BACKUP_FORMAT:
+        raise ValueError('不支持的备份格式：%r' % (header.get('format'),))
+    if header.get('kind') not in ('original', 'snapshot'):
+        raise ValueError('备份类型无法识别：%r' % (header.get('kind'),))
+    data = rest[nl + 1:]
+    if header.get('data_len') != len(data):
+        raise ValueError('备份数据长度不符（文件 %d 字节，头记录 %r）'
+                         % (len(data), header.get('data_len')))
+    if not data:
+        raise ValueError('备份数据为空')
+    if header.get('sha256') != hashlib.sha256(data).hexdigest():
+        raise ValueError('备份校验值不符（文件损坏）')
+    return header, data
+
+
+def validate_backup_for_disk(header, data, info, lba, in_sector, sector_offset):
+    cur_id = info.get('media_id') or media_identity(info)
+    if not cur_id:
+        raise ValueError('无法确定当前盘的介质标识，拒绝恢复')
+    if not header.get('media_id'):
+        raise ValueError('备份缺少介质标识，无法确认属于当前盘，拒绝恢复')
+    if header.get('media_id') != cur_id:
+        raise ValueError('备份不属于当前盘（介质标识不匹配），拒绝恢复')
+    try:
+        h_total = int(header.get('total_bytes'))
+        h_bps = int(header.get('bps'))
+        h_lba = int(header.get('lba'))
+        h_in = int(header.get('in_sector'))
+        h_off = int(header.get('sector_offset'))
+    except Exception:
+        raise ValueError('备份文件头缺少容量/块长/位置字段，拒绝恢复')
+    if h_total != int(info['total_bytes']):
+        raise ValueError('备份容量与当前盘不符（备份 %d，当前 %d 字节），拒绝恢复'
+                         % (h_total, int(info['total_bytes'])))
+    if h_bps != int(info['bps']):
+        raise ValueError('备份块长与当前盘不符（备份 %d，当前 %d 字节），拒绝恢复'
+                         % (h_bps, int(info['bps'])))
+    if len(data) != int(info['bps']):
+        raise ValueError('备份数据长度 %d 与当前块长 %d 不符，拒绝恢复'
+                         % (len(data), int(info['bps'])))
+    if h_lba != lba or h_in != in_sector or h_off != sector_offset:
+        raise ValueError('备份位置与当前盘几何不符（备份 LBA %d，当前 LBA %d），拒绝恢复'
+                         % (h_lba, lba))
+    if header.get('kind') != 'original':
+        raise ValueError('该备份是写入后的快照（snapshot），不是原始扇区备份，拒绝恢复')
+    return True
+
+
+def save_backup(kind, data, info, lba, in_sector, sector_offset, device):
+    """把备份持久化并回读校验；失败抛 IOError（调用方必须中止，不得修改原盘）。"""
+    raw = build_backup_bytes(kind, data, info, lba, in_sector, sector_offset, device)
+    root = backup_root()
+    tag = os.path.basename(info['node'])
+    base = '%s_LBA%d_%s' % (tag, lba, time.strftime('%Y%m%d_%H%M%S'))
+    path = os.path.join(root, base + '.bak')
+    n = 1
+    while os.path.exists(path):
+        path = os.path.join(root, '%s_%d.bak' % (base, n))
+        n += 1
+    tmp = path + '.tmp'
+    try:
+        with open(tmp, 'wb') as f:
+            f.write(raw)
+            f.flush()
+            os.fsync(f.fileno())
+        os.replace(tmp, path)
+        with open(path, 'rb') as f:
+            back = f.read()
+        header, bdata = parse_backup(back)
+        if header.get('kind') != kind or bdata != bytes(data):
+            raise IOError('备份文件回读内容不一致')
+    except Exception as e:
+        for q in (tmp, path):
+            try:
+                if os.path.exists(q):
+                    os.remove(q)
+            except Exception:
+                pass
+        raise IOError('备份原扇区失败，已中止写入（未修改原盘）：%s' % e)
+    return os.path.basename(path), path, header
+
+
+def find_backup_for_disk(dev, info=None):
+    """按介质标识/容量/块长/位置匹配当前盘的原始备份，返回 (path, header, data)。
+    只接受新格式且 kind=original；旧版/残缺/快照/身份不符一律拒绝并说明原因。"""
+    info = info or disk_info(dev)
+    bps = int(info['bps'] or 512)
+    sector_off, in_sector, lba = _payload_offset(int(info['total_bytes']), bps)
+    root = backup_root()
+    files = sorted(glob.glob(os.path.join(root, '*.bak'))) if os.path.isdir(root) else []
+    if not files:
+        raise ValueError('没有找到该盘的原始扇区备份')
+    cur_id = info.get('media_id') or media_identity(info)
+    if not cur_id:
+        raise ValueError('无法确定当前盘的介质标识，拒绝恢复')
+    saw_legacy = saw_snapshot = saw_mismatch = saw_corrupt = False
+    candidates = []
+    for path in files:
+        try:
+            with open(path, 'rb') as f:
+                raw = f.read()
+        except Exception:
+            saw_corrupt = True
+            continue
+        try:
+            header, data = parse_backup(raw)
+        except ValueError as e:
+            msg = str(e)
+            if '未识别' in msg or '格式' in msg:
+                saw_legacy = True
+            else:
+                saw_corrupt = True
+            continue
+        if header.get('kind') == 'snapshot':
+            if (header.get('media_id') == cur_id
+                    and int(header.get('total_bytes') or 0) == int(info['total_bytes'])):
+                saw_snapshot = True
+            continue
+        try:
+            validate_backup_for_disk(header, data, info, lba, in_sector, sector_off)
+        except ValueError:
+            saw_mismatch = True
+            continue
+        candidates.append((str(header.get('created') or ''), os.path.getmtime(path), path, header, data))
+    if not candidates:
+        if saw_snapshot:
+            raise ValueError('只找到写入后的快照备份（snapshot），没有原始扇区备份，拒绝恢复')
+        if saw_legacy:
+            raise ValueError('找到的备份是旧版/未识别格式，缺少介质标识与校验，无法确认属于当前盘，已拒绝恢复')
+        if saw_corrupt:
+            raise ValueError('找到的备份文件残缺或校验失败，已拒绝恢复')
+        if saw_mismatch:
+            raise ValueError('找到的备份与当前盘的介质标识/容量/块长/位置不匹配，拒绝恢复')
+        raise ValueError('没有找到该盘的原始扇区备份')
+    candidates.sort(key=lambda x: (x[0], x[1]))
+    _, _, path, header, data = candidates[-1]
+    return path, header, data
+
+
+def _is_zero(b: bytes) -> bool:
+    return all(x == 0 for x in b)
+
+
+def target_region_status(block0: bytes, read_block, total_bytes: int, bps: int,
+                         target_off: int, target_len: int):
+    """判断目标区间能否被证明不在任何分区/分区表元数据内（纯函数，便于测试）。
+    read_block(lba) -> 一个逻辑块（bps 字节）；无法证明空闲时返回 (False, 原因)。"""
+    if not block0 or len(block0) != bps:
+        return False, '读不到首块'
+    total_blocks = total_bytes // bps if bps else 0
+    t_start, t_end = target_off, target_off + target_len
+
+    def overlap(a, b):
+        return a < t_end and t_start < b
+
+    if len(block0) < 512 or block0[510:512] != b'\x55\xaa':
+        if _is_zero(block0):
+            return True, '空白盘（无分区表、首块全零），目标扇区未被占用'
+        return False, '首块无有效分区表但含数据（可能是无分区文件系统），无法证明目标扇区空闲'
+    entries = []
+    for i in range(4):
+        off = 446 + i * 16
+        if off + 16 > len(block0):
+            break
+        ptype = block0[off + 4]
+        start = struct.unpack_from('<I', block0, off + 8)[0]
+        count = struct.unpack_from('<I', block0, off + 12)[0]
+        if ptype != 0 and count > 0:
+            entries.append((ptype, start, count))
+    if not entries:
+        if _is_zero(block0[:446]) and _is_zero(block0[446:510]):
+            return True, '空白 MBR（无分区），目标扇区未被占用'
+        return False, '首块含引导/文件系统数据但无分区表，无法证明目标扇区空闲'
+    for ptype, start, count in entries:
+        if ptype == 0xEE:
+            hdr = read_block(1)
+            if not hdr or len(hdr) < 92 or hdr[:8] != b'EFI PART':
+                return False, '检测到 GPT 保护分区但读不到有效 GPT 头，无法证明目标扇区空闲'
+            part_lba = struct.unpack_from('<Q', hdr, 72)[0]
+            num = struct.unpack_from('<I', hdr, 80)[0]
+            esz = struct.unpack_from('<I', hdr, 84)[0]
+            if esz < 128 or num == 0 or num > 4096:
+                return False, 'GPT 分区表参数异常，无法证明目标扇区空闲'
+            ent_bytes = num * esz
+            ent_blocks = (ent_bytes + bps - 1) // bps
+            if overlap(part_lba * bps, (part_lba + ent_blocks) * bps):
+                return False, '目标扇区落在主 GPT 分区项区域内'
+            bak_start = (total_blocks - 1 - ent_blocks) * bps
+            bak_end = total_blocks * bps
+            if overlap(bak_start, bak_end):
+                return False, '目标扇区落在备份 GPT 分区表/头区域内'
+            raw = bytearray()
+            for k in range(ent_blocks):
+                blk = read_block(part_lba + k)
+                if not blk or len(blk) != bps:
+                    return False, '读 GPT 分区项失败，无法证明目标扇区空闲'
+                raw.extend(blk)
+            for i in range(num):
+                e = raw[i * esz:(i + 1) * esz]
+                if len(e) < 48:
+                    break
+                if _is_zero(e[:16]):
+                    continue
+                s = struct.unpack_from('<Q', e, 32)[0]
+                en = struct.unpack_from('<Q', e, 40)[0]
+                if s <= en and overlap(s * bps, (en + 1) * bps):
+                    return False, '目标扇区落在 GPT 分区 #%d 内' % (i + 1)
+        else:
+            # MBR 的起始/扇区数按 512 字节计；4Kn 下也按逻辑块保守检查
+            for unit in (512, bps):
+                if overlap(start * unit, (start + count) * unit):
+                    return False, '目标扇区落在 MBR 分区内（起始扇区 %d，扇区数 %d）' % (start, count)
+    return True, '目标扇区位于所有分区/分区表元数据之外'
+
+
+def _open_disk_read(info: dict):
+    errs = []
+    for path in (info['raw'], info['node']):
+        try:
+            return open(path, 'rb'), errs
+        except OSError as e:
+            errs.append('%s -> %s(%s)' % (path, e.strerror or e, e.errno))
+    return None, errs
+
+
+def check_target_idle(dev: str, info: dict = None):
+    """只读检查目标扇区能否被证明空闲。返回 (idle, reason)。"""
+    info = info or disk_info(dev)
+    bps = int(info['bps'] or 512)
+    sector_off, _, _ = _payload_offset(int(info['total_bytes']), bps)
+    f, errs = _open_disk_read(info)
+    if f is None:
+        return False, '无法只读打开设备检查分区表（%s）' % '；'.join(errs)
+    with f:
+        def read_block(n):
+            try:
+                f.seek(int(n) * bps)
+                return f.read(bps)
+            except Exception:
+                return b''
+        block0 = read_block(0)
+        return target_region_status(block0, read_block, int(info['total_bytes']),
+                                    bps, sector_off, bps)
 
 
 def _mounted_volumes(diskname: str):
@@ -478,6 +845,7 @@ def diagnose(dev: str) -> dict:
                 device=info['node'], raw=info['raw'], model=info['model'],
                 total_bytes=info['total_bytes'], bps=info['bps'],
                 sectors=info['sectors'], mounted_volumes=mounts,
+                media_id=info.get('media_id') or '',
                 writable=flags.get('Writable'), writable_media=flags.get('WritableMedia'),
                 read_only_media=flags.get('ReadOnlyMedia'),
                 virtual_or_physical=flags.get('VirtualOrPhysical'),
@@ -486,14 +854,58 @@ def diagnose(dev: str) -> dict:
                 write_probe=probes)
 
 
-def write_tail(dev: str, cmd: bytes):
-    """只写磁盘 N-2 扇区，保留其余文件；备份原扇区、回读校验、失败自动写回。
-    按设备真实扇区大小做「读整块 → 改尾部 512 字节 → 写整块」，4Kn 盘同样可用。
-    写前先卸载该盘所有卷（macOS 内核要求；否则 root 也会 EPERM）。"""
-    info = disk_info(dev)
-    bps = info['bps'] or 512
-    sector_off, in_sector, lba = _payload_offset(info['total_bytes'], bps)
+def _rollback_block(path: str, sector_off: int, bps: int, data: bytes) -> str:
+    """写回原扇区并回读验证；返回回退状态文本。"""
+    try:
+        with open(path, 'r+b') as f:
+            f.seek(sector_off)
+            f.write(bytes(data))
+            f.flush()
+            os.fsync(f.fileno())
+        with open(path, 'rb') as rf:
+            rf.seek(sector_off)
+            back = rf.read(bps)
+        if len(back) != bps:
+            return '失败（回读短读 %d/%d 字节）' % (len(back), bps)
+        if back != bytes(data):
+            diff = next((i for i in range(bps) if back[i] != data[i]), -1)
+            return '失败（回读第 %d 字节不一致）' % diff
+        return '成功（已写回原扇区并回读一致）'
+    except OSError as e:
+        return '失败（%s）' % (e.strerror or e)
+
+
+def _verify_block(path: str, sector_off: int, bps: int, expected: bytes):
+    """关句柄重新打开整块回读；返回空串表示一致，否则返回失败原因。"""
+    try:
+        with open(path, 'rb') as rf:
+            rf.seek(sector_off)
+            back = rf.read(bps)
+    except OSError as e:
+        return '重新打开失败（%s）' % (e.strerror or e)
+    if len(back) != bps:
+        return '短读（只读到 %d / %d 字节）' % (len(back), bps)
+    if back != bytes(expected):
+        diff = next((i for i in range(bps) if back[i] != expected[i]), -1)
+        return ('第 %d 字节不一致（读出 0x%02x，应为 0x%02x）'
+                % (diff, back[diff] if diff >= 0 else 0, expected[diff] if diff >= 0 else 0))
+    return ''
+
+
+def write_tail(dev: str, cmd: bytes, allow_dedicated: bool = False):
+    """只写磁盘 N-2 扇区。不保证保留盘上原有文件：无法证明目标区间空闲时默认
+    拒绝；仅当明确确认使用已备份的专用盘（allow_dedicated=True）才继续。
+    备份持久化并校验后才改盘；报告写入/验证/回退三种状态。"""
+    info = validate_target(dev)
+    bps = int(info['bps'] or 512)
+    sector_off, in_sector, lba = _payload_offset(int(info['total_bytes']), bps)
     sec = build_payload_sector(cmd)
+
+    idle, idle_reason = check_target_idle(dev, info)
+    if not idle and not allow_dedicated:
+        raise IOError('无法证明目标扇区空闲：%s。继续可能覆盖文件内容或分区元数据，'
+                      '已拒绝写入（未修改原盘）。请改用专用空盘，或在确认这是已备份的'
+                      '专用盘后明确确认。' % idle_reason)
 
     # 整盘写前必须卸载该盘所有卷，否则 root 也会 EPERM
     um = unmount_volumes(dev)
@@ -514,57 +926,97 @@ def write_tail(dev: str, cmd: bytes):
         d = diagnose(dev)
         raise PermissionError(d.get('tcc_hint') or '两条写盘路径都被内核拒绝（见诊断日志）')
 
-    try:
-        with f:
-            f.seek(sector_off)
-            orig = f.read(bps)
-            if len(orig) != bps:
-                raise IOError('读原扇区失败（只读到 %d / %d 字节）' % (len(orig), bps))
-            bname = '%s_LBA%d_%s.bak' % (info['node'].split('/')[-1], lba, time.strftime('%Y%m%d_%H%M%S'))
-            open(os.path.join(backup_root(), bname), 'wb').write(orig)
-            buf = bytearray(orig)
-            buf[in_sector:in_sector + 512] = sec
-            f.seek(sector_off); f.write(bytes(buf)); f.flush(); os.fsync(f.fileno())
-    except PermissionError as e:
-        raise PermissionError('写 %s 时被内核拒绝（%s）。卷已卸载=是，已换路径=%s。'
-                              % (used, e.strerror or e, used))
-    # 关掉句柄重新打开再读，绕开页缓存
-    with open(used, 'rb') as f:
+    orig = b''
+    buf = b''
+    backup_name = ''
+    kind = ''
+    with f:
         f.seek(sector_off)
-        back = f.read(bps)
-    back_payload = back[in_sector:in_sector + 512]
-    if back_payload != sec:
-        diff = next((i for i in range(512) if back_payload[i] != sec[i]), -1)
-        with open(used, 'r+b') as f:
-            f.seek(sector_off); f.write(orig); f.flush(); os.fsync(f.fileno())
-        raise IOError('回读校验失败：第 %d 字节不一致（读出 0x%02x，应为 0x%02x），已写回原扇区'
-                      % (diff, back_payload[diff] if diff >= 0 else 0, sec[diff] if diff >= 0 else 0))
-    return dict(info=info, lba=lba, backup=bname, unmounted=um['before'], path=used)
+        orig = f.read(bps)
+        if len(orig) != bps:
+            raise IOError('读原扇区失败（只读到 %d / %d 字节），未写入；'
+                          '写入=未执行；验证=未执行；回退=不需要' % (len(orig), bps))
+        kind = classify_sector_kind(orig[in_sector:in_sector + 512])
+        # 备份必须持久化并校验通过后才允许修改原盘
+        backup_name, _, _ = save_backup(kind, orig, info, lba, in_sector, sector_off, dev)
+        buf = bytearray(orig)
+        buf[in_sector:in_sector + 512] = sec
+        write_err = None
+        try:
+            f.seek(sector_off)
+            f.write(bytes(buf))
+            f.flush()
+            os.fsync(f.fileno())
+        except OSError as e:
+            write_err = e
+    if write_err is not None:
+        rb = _rollback_block(used, sector_off, bps, orig)
+        raise IOError('写 %s 失败（%s）；写入=失败；验证=未执行；回退=%s'
+                      % (used, getattr(write_err, 'strerror', None) or write_err, rb))
+
+    # 关掉句柄重新打开再读，绕开页缓存；短读立即报错
+    verify_err = _verify_block(used, sector_off, bps, bytes(buf))
+    if verify_err:
+        rb = _rollback_block(used, sector_off, bps, orig)
+        raise IOError('回读校验失败：%s；写入=成功；验证=失败；回退=%s' % (verify_err, rb))
+    return dict(info=info, lba=lba, backup=backup_name, unmounted=um['before'], path=used,
+                kind=kind, idle=idle, idle_reason=idle_reason,
+                write_state='成功', verify_state='一致（整块 %d 字节）' % bps,
+                rollback_state='不需要')
 
 
-def restore_sector(dev: str, data: bytes):
-    info = disk_info(dev)
-    bps = info['bps'] or 512
-    sector_off, in_sector, lba = _payload_offset(info['total_bytes'], bps)
-    raw = info['raw']
+def restore_sector(dev: str, header, data: bytes):
+    """把已校验的原始扇区备份写回；分开报告写入/验证/回退状态。
+    只接受已识别格式且介质标识/容量/块长/位置匹配的原始备份；短读立即报错；
+    整块回读一致才返回成功。"""
+    info = validate_target(dev)
+    bps = int(info['bps'] or 512)
+    sector_off, in_sector, lba = _payload_offset(int(info['total_bytes']), bps)
+    validate_backup_for_disk(header, data, info, lba, in_sector, sector_off)
+    data = bytes(data)
+    if len(data) != bps:
+        raise ValueError('备份数据长度 %d 与当前块长 %d 不符，拒绝恢复' % (len(data), bps))
+
     um = unmount_volumes(dev)
     if um['after']:
         raise IOError('卸载卷失败，仍有卷处于挂载状态：%s。请先在访达里推出该 U 盘后重试'
                       % ', '.join(um['after']))
+    flags = disk_flags(dev)
+    if flags.get('ReadOnlyMedia') is True or flags.get('WritableMedia') is False:
+        raise PermissionError('该盘被系统标记为只读（WritableMedia=%s, ReadOnlyMedia=%s）。'
+                              '常见于 SD 卡物理写保护开关打开、或读卡器锁死，换一个 U 盘即可'
+                              % (flags.get('WritableMedia'), flags.get('ReadOnlyMedia')))
     try:
-        with open(raw, 'r+b') as f:
-            f.seek(sector_off)
-            buf = bytearray(f.read(bps))
-            if len(data) == bps:                     # 整扇区备份
-                buf = bytearray(data)
-            else:                                     # 旧版 512 字节备份
-                buf[in_sector:in_sector + 512] = data[:512]
-            f.seek(sector_off); f.write(bytes(buf)); f.flush(); os.fsync(f.fileno())
-    except PermissionError as e:
-        raise PermissionError('写 %s 被内核拒绝（%s）' % (raw, e.strerror or e))
-    with open(raw, 'rb') as f:
+        f, used, _ = open_disk_write(info)
+    except PermissionError:
+        d = diagnose(dev)
+        raise PermissionError(d.get('tcc_hint') or '两条写盘路径都被内核拒绝（见诊断日志）')
+
+    cur = b''
+    write_err = None
+    with f:
         f.seek(sector_off)
-        back = f.read(bps)
-    if back[in_sector:in_sector + 512] != bytes(buf[in_sector:in_sector + 512]):
-        raise IOError('恢复回读校验失败')
-    return lba
+        cur = f.read(bps)
+        if len(cur) != bps:
+            raise IOError('读取当前扇区失败（只读到 %d / %d 字节），未写入；'
+                          '写入=未执行；验证=未执行；回退=不需要' % (len(cur), bps))
+        try:
+            f.seek(sector_off)
+            f.write(data)
+            f.flush()
+            os.fsync(f.fileno())
+        except OSError as e:
+            write_err = e
+    if write_err is not None:
+        rb = _rollback_block(used, sector_off, bps, cur)
+        raise IOError('写入失败（%s）；写入=失败；验证=未执行；回退=%s'
+                      % (getattr(write_err, 'strerror', None) or write_err, rb))
+
+    verify_err = _verify_block(used, sector_off, bps, data)
+    if verify_err:
+        rb = _rollback_block(used, sector_off, bps, cur)
+        raise IOError('恢复后回读校验失败：%s；写入=成功；验证=失败；回退=%s'
+                      % (verify_err, rb))
+    return dict(lba=lba, path=used,
+                write_state='成功', verify_state='一致（整块 %d 字节）' % bps,
+                rollback_state='不需要')
