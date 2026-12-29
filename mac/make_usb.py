@@ -4,16 +4,20 @@
 
 只写 U 盘「倒数第 2 扇区」(512 字节)。不保证保留盘内原有文件：无法证明
 目标区间空闲时默认拒绝，仅确认使用已备份的专用盘（--force-dedicated）才继续。
-写入前把原扇区按带介质标识/容量/块长/位置/布局/写后状态/校验值的 v2 格式备份并校验，
-写入后整块回读校验、失败自动回退；另有「扇区检查 / 恢复原扇区」。
+写入前把原扇区按带稳定 UUID 介质标识/容量/块长/位置/布局/写后状态/载荷/记录链/
+严格时间戳的 v3（TRSBAK3 / trs-bak-3）格式备份并校验，写入后整块回读校验、
+失败按身份核对回退；另有「扇区检查 / 恢复原扇区」。
+目标盘必须带可靠 UUID；弱身份盘不列出/拒绝操作，刷新清空选择。显式 --bak 恢复
+同样要求强身份与 v3 备份（旧版 v2 明确拒绝）。
 
-子命令（供 SwiftUI app 调用，输出 JSON；失败时进程退出码为 1）：
-  --info                 列出外接物理盘（型号/容量/逻辑块/目标 LBA/介质标识）
-  --inspect DEV          只读检查 DEV 的 N-2 扇区（是否含触发命令、十六进制、解码命令）
-  --restore DEV --yes [--bak F]  把备份的原扇区写回 DEV（默认按强介质标识匹配原件；
-                         显式 --bak 时允许身份不足的备份但会提示；必须 --yes）
-  --device DEV --ips "..." --yes [--force-dedicated]  只写末 512 字节（需 root）
-  --image/--size-mb/--hex  旧造整盘镜像路径（测试用）
+子命令（供 SwiftUI app 调用）：
+  --info                 输出 JSON 数组（可用盘/排除原因），成功退出码 0
+  --inspect DEV          输出单个 JSON 对象（ok=true/false）；失败退出码 1
+  --diag DEV             输出单个 JSON 对象（ok=true/false）；失败退出码 1
+  --restore DEV --yes [--bak F]  恢复；先核对期望再在设备锁内选择/校验备份，必须 --yes；
+                         失败输出 ok=false JSON 且退出码 1
+  --device DEV --ips "..." --yes [--force-dedicated]  写入；失败 JSON ok=false 退出码 1
+  --image/--size-mb/--hex  旧造整盘镜像路径（测试/离线，不触碰真实设备）
 """
 import argparse
 import subprocess
@@ -97,30 +101,18 @@ def restore(dev, bak=None, confirmed=False, expect=None):
         return dict(ok=False, msg='需要 --yes 明确确认恢复操作（未修改原盘）',
                     identity_mismatch=False)
     try:
-        info = usbdisk.validate_target(dev)
-        bps = int(info['bps'] or 512)
-        sector_off, in_sector, lba = usbdisk._payload_offset(int(info['total_bytes']), bps)
-        if bak:
-            if not os.path.exists(bak):
-                return dict(ok=False, msg='备份文件不存在：%s' % bak, identity_mismatch=False)
-            with open(bak, 'rb') as f:
-                header, data = usbdisk.parse_backup(f.read())
-            usbdisk.validate_backup_for_disk(header, data, info, lba, in_sector, sector_off,
-                                             require_strong=False)
-            path = bak
-            r = usbdisk.restore_sector(dev, header, data, expect=expect, require_strong=False)
+        r = usbdisk.restore_auto(dev, expect=expect, bak_path=bak)
+        path = r['backup']
+        ws = r['write_state']
+        if ws.startswith('未执行（已是原文）'):
+            head = '盘面已是备份原文，无需写入；整块回读一致：%s' % os.path.basename(path)
         else:
-            path, header, data = usbdisk.find_backup_for_disk(dev, info)
-            r = usbdisk.restore_sector(dev, header, data, expect=expect, require_strong=True)
-        weak = ''
-        if (info.get('id_source') or usbdisk.identity_strength(info)) != 'uuid':
-            weak = '；注意：该盘缺少 UUID，备份仅按型号+容量+块长匹配，请自行确认是同一块盘'
+            head = '已恢复原扇区并完整回读校验一致：%s' % os.path.basename(path)
         return dict(ok=True, lba=r['lba'], backup=path,
-                    write_state=r['write_state'], verify_state=r['verify_state'],
+                    write_state=ws, verify_state=r['verify_state'],
                     rollback_state=r['rollback_state'], identity_mismatch=False,
-                    msg='已恢复原扇区并完整回读校验一致：%s（写入=%s；验证=%s；回退=%s）%s'
-                        % (os.path.basename(path), r['write_state'],
-                           r['verify_state'], r['rollback_state'], weak))
+                    msg='%s（写入=%s；验证=%s；回退=%s）'
+                        % (head, r['write_state'], r['verify_state'], r['rollback_state']))
     except usbdisk.IdentityMismatch as e:
         return dict(ok=False, msg=str(e), identity_mismatch=True)
     except PermissionError as e:
@@ -212,9 +204,16 @@ def main():
     if a.info:
         print(json.dumps(list_disks(), ensure_ascii=False)); return
     if a.inspect:
-        print(json.dumps(inspect(a.inspect, a.lba), ensure_ascii=False)); return
+        try:
+            res = dict(ok=True, **inspect(a.inspect, a.lba))
+        except Exception as e:
+            res = dict(ok=False, msg=str(e))
+        print(json.dumps(res, ensure_ascii=False))
+        sys.exit(0 if res.get('ok') else 1)
     if a.diag:
-        print(json.dumps(diagnose(a.diag), ensure_ascii=False)); return
+        res = diagnose(a.diag)
+        print(json.dumps(res, ensure_ascii=False))
+        sys.exit(0 if res.get('ok') else 1)
     if a.restore:
         res = restore(a.restore, a.bak, a.yes, expect)
         print(json.dumps(res, ensure_ascii=False))

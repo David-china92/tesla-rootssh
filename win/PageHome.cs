@@ -187,10 +187,8 @@ internal static class PageHome
             string idleText = idle
                 ? "目标扇区：位于所有分区/分区表元数据之外且当前为空（可证明空闲）。"
                 : $"目标扇区：无法证明空闲（{idleReason}），继续可能覆盖文件内容或分区元数据。";
-            string weakText = target.IdSource == "serial" ? ""
-                : "\n注意：该盘缺少序列号，介质标识强度不足，写入后自动恢复将被拒绝。";
             var confirm = MessageBox.Show(
-                $"将向 PhysicalDrive{target.Index}（{target.Model}，{target.DiskLength / 1e9:F1} GB，LBA {target.Lba}，逻辑块 {target.BytesPerSector} 字节，块内偏移 {target.InSector} 字节）写入触发载荷。\n\n{idleText}{weakText}\n\n本工具不保证保留盘上原有文件；请仅使用专用空盘或已完整备份的盘。\n确认继续写入？",
+                $"将向 PhysicalDrive{target.Index}（{target.Model}，{target.DiskLength / 1e9:F1} GB，LBA {target.Lba}，逻辑块 {target.BytesPerSector} 字节，块内偏移 {target.InSector} 字节）写入触发载荷。\n\n{idleText}\n\n仅支持带可靠序列号强介质标识的专用空盘（弱身份盘不在列表/会清空选择）。本工具不保证保留盘上原有文件；请仅使用专用空盘或已完整备份的盘。\n确认继续写入？",
                 "确认写入专用 U 盘", MessageBoxButtons.YesNo, MessageBoxIcon.Warning, MessageBoxDefaultButton.Button2);
             if (confirm != DialogResult.Yes) { Log("已取消写入。"); return; }
             SetBusy(true);
@@ -231,10 +229,8 @@ internal static class PageHome
                 MessageBox.Show(verr, "Tesla Root SSH", MessageBoxButtons.OK, MessageBoxIcon.Warning);
                 return;
             }
-            string weakText = target.IdSource == "serial" ? ""
-                : "\n注意：该盘缺少序列号，自动恢复会被拒绝。";
             var confirm = MessageBox.Show(
-                $"将把备份的原扇区写回 PhysicalDrive{target.Index}（{target.Model}，{target.DiskLength / 1e9:F1} GB，LBA {target.Lba}，块内偏移 {target.InSector} 字节）。\n\n只会恢复与当前盘介质标识、容量、块长、位置完全匹配的原始扇区备份；找不到、身份不足、身份不符或是写入后的快照都会拒绝恢复。恢复前还会核对布局与预期写后状态，只替换目标区并整块回读验证。\n\n恢复写入仍可能覆盖该盘当前内容，请确认这是要恢复的专用盘。{weakText}\n确认继续恢复？",
+                $"将把备份的原扇区写回 PhysicalDrive{target.Index}（{target.Model}，{target.DiskLength / 1e9:F1} GB，LBA {target.Lba}，块内偏移 {target.InSector} 字节）。\n\n只接受可靠序列号强身份且与当前盘序列号匹配的 v3 原始扇区备份（旧版 v2、残缺、快照、身份不足/不符一律拒绝）；恢复前内存还原目标片段核对写前布局并严格比对已验证写后记录链摘要，只替换目标区并整块回读验证；已是原文直接返回不写。\n\n恢复写入仍可能覆盖该盘当前内容，请确认这是要恢复的专用盘。\n确认继续恢复？",
                 "确认恢复 U 盘原扇区", MessageBoxButtons.YesNo, MessageBoxIcon.Warning, MessageBoxDefaultButton.Button2);
             if (confirm != DialogResult.Yes) { Log("已取消恢复。"); return; }
             SetBusy(true);
