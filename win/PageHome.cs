@@ -200,10 +200,23 @@ internal static class PageHome
                 "确认写入专用 U 盘", MessageBoxButtons.YesNo, MessageBoxIcon.Warning, MessageBoxDefaultButton.Button2);
             if (confirm != DialogResult.Yes) { Log("已取消写入。"); return; }
             bool overwriteBackup = false;
-            if (UsbDisk.HasExistingOriginalBackup(target.Index))
+            var bstate = UsbDisk.CheckExistingBackup(target.Index, null, out string breason);
+            if (bstate == UsbDisk.BackupCheckState.DirError
+                || bstate == UsbDisk.BackupCheckState.Uncertain
+                || bstate == UsbDisk.BackupCheckState.Ambiguous)
             {
+                Log("⚠️ " + breason);
+                MessageBox.Show(breason + "\n\n已阻止写入（未修改原盘），请人工核对。", "Tesla Root SSH",
+                                MessageBoxButtons.OK, MessageBoxIcon.Warning);
+                return;
+            }
+            if (bstate == UsbDisk.BackupCheckState.NeedsConfirm
+                || bstate == UsbDisk.BackupCheckState.LayoutChanged)
+            {
+                string extra = bstate == UsbDisk.BackupCheckState.LayoutChanged
+                    ? "当前磁盘布局与旧备份布局不一致，请特别核对是否仍是同一用途的专用盘。\n\n" : "";
                 var ow = MessageBox.Show(
-                    "该盘已有原始备份。请先恢复或确认用途；继续写入将把旧原始备份归档为 .old（不参与自动恢复），并保存一份新的原始备份。\n\n确认覆盖原始备份？",
+                    extra + "该盘已有原始备份。请先恢复或确认用途；继续写入将把当前盘面（本次操作前状态）保存为新的唯一原始备份，并把旧原始备份归档为 .old（不参与自动恢复；若前次尚未恢复，之后自动恢复只会回到上次制作后的盘面）。\n\n确认覆盖原始备份？",
                     "该盘已有原始备份", MessageBoxButtons.YesNo, MessageBoxIcon.Warning,
                     MessageBoxDefaultButton.Button2);
                 if (ow != DialogResult.Yes) { Log("已取消写入（该盘已有原始备份，未修改原盘）。"); return; }
@@ -218,6 +231,24 @@ internal static class PageHome
                 var r = UsbDisk.Write(target.Index, cmd, dedicatedConfirmed: true,
                                       overwriteBackup: overwriteBackup, expected: target);
                 Log(r.Msg);
+                if (!r.Ok && r.NeedsOverwriteConfirmation && !overwriteBackup)
+                {
+                    var ow2 = MessageBox.Show(
+                        r.Msg + "\n\n继续写入将把当前盘面（本次操作前状态）保存为新的唯一原始备份，并把旧原始备份归档为 .old（不参与自动恢复；若前次尚未恢复，之后自动恢复只会回到上次制作后的盘面）。\n\n确认覆盖原始备份？",
+                        "该盘已有原始备份", MessageBoxButtons.YesNo, MessageBoxIcon.Warning,
+                        MessageBoxDefaultButton.Button2);
+                    if (ow2 == DialogResult.Yes)
+                    {
+                        overwriteBackup = true;
+                        r = UsbDisk.Write(target.Index, cmd, dedicatedConfirmed: true,
+                                          overwriteBackup: true, expected: target);
+                        Log(r.Msg);
+                    }
+                    else
+                    {
+                        Log("已取消写入（该盘已有原始备份，未修改原盘）。");
+                    }
+                }
                 if (r.IdentityMismatch)
                 {
                     ClearSelection();
@@ -275,6 +306,10 @@ internal static class PageHome
                         ? "恢复成功：盘面已是备份原文，无需写入，整块回读校验一致。"
                         : "恢复成功：已写回原扇区并完整回读校验一致。";
                     MessageBox.Show(okMsg, "Tesla Root SSH");
+                }
+                else if (!r.Ok && r.Msg.Contains("人工核对", StringComparison.Ordinal))
+                {
+                    MessageBox.Show(r.Msg, "Tesla Root SSH", MessageBoxButtons.OK, MessageBoxIcon.Warning);
                 }
                 UpdDisk();
             }

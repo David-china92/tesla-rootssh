@@ -318,6 +318,9 @@ public static class UsbDisk
         public bool Idle;
         public string IdleReason = "";
         public bool IdentityMismatch;
+        public bool NeedsOverwriteConfirmation;
+        public string BackupState = "";
+        public string ArchivedBackup = "";
     }
 
     private static bool ReadAt(IntPtr h, long off, long bs, byte[] buf, out int err)
@@ -780,11 +783,12 @@ public static class UsbDisk
                             "TeslaRootSSH", "backups");
     }
 
-    private static string[] ScanBackupFiles(string bdir)
+    private static bool TryScanBackupFiles(string bdir, out string[] files, out string err)
     {
-        if (!Directory.Exists(bdir)) return Array.Empty<string>();
-        try { return Directory.GetFiles(bdir, "*.bak"); }
-        catch { return Array.Empty<string>(); }
+        files = Array.Empty<string>(); err = "";
+        try { files = Directory.GetFiles(bdir, "*.bak"); return true; }
+        catch (DirectoryNotFoundException) { return true; }
+        catch (Exception ex) { err = $"无法枚举备份目录（{bdir}）：{ex.Message}"; return false; }
     }
 
     private static bool NonTargetEqual(byte[] a, byte[] b, int inSector)
@@ -798,53 +802,128 @@ public static class UsbDisk
         return true;
     }
 
-    private static List<string> ExistingOriginalBackups(string bdir, string mediaId, long total,
-                                                        long bps, long lba, int inSector,
-                                                        long sectorOff, string layoutSha,
-                                                        bool checkLayout = true)
+    private sealed class BackupScan
     {
-        var outList = new List<string>();
-        foreach (var f in ScanBackupFiles(bdir))
+        public bool Ok = true;
+        public string Err = "";
+        public readonly List<(BackupMeta m, string path)> Same = new();
+        public readonly List<(string path, string reason)> Uncertain = new();
+    }
+
+    private static BackupScan ScanBackups(string bdir, HandleIdentity hi)
+    {
+        var scan = new BackupScan();
+        if (!TryScanBackupFiles(bdir, out var files, out string ferr))
+        { scan.Ok = false; scan.Err = ferr; return scan; }
+        foreach (var f in files)
         {
+            BackupMeta m = new();
             try
             {
                 var raw = File.ReadAllBytes(f);
-                if (!TryParseBackup(raw, out var m, out _)) continue;
-                if (!ValidateBackupRecord(m, out _)) continue;
-                if (m.IdSource != "serial" || !string.Equals(m.MediaId, mediaId, StringComparison.OrdinalIgnoreCase))
-                    continue;
-                if (m.TotalBytes != total || m.Bps != bps || m.Lba != lba
-                    || m.InSector != inSector || m.SectorOffset != sectorOff) continue;
-                if (checkLayout && !string.Equals(m.LayoutSha256, layoutSha, StringComparison.OrdinalIgnoreCase))
-                    continue;
-                outList.Add(f);
+                if (!TryParseBackup(raw, out m, out string perr))
+                { scan.Uncertain.Add((f, perr)); continue; }
+                if (!ValidateBackupRecord(m, out string verr))
+                { scan.Uncertain.Add((f, verr)); continue; }
             }
-            catch { continue; }
+            catch (Exception ex)
+            { scan.Uncertain.Add((f, "无法读取备份文件：" + ex.Message)); continue; }
+            if (m.IdSource != "serial")
+            {
+                scan.Uncertain.Add((f, $"备份介质标识来源（{m.IdSource}）与当前盘不一致，无法判断是否属于本盘"));
+                continue;
+            }
+            if (!string.Equals(m.MediaId, hi.MediaId, StringComparison.OrdinalIgnoreCase))
+                continue; // 明确为其他盘的有效备份
+            if (m.TotalBytes != hi.Len || m.Bps != hi.Bps || m.Lba != hi.Lba
+                || m.InSector != hi.InSector || m.SectorOffset != hi.SectorOff)
+            {
+                scan.Uncertain.Add((f, "同一介质标识的备份几何/位置与当前盘不一致"));
+                continue;
+            }
+            scan.Same.Add((m, f));
         }
-        return outList;
+        return scan;
+    }
+
+    public enum BackupCheckState { None, NeedsConfirm, LayoutChanged, Ambiguous, Uncertain, DirError }
+
+    private static BackupCheckState CheckBackupUsage(string bdir, HandleIdentity hi, string? layoutSha,
+                                                     out string reason,
+                                                     out List<(BackupMeta m, string path)> candidates)
+    {
+        reason = ""; candidates = new List<(BackupMeta, string)>();
+        var scan = ScanBackups(bdir, hi);
+        if (!scan.Ok)
+        { reason = "无法扫描备份目录：" + scan.Err + "；请人工核对"; return BackupCheckState.DirError; }
+        if (scan.Uncertain.Count > 0)
+        {
+            string detail = string.Join("；", scan.Uncertain.Take(5)
+                .Select(x => Path.GetFileName(x.path) + "：" + x.reason));
+            reason = $"备份目录存在无法核实或损坏的候选（{detail}），请人工核对";
+            return BackupCheckState.Uncertain;
+        }
+        if (scan.Same.Count == 0) return BackupCheckState.None;
+        if (scan.Same.Count > 1)
+        {
+            reason = $"该盘存在多份原始备份（{scan.Same.Count} 份），无法确定覆盖哪一份，请先人工核对（未修改原盘）";
+            return BackupCheckState.Ambiguous;
+        }
+        candidates = scan.Same;
+        var only = scan.Same[0].m;
+        if (layoutSha != null
+            && !string.Equals(only.LayoutSha256, layoutSha, StringComparison.OrdinalIgnoreCase))
+        {
+            reason = "该盘已有原始备份，但当前磁盘布局与备份时不一致，需要人工核对；"
+                + "覆盖原始备份需显式 --overwrite-backup / 界面明确确认（未修改原盘）";
+            return BackupCheckState.LayoutChanged;
+        }
+        reason = "该盘已有原始备份，请先恢复或确认用途；覆盖原始备份需显式 --overwrite-backup / 界面明确确认（未修改原盘）";
+        return BackupCheckState.NeedsConfirm;
+    }
+
+    public static BackupCheckState CheckExistingBackup(int index, string? layoutSha, out string reason)
+    {
+        reason = "";
+        try
+        {
+            if (!ValidateTarget(index, out _, out string terr))
+            { reason = "无法确认目标盘：" + terr; return BackupCheckState.DirError; }
+            var h = CreateFileW(Dev(index), GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE,
+                                IntPtr.Zero, OPEN_EXISTING, 0, IntPtr.Zero);
+            if (h == new IntPtr(-1))
+            { reason = "无法打开磁盘核对备份：" + Win32Text(Marshal.GetLastWin32Error()); return BackupCheckState.DirError; }
+            try
+            {
+                if (!TryGetHandleIdentity(h, out var hi, out string ierr))
+                { reason = "无法读取设备身份核对备份：" + ierr; return BackupCheckState.DirError; }
+                string? ls = layoutSha;
+                if (ls == null)
+                {
+                    if (!LayoutFingerprintFromHandle(h, hi.Bps, hi.Len, out string fp, out string lerr))
+                    {
+                        reason = "无法读取当前磁盘布局核对已有备份：" + lerr + "；请人工核对";
+                        return BackupCheckState.Uncertain;
+                    }
+                    ls = fp;
+                }
+                return CheckBackupUsage(BackupDir(), hi, ls, out reason, out _);
+            }
+            finally { CloseHandle(h); }
+        }
+        catch (Exception ex)
+        { reason = "核对已有备份异常：" + ex.Message + "；请人工核对"; return BackupCheckState.DirError; }
     }
 
     public static bool HasExistingOriginalBackup(int index)
     {
-        try
-        {
-            if (!ValidateTarget(index, out var di, out _) || di == null) return false;
-            var h = CreateFileW(Dev(index), GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE,
-                                IntPtr.Zero, OPEN_EXISTING, 0, IntPtr.Zero);
-            if (h == new IntPtr(-1)) return false;
-            try
-            {
-                if (!TryGetHandleIdentity(h, out var hi, out _)) return false;
-                return ExistingOriginalBackups(BackupDir(), hi.MediaId, hi.Len, hi.Bps, hi.Lba,
-                                               hi.InSector, hi.SectorOff, "", false).Count > 0;
-            }
-            finally { CloseHandle(h); }
-        }
-        catch { return false; }
+        var st = CheckExistingBackup(index, null, out _);
+        return st != BackupCheckState.None;
     }
 
-    private static string ArchiveBackupOld(string path)
+    private static string ArchiveBackupOld(string path, out string archivedPath)
     {
+        archivedPath = "";
         try
         {
             var cand = path + ".old";
@@ -855,9 +934,68 @@ public static class UsbDisk
                 n++;
             }
             File.Move(path, cand);
+            archivedPath = cand;
             return "";
         }
         catch (Exception ex) { return ex.Message; }
+    }
+
+    private static string DeleteBackupFile(string path)
+    {
+        if (string.IsNullOrEmpty(path)) return "";
+        try
+        {
+            if (File.Exists(path)) File.Delete(path);
+            return "";
+        }
+        catch (Exception ex) { return $"删除本次新备份失败（{path}）：{ex.Message}"; }
+    }
+
+    private static (bool ok, string note) RestoreActiveBackupAfterRollback(string prevPath,
+                                                                           string archivedPath,
+                                                                           string newPath)
+    {
+        var errs = new List<string>();
+        string rem = DeleteBackupFile(newPath);
+        if (rem.Length > 0) errs.Add(rem);
+        string restored = "";
+        if (archivedPath.Length > 0 && prevPath.Length > 0)
+        {
+            try
+            {
+                if (File.Exists(prevPath)) errs.Add("原活动备份路径已被占用：" + prevPath);
+                else { File.Move(archivedPath, prevPath); restored = prevPath; }
+            }
+            catch (Exception ex)
+            { errs.Add($"还原原活动备份失败（{archivedPath} -> {prevPath}）：{ex.Message}"); }
+        }
+        if (errs.Count > 0)
+        {
+            var kept = new List<string>();
+            if (newPath.Length > 0 && File.Exists(newPath)) kept.Add("新备份 " + newPath);
+            if (archivedPath.Length > 0 && File.Exists(archivedPath)) kept.Add("归档旧备份 " + archivedPath);
+            string more = kept.Count == 0 ? "" : "；已保留 " + string.Join("、", kept);
+            return (false, string.Join("；", errs) + more + "，请人工核对");
+        }
+        if (restored.Length > 0) return (true, "已还原原活动备份：" + restored);
+        return (true, "已删除本次新备份");
+    }
+
+    private static string FinalizeRollbackState(string rb, string prevPath,
+                                                string archivedPath, string newPath)
+    {
+        if (rb.StartsWith("成功", StringComparison.Ordinal))
+        {
+            var r = RestoreActiveBackupAfterRollback(prevPath, archivedPath, newPath);
+            return rb + "；" + r.note;
+        }
+        var kept = new List<string>();
+        if (newPath.Length > 0 && File.Exists(newPath)) kept.Add("新备份 " + newPath);
+        if (archivedPath.Length > 0 && File.Exists(archivedPath)) kept.Add("归档旧备份 " + archivedPath);
+        if (archivedPath.Length == 0 && prevPath.Length > 0 && File.Exists(prevPath))
+            kept.Add("原活动备份 " + prevPath);
+        string more = kept.Count == 0 ? "" : "已保留 " + string.Join("、", kept) + "，";
+        return rb + "；盘面状态未知，" + more + "请人工核对";
     }
 
     // ── 设备级共享锁（ProgramData，跨用户/HOME）──
@@ -1356,36 +1494,6 @@ public static class UsbDisk
         catch (Exception ex) { return "失败（" + ex.Message + "）"; }
     }
 
-    private static bool VerifyBlockRead(int index, DiskInfo di, long sectorOff, long bs,
-                                        byte[] expected, out string err)
-    {
-        err = "";
-        var hv = CreateFileW(Dev(index), GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE,
-                             IntPtr.Zero, OPEN_EXISTING, 0, IntPtr.Zero);
-        if (hv == new IntPtr(-1))
-        {
-            err = "重新打开失败：" + Win32Text(Marshal.GetLastWin32Error()); return false;
-        }
-        try
-        {
-            var back = new byte[bs];
-            if (!ReadAt(hv, sectorOff, bs, back, out int ev))
-            {
-                err = "回读失败：" + Win32Text(ev); return false;
-            }
-            for (int i = 0; i < bs; i++)
-            {
-                if (back[i] != expected[i])
-                {
-                    err = $"第 {i} 字节不一致（读出 0x{back[i]:X2}，应为 0x{expected[i]:X2}）";
-                    return false;
-                }
-            }
-            return true;
-        }
-        finally { CloseHandle(hv); }
-    }
-
     private static string SaveBackupVerified(byte[] bytes, string bdir, string tag, long lba, out string err)
     {
         err = "";
@@ -1583,18 +1691,23 @@ public static class UsbDisk
             var postSha = Sha256Hex(expectedPost);
             var payloadSha = Sha256Hex(payload);
 
-            // 同一磁盘已有有效原始备份：默认拒绝；显式 overwriteBackup 才归档 .old 并覆盖
-            var existing = ExistingOriginalBackups(bdir, hi.MediaId, hi.Len, bs, lba, inSector,
-                                                   sectorOff, layoutSha);
-            if (existing.Count > 1)
+            // 按盘识别已有原件（不按布局静默当首次制作）：目录/候选错误、多份、布局变化明确处理
+            var bstate = CheckBackupUsage(bdir, hi, layoutSha, out string breason, out var candidates);
+            r.BackupState = bstate.ToString();
+            if (bstate == BackupCheckState.DirError || bstate == BackupCheckState.Uncertain
+                || bstate == BackupCheckState.Ambiguous)
             {
-                r.Msg = $"该盘存在多份原始备份（{existing.Count} 份），无法确定覆盖哪一份，请先人工核对（未修改原盘）；"
-                    + "写入=未执行；验证=未执行；回退=不需要。"; return r;
+                r.Msg = breason + "；写入=未执行；验证=未执行；回退=不需要。"; return r;
             }
-            if (existing.Count == 1 && !overwriteBackup)
+            string existingPath = "";
+            if (bstate == BackupCheckState.NeedsConfirm || bstate == BackupCheckState.LayoutChanged)
             {
-                r.Msg = "该盘已有原始备份，请先恢复或确认用途；覆盖原始备份需显式 --overwrite-backup / 界面明确确认（未修改原盘）；"
-                    + "写入=未执行；验证=未执行；回退=不需要。"; return r;
+                if (!overwriteBackup)
+                {
+                    r.NeedsOverwriteConfirmation = true;
+                    r.Msg = breason + "；写入=未执行；验证=未执行；回退=不需要。"; return r;
+                }
+                existingPath = candidates[0].path;
             }
             byte[] backupBytes;
             try
@@ -1613,29 +1726,43 @@ public static class UsbDisk
                 r.Msg = "备份原扇区失败，已中止写入（未修改原盘）：" + berr
                     + "；写入=未执行；验证=未执行；回退=不需要。"; return r;
             }
-            if (existing.Count == 1)
-            {
-                string aerr = ArchiveBackupOld(existing[0]);
-                if (aerr.Length > 0)
-                {
-                    try { File.Delete(Path.Combine(bdir, bname)); } catch { }
-                    r.Msg = "归档旧原始备份失败，已中止写入（未修改原盘）：" + aerr; return r;
-                }
-            }
+            string newBackupPath = Path.Combine(bdir, bname);
 
-            // 写入前再次核对句柄身份、布局与目标块未被外部修改
+            // 写入前再次核对句柄身份、布局与目标块未被外部修改（此时尚未归档旧件）
             if (!ConfirmHandleIdentity(h, index, di2, hi.MediaId, hi.Len, bs, lba, out _, out string prerr))
             {
-                r.Msg = "写入前句柄身份/唯一性复核失败：" + prerr + "（未修改原盘）；写入=未执行；验证=未执行；回退=不需要。"; return r;
+                string rem = DeleteBackupFile(newBackupPath);
+                r.Msg = "写入前句柄身份/唯一性复核失败：" + prerr + "（未修改原盘）"
+                    + (rem.Length > 0 ? "；" + rem : "")
+                    + "；写入=未执行；验证=未执行；回退=不需要。"; return r;
             }
             if (!LayoutFingerprintFromHandle(h, bs, hi.Len, out string layoutRe, out string lre) || layoutRe != layoutSha)
             {
-                r.Msg = "写入前磁盘布局与筛选时不一致（未修改原盘）：" + lre + "；写入=未执行；验证=未执行；回退=不需要。"; return r;
+                string rem = DeleteBackupFile(newBackupPath);
+                r.Msg = "写入前磁盘布局与筛选时不一致（未修改原盘）：" + lre
+                    + (rem.Length > 0 ? "；" + rem : "")
+                    + "；写入=未执行；验证=未执行；回退=不需要。"; return r;
             }
             var origRe = new byte[bs];
             if (!ReadAt(h, sectorOff, bs, origRe, out int eRe) || !origRe.AsSpan().SequenceEqual(orig))
             {
-                r.Msg = "写入前目标块内容与读取时不一致（未修改原盘）；写入=未执行；验证=未执行；回退=不需要。"; return r;
+                string rem = DeleteBackupFile(newBackupPath);
+                r.Msg = "写入前目标块内容与读取时不一致（未修改原盘）"
+                    + (rem.Length > 0 ? "；" + rem : "")
+                    + "；写入=未执行；验证=未执行；回退=不需要。"; return r;
+            }
+            string archivedPath = "";
+            if (existingPath.Length > 0)
+            {
+                string aerr = ArchiveBackupOld(existingPath, out archivedPath);
+                if (aerr.Length > 0)
+                {
+                    string rem = DeleteBackupFile(newBackupPath);
+                    r.Msg = "归档旧原始备份失败，已中止写入（未修改原盘）：" + aerr
+                        + (rem.Length > 0 ? "；" + rem : "")
+                        + "；写入=未执行；验证=未执行；回退=不需要。"; return r;
+                }
+                r.ArchivedBackup = archivedPath;
             }
             buf = (byte[])expectedPost.Clone();
             if (!WriteAt(h, sectorOff, bs, buf, out int e))
@@ -1643,8 +1770,9 @@ public static class UsbDisk
                 r.Win32 = e;
                 r.WriteState = "失败（" + Win32Text(e) + "）";
                 CloseHandle(h); h = new IntPtr(-1);
-                r.RollbackState = TryRollback(index, sectorOff, bs, orig, buf, layoutSha,
-                                              hi.MediaId, hi.Len, bs, lba);
+                string rb0 = TryRollback(index, sectorOff, bs, orig, buf, layoutSha,
+                                         hi.MediaId, hi.Len, bs, lba);
+                r.RollbackState = FinalizeRollbackState(rb0, existingPath, archivedPath, newBackupPath);
                 r.Msg = $"写扇区失败：写入={r.WriteState}；验证=未执行；回退={r.RollbackState}。"; return r;
             }
             if (!CloseHandle(h))
@@ -1652,8 +1780,9 @@ public static class UsbDisk
                 int cerr = Marshal.GetLastWin32Error();
                 h = new IntPtr(-1);
                 r.WriteState = "失败（关闭句柄：" + Win32Text(cerr) + "）";
-                r.RollbackState = TryRollback(index, sectorOff, bs, orig, buf, layoutSha,
-                                              hi.MediaId, hi.Len, bs, lba);
+                string rb0 = TryRollback(index, sectorOff, bs, orig, buf, layoutSha,
+                                         hi.MediaId, hi.Len, bs, lba);
+                r.RollbackState = FinalizeRollbackState(rb0, existingPath, archivedPath, newBackupPath);
                 r.Msg = $"写入关闭失败：写入={r.WriteState}；验证=未执行；回退={r.RollbackState}。"; return r;
             }
             h = new IntPtr(-1);
@@ -1706,8 +1835,9 @@ public static class UsbDisk
             if (verifyErr.Length > 0)
             {
                 r.VerifyState = "失败（" + verifyErr + "）";
-                r.RollbackState = TryRollback(index, sectorOff, bs, orig, buf, layoutSha,
-                                              hi.MediaId, hi.Len, bs, lba);
+                string rb0 = TryRollback(index, sectorOff, bs, orig, buf, layoutSha,
+                                         hi.MediaId, hi.Len, bs, lba);
+                r.RollbackState = FinalizeRollbackState(rb0, existingPath, archivedPath, newBackupPath);
                 r.Msg = $"回读校验失败：写入={r.WriteState}；验证={r.VerifyState}；回退={r.RollbackState}。"; return r;
             }
             r.VerifyState = $"一致（整块 {bs} 字节）";
@@ -1793,70 +1923,55 @@ public static class UsbDisk
                 r.Msg = "读取当前扇区失败：" + Win32Text(e0) + "；写入=未执行；验证=未执行；回退=不需要。"; return r;
             }
 
-            if (!Directory.Exists(bdir)) { r.Msg = "没有找到该盘的原始扇区备份。"; return r; }
-            string[] files;
-            try { files = Directory.GetFiles(bdir, "*.bak"); }
-            catch (Exception ex) { r.Msg = "读取备份目录失败：" + ex.Message; return r; }
-
-            bool sawLegacy = false, sawMismatch = false, sawCorrupt = false;
-            bool sawLayout = false, sawPost = false, sawGpt = false;
-            var matched = new List<(BackupMeta m, string path)>();
-            foreach (var f in files)
+            var scan = ScanBackups(bdir, hi);
+            if (!scan.Ok)
             {
-                try
-                {
-                    byte[] raw;
-                    try { raw = File.ReadAllBytes(f); } catch { sawCorrupt = true; continue; }
-                    if (!TryParseBackup(raw, out var m, out var perr))
-                    {
-                        if (perr.Contains("旧版") || perr.Contains("未识别") || perr.Contains("格式")) sawLegacy = true;
-                        else sawCorrupt = true;
-                        continue;
-                    }
-                    if (!ValidateBackupForDisk(m, di2, hi.MediaId, hi.Len, bs, lba, inSector, sectorOff, out _))
-                    {
-                        sawMismatch = true;
-                        continue;
-                    }
-                    var layNowObj = AnalyzeHandleLayout(h, bs, hi.Len, out _,
-                                                        true, sectorOff / bs, inSector, m.Data);
-                    if (layNowObj == null || !layNowObj.Valid
-                        || !string.Equals(layNowObj.Fingerprint, m.LayoutSha256, StringComparison.OrdinalIgnoreCase))
-                    {
-                        sawLayout = true;
-                        continue;
-                    }
-                    if (LayoutTargetMetaOverlap(layNowObj, sectorOff, bs).Length > 0)
-                    {
-                        sawGpt = true;
-                        continue;
-                    }
-                    if (VerifyPostState(m, cur, inSector, bs).Length > 0)
-                    {
-                        sawPost = true;
-                        continue;
-                    }
-                    matched.Add((m, f));
-                }
-                catch { sawCorrupt = true; continue; }
-            }
-            if (matched.Count == 0)
-            {
-                if (sawGpt) r.Msg = "找到的备份目标区落在 GPT 元数据区域，本版本禁止恢复覆盖 GPT 元数据的备份。";
-                else if (sawLegacy) r.Msg = "找到的备份是旧版（v2/v3/v4 不兼容）或未识别格式，已拒绝；请重新制作备份。";
-                else if (sawLayout) r.Msg = "找到的备份但当前磁盘布局与备份记录不一致，拒绝自动恢复。";
-                else if (sawPost) r.Msg = "找到的备份但当前盘面摘要与原始备份记录不符，拒绝自动恢复。";
-                else if (sawCorrupt) r.Msg = "找到的备份文件残缺、时间字段无效或校验失败，已拒绝恢复。";
-                else if (sawMismatch) r.Msg = "找到的备份与当前盘的介质标识/容量/块长/位置不匹配，拒绝恢复。";
-                else r.Msg = "没有找到该盘的原始扇区备份。";
+                r.Msg = "无法扫描备份目录（" + scan.Err
+                    + "）；无法自动确定备份，请人工核对。";
                 return r;
             }
-            if (matched.Count > 1)
+            if (scan.Uncertain.Count > 0)
             {
-                r.Msg = $"无法自动确定备份：找到 {matched.Count} 份均匹配的原始备份，请人工核对；绝不按时间、随机数或内容特征猜测。";
+                string detail = string.Join("；", scan.Uncertain.Take(5)
+                    .Select(x => Path.GetFileName(x.path) + "：" + x.reason));
+                r.Msg = $"无法自动确定备份：备份目录存在无法核实/损坏的候选（{detail}），请人工核对；绝不按时间、随机数或内容特征猜测。";
                 return r;
             }
-            (best, bestPath) = matched[0];
+            if (scan.Same.Count == 0)
+            {
+                r.Msg = "没有找到该盘的原始扇区备份；无法自动确定备份，请人工核对。";
+                return r;
+            }
+            if (scan.Same.Count > 1)
+            {
+                r.Msg = $"无法自动确定备份：找到 {scan.Same.Count} 份均匹配的原始备份，请人工核对；绝不按时间、随机数或内容特征猜测。";
+                return r;
+            }
+            (best, bestPath) = scan.Same[0];
+            if (!ValidateBackupForDisk(best, di2, hi.MediaId, hi.Len, bs, lba, inSector, sectorOff, out string vErr))
+            {
+                r.Msg = "找到的唯一候选备份校验失败（" + vErr + "）；无法自动确定备份，请人工核对。";
+                return r;
+            }
+            var layNowObj = AnalyzeHandleLayout(h, bs, hi.Len, out _,
+                                                true, sectorOff / bs, inSector, best.Data);
+            if (layNowObj == null || !layNowObj.Valid
+                || !string.Equals(layNowObj.Fingerprint, best.LayoutSha256, StringComparison.OrdinalIgnoreCase))
+            {
+                r.Msg = "找到的唯一候选备份但当前磁盘布局与备份记录不一致；无法自动确定备份，请人工核对。";
+                return r;
+            }
+            if (LayoutTargetMetaOverlap(layNowObj, sectorOff, bs).Length > 0)
+            {
+                r.Msg = "找到的备份目标区落在 GPT 元数据区域，本版本禁止恢复覆盖 GPT 元数据的备份；无法自动确定备份，请人工核对。";
+                return r;
+            }
+            string postErr = VerifyPostState(best, cur, inSector, bs);
+            if (postErr.Length > 0)
+            {
+                r.Msg = postErr + "；无法自动确定备份，请人工核对。";
+                return r;
+            }
 
             if (cur.AsSpan().SequenceEqual(best.Data))
             {

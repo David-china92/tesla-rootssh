@@ -45,14 +45,10 @@ def trigger_cmd(ips):
 
 
 def list_disks():
-    out = subprocess.run(['diskutil', 'list', 'external', 'physical'],
-                         capture_output=True, text=True).stdout
-    nodes = []
-    for line in out.splitlines():
-        if '/dev/disk' in line:
-            tok = line[line.index('/dev/disk'):].split()[0]
-            if tok not in nodes:
-                nodes.append(tok)
+    """列出外接物理盘；与 validate_target/preflight 共用枚举与规范化 UUID 查重规则。"""
+    nodes = usbdisk._external_physical_nodes()
+    if nodes is None:
+        return [dict(device='', error='无法枚举外接物理盘（diskutil 失败），无法核实可用盘', eligible=False)]
     res = []
     for n in nodes:
         try:
@@ -71,23 +67,31 @@ def list_disks():
                         total_bytes=int(info['total_bytes']),
                         media_id=info.get('media_id') or '',
                         id_source=info.get('id_source') or '',
+                        uuid_key=usbdisk._norm_uuid(info.get('uuid')),
                         eligible=(reason == ''))
             if reason:
                 item['reason'] = reason
             res.append(item)
         except Exception as e:
-            res.append(dict(device=n, error=str(e), eligible=False))
-    # 同一外接盘列表中重复强介质标识（克隆卷/同读卡器换卡）无法区分，全部排除
+            res.append(dict(device=n, error=str(e), eligible=False,
+                            reason='无法读取设备信息：%s' % e))
+    # 与 validate_target 一致：任一外接盘无法核实 UUID 时，其它盘也不能证明唯一
+    peer_unknown = any((not it.get('uuid_key')) for it in res)
     id_counts = {}
     for it in res:
-        mid = it.get('media_id') or ''
-        if it.get('eligible') and mid:
-            id_counts[mid] = id_counts.get(mid, 0) + 1
+        key = it.get('uuid_key') or ''
+        if key:
+            id_counts[key] = id_counts.get(key, 0) + 1
     for it in res:
-        mid = it.get('media_id') or ''
-        if it.get('eligible') and mid and id_counts.get(mid, 0) > 1:
+        if not it.get('eligible'):
+            continue
+        key = it.get('uuid_key') or ''
+        if id_counts.get(key, 0) > 1:
             it['eligible'] = False
-            it['reason'] = '介质标识与其它外接盘重复（克隆卷/换卡），无法区分，已排除'
+            it['reason'] = '规范化 UUID 与其它外接盘重复（%s，克隆卷/换卡），无法区分，已排除' % key[:8]
+        elif peer_unknown:
+            it['eligible'] = False
+            it['reason'] = '存在无法核实可靠 UUID 的其它外接盘，无法确认介质唯一性，已排除'
     return res
 
 
@@ -116,20 +120,42 @@ def find_backup(dev):
 
 def preflight(dev):
     """无提权预检（不提升权限，仅基于 diskutil 信息与备份目录，不读取原始盘面/不校验 CRC 与空闲）：
-    仅明确支持的非 GPT MBR 布局允许进入确认；未知/异常结果一律 forbid，供确认框前调用。"""
+    仅明确支持的非 GPT MBR 布局允许进入确认；未知/异常结果一律 forbid；目录/候选无法核实也返回
+    结构化失败 JSON。备份目录与提权操作共用系统级路径，预检能区分无需确认/需要确认/目录错误。"""
     try:
         info = usbdisk.validate_target(dev)
     except Exception as e:
-        return dict(ok=False, forbidden=True, state='forbidden', reason=str(e), has_backup=False)
+        return dict(ok=False, forbidden=True, state='forbidden',
+                    reason='预检失败（%s）；请人工核对（未修改原盘）' % e,
+                    has_backup=False, backup_state='error', backup_reason=str(e),
+                    needs_overwrite_confirmation=False)
+    try:
+        usage = usbdisk.backup_usage(info, None)
+    except Exception as e:
+        return dict(ok=False, forbidden=True, state='forbidden',
+                    reason='备份目录无法核实（%s）；请人工核对（未修改原盘）' % e,
+                    has_backup=False, backup_state='dir_error', backup_reason=str(e),
+                    needs_overwrite_confirmation=False)
+    bstate = usage['state']
+    breason = usage['reason']
+    if bstate in ('dir_error', 'uncertain', 'ambiguous'):
+        return dict(ok=False, forbidden=True, state='forbidden',
+                    reason='备份目录/候选无法核实：%s；请人工核对（未修改原盘）' % breason,
+                    has_backup=(bstate == 'ambiguous'),
+                    backup_state=bstate, backup_reason=breason,
+                    needs_overwrite_confirmation=False)
+    has_backup = bstate in ('needs_confirm', 'layout_changed')
     content = str(info.get('content') or '').strip()
     norm = content.lower()
     if norm not in ('fdisk_partition_scheme', 'mbr_partition_scheme'):
         return dict(ok=False, forbidden=True, state='forbidden',
                     reason='不支持的布局（Content=%r）：仅支持非 GPT 的有效 MBR 布局；'
                            '预检不提升权限，不替代写入时的原始盘面严格校验' % content,
-                    has_backup=usbdisk.has_existing_backup(info))
+                    has_backup=has_backup, backup_state=bstate, backup_reason=breason,
+                    needs_overwrite_confirmation=False)
     return dict(ok=True, forbidden=False, state='confirm',
-                has_backup=usbdisk.has_existing_backup(info),
+                has_backup=has_backup, backup_state=bstate, backup_reason=breason,
+                needs_overwrite_confirmation=has_backup,
                 reason='目标盘为非 GPT MBR 布局；预检不提升权限，实际写入仍会严格核对分区/CRC/GUID/空闲并需确认专用盘')
 
 
@@ -152,6 +178,13 @@ def restore(dev, bak=None, confirmed=False, expect=None):
                         % (head, r['write_state'], r['verify_state'], r['rollback_state']))
     except usbdisk.IdentityMismatch as e:
         return dict(ok=False, msg=str(e), identity_mismatch=True)
+    except usbdisk.BackupConflict as e:
+        return dict(ok=False, msg=str(e), identity_mismatch=False,
+                    needs_overwrite_confirmation=e.state in ('needs_confirm', 'layout_changed'),
+                    backup_state=e.state)
+    except usbdisk.BackupStateError as e:
+        return dict(ok=False, msg=str(e), identity_mismatch=False,
+                    needs_overwrite_confirmation=False, backup_state=e.state)
     except PermissionError as e:
         return dict(ok=False, msg='写盘被内核拒绝：%s' % (str(e) or '权限不足'),
                     identity_mismatch=False)
@@ -201,6 +234,13 @@ def make_tail(dev, ips, yes, allow_dedicated=False, expect=None, overwrite_backu
                     rollback_state=r['rollback_state'], identity_mismatch=False)
     except usbdisk.IdentityMismatch as e:
         return dict(ok=False, msg=str(e), identity_mismatch=True)
+    except usbdisk.BackupConflict as e:
+        return dict(ok=False, msg=str(e), identity_mismatch=False,
+                    needs_overwrite_confirmation=e.state in ('needs_confirm', 'layout_changed'),
+                    backup_state=e.state)
+    except usbdisk.BackupStateError as e:
+        return dict(ok=False, msg=str(e), identity_mismatch=False,
+                    needs_overwrite_confirmation=False, backup_state=e.state)
     except PermissionError as e:
         log = _write_diag_log(dev, e)
         return dict(ok=False, msg=str(e) or '权限不足',

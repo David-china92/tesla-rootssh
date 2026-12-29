@@ -222,7 +222,8 @@ final class Backend: ObservableObject {
               let forbiddenV = ResultParser.strictBool(j, "forbidden") else {
             return (true, "预检结果缺少严格布尔字段 ok/forbidden，已阻止：" + String(o.suffix(200)), false)
         }
-        let hasBackup = ResultParser.strictBool(j, "has_backup") ?? false
+        let hasBackup = ResultParser.strictBool(j, "needs_overwrite_confirmation")
+            ?? ResultParser.strictBool(j, "has_backup") ?? false
         let reason = ResultParser.strictString(j, "reason") ?? ""
         if rc != 0 || forbiddenV || !okV {
             return (true, reason.isEmpty ? "预检未通过（退出码 \(rc)，禁止的布局或目标盘不可用）" : reason, hasBackup)
@@ -373,7 +374,7 @@ extension Backend {
         if pre.hasBackup {
             if !confirmDedicated(
                 title: "该盘已有原始备份",
-                text: "该盘已有原始备份。请先恢复或确认用途；继续写入将把旧原始备份归档为 .old（不参与自动恢复），并保存一份新的原始备份。确认覆盖原始备份？",
+                text: "该盘已有原始备份。请先恢复或确认用途；继续写入将把当前盘面（本次操作前状态）保存为新的唯一原始备份，并把旧原始备份归档为 .old（不参与自动恢复；若前次尚未恢复，之后自动恢复只会回到上次制作后的盘面）。确认覆盖原始备份？",
                 okTitle: "确认覆盖原始备份") {
                 usbMsg = "已取消写入（该盘已有原始备份，未修改原盘）。"; return
             }
@@ -387,47 +388,65 @@ extension Backend {
         // 用 App 自身二进制写盘（不是 python）：TCC 的授权归属是真正执行 open() 的进程，
         // 走 python 时归属 python3.13，用户在「完全磁盘访问」里给 RootSSH.app 勾选不生效。
         let exe = Bundle.main.executablePath ?? Paths.scriptsDir + "/../MacOS/RootSSH"
-        let owArg = overwriteBackup ? " --overwrite-backup" : ""
-        let inner = "\(Backend.q(exe)) --write-tail \(Backend.q(target.device)) \(Backend.q(ip)) --allow-dedicated\(owArg) \(expectArgs(target))"
-        let wrapped = inner + "; echo __EXIT=$?"
-        let osa = "do shell script \(Backend.osaq(wrapped)) with administrator privileges"
-        let (rc, o) = Backend.run("osascript -e \(Backend.q(osa))")
-        let res = Backend.parseRunResult(o)
-        // 只在完全没有 JSON/退出码标记时才把 -128 视为用户取消，避免搜索 JSON 文本
-        if res.markerCount == 0 && res.json == nil && o.contains("-128") {
-            usbMsg = "已取消写入。"; return
-        }
-        if res.markerCount != 1 || res.exitCode == nil || res.json == nil {
-            let why = res.markerCount != 1 ? "缺少唯一退出码标记（marker=\(res.markerCount)，外层 rc=\(rc)）"
-                : (res.json == nil ? "未收到完整 JSON（外层 rc=\(rc)）" : "退出码缺失")
-            usbMsg = "❌ 制作结果未知：\(why)\n" + String(res.raw.suffix(300))
+        var retriedBackupConflict = false
+        while true {
+            let owArg = overwriteBackup ? " --overwrite-backup" : ""
+            let inner = "\(Backend.q(exe)) --write-tail \(Backend.q(target.device)) \(Backend.q(ip)) --allow-dedicated\(owArg) \(expectArgs(target))"
+            let wrapped = inner + "; echo __EXIT=$?"
+            let osa = "do shell script \(Backend.osaq(wrapped)) with administrator privileges"
+            let (rc, o) = Backend.run("osascript -e \(Backend.q(osa))")
+            let res = Backend.parseRunResult(o)
+            // 只在完全没有 JSON/退出码标记时才把 -128 视为用户取消，避免搜索 JSON 文本
+            if res.markerCount == 0 && res.json == nil && o.contains("-128") {
+                usbMsg = "已取消写入。"; return
+            }
+            if res.markerCount != 1 || res.exitCode == nil || res.json == nil {
+                let why = res.markerCount != 1 ? "缺少唯一退出码标记（marker=\(res.markerCount)，外层 rc=\(rc)）"
+                    : (res.json == nil ? "未收到完整 JSON（外层 rc=\(rc)）" : "退出码缺失")
+                usbMsg = "❌ 制作结果未知：\(why)\n" + String(res.raw.suffix(300))
+                return
+            }
+            let code = res.exitCode!
+            if Backend.jsonBool(res.json, "identity_mismatch") == true {
+                selectedDisk = ""
+                usbMsg = "❌ 已取消写入：设备身份/几何与确认时不一致，已清空选盘。\n\(res.msg)"
+                return
+            }
+            guard let okV = Backend.jsonBool(res.json, "ok") else {
+                usbMsg = "❌ 制作结果未知：JSON 缺少严格布尔类型 ok 字段\n" + res.msg
+                return
+            }
+            if !okV {
+                // 实际操作身份发现已有原始备份（跨主目录/预检之后新增等）：明确确认后重试一次
+                if !retriedBackupConflict && !overwriteBackup
+                    && Backend.jsonBool(res.json, "needs_overwrite_confirmation") == true {
+                    if confirmDedicated(
+                        title: "该盘已有原始备份",
+                        text: "实际操作身份在备份目录发现该盘已有原始备份。\n\n继续写入将把当前盘面（本次操作前状态）保存为新的唯一原始备份，并把旧原始备份归档为 .old（不参与自动恢复；若前次尚未恢复，之后自动恢复只会回到上次制作后的盘面）。\n\n\(res.msg)\n\n确认覆盖原始备份？",
+                        okTitle: "确认覆盖原始备份") {
+                        overwriteBackup = true
+                        retriedBackupConflict = true
+                        usbMsg = "③ 确认覆盖后重试写入…"
+                        continue
+                    }
+                    usbMsg = "已取消写入（该盘已有原始备份，未修改原盘）。"
+                    return
+                }
+                let reason = res.msg.isEmpty ? String(res.raw.suffix(300)) : res.msg
+                usbMsg = "❌ 制作失败（退出码 \(code)）：\n" + reason
+                return
+            }
+            guard let ws = Backend.jsonString(res.json, "write_state"),
+                  let vs = Backend.jsonString(res.json, "verify_state") else {
+                usbMsg = "❌ 制作结果未知：成功 JSON 缺少严格字符串 write_state/verify_state\n" + res.msg
+                return
+            }
+            if rc == 0 && code == 0 && okV && ResultParser.isSuccessState(ws, vs) {
+                usbMsg = "✅ 制作成功：插到车机 USB 口，等 3~5 秒再拔掉。\n" + res.msg
+            } else {
+                usbMsg = "❌ 制作结果异常（退出码 \(code)，外层 rc=\(rc)）：写入=\(ws)，验证=\(vs)\n" + res.msg
+            }
             return
-        }
-        let code = res.exitCode!
-        if Backend.jsonBool(res.json, "identity_mismatch") == true {
-            selectedDisk = ""
-            usbMsg = "❌ 已取消写入：设备身份/几何与确认时不一致，已清空选盘。\n\(res.msg)"
-            return
-        }
-        guard let okV = Backend.jsonBool(res.json, "ok") else {
-            usbMsg = "❌ 制作结果未知：JSON 缺少严格布尔类型 ok 字段\n" + res.msg
-            return
-        }
-        if !okV {
-            // 明确失败：直接展示 Python/原生命令返回的失败原因
-            let reason = res.msg.isEmpty ? String(res.raw.suffix(300)) : res.msg
-            usbMsg = "❌ 制作失败（退出码 \(code)）：\n" + reason
-            return
-        }
-        guard let ws = Backend.jsonString(res.json, "write_state"),
-              let vs = Backend.jsonString(res.json, "verify_state") else {
-            usbMsg = "❌ 制作结果未知：成功 JSON 缺少严格字符串 write_state/verify_state\n" + res.msg
-            return
-        }
-        if rc == 0 && code == 0 && okV && ResultParser.isSuccessState(ws, vs) {
-            usbMsg = "✅ 制作成功：插到车机 USB 口，等 3~5 秒再拔掉。\n" + res.msg
-        } else {
-            usbMsg = "❌ 制作结果异常（退出码 \(code)，外层 rc=\(rc)）：写入=\(ws)，验证=\(vs)\n" + res.msg
         }
     }
 

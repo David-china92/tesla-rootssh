@@ -369,6 +369,37 @@ class BackupFormatTests(unittest.TestCase):
             usbdisk.validate_backup_for_disk(hse, dse, info, lba, in_sector, sector_off)
 
 
+    def test_shared_backup_dir_not_home_and_permissions(self):
+        with tempfile.TemporaryDirectory() as td:
+            tmp = os.path.join(td, "shared_backups")
+            with mock.patch.object(usbdisk, "BACKUP_DIR", tmp):
+                self.assertTrue(usbdisk.BACKUP_DIR.startswith("/Library/Application Support/") is False)
+                self.assertEqual(usbdisk.backup_root(create=False), tmp)
+                self.assertFalse(os.path.exists(tmp))
+                self.assertEqual(usbdisk.backup_root(create=True), tmp)
+                self.assertTrue(os.path.isdir(tmp))
+                self.assertEqual(os.stat(tmp).st_mode & 0o777, 0o755)
+        self.assertTrue(usbdisk.BACKUP_DIR.startswith("/Library/Application Support/"))
+        self.assertNotIn(os.path.expanduser("~"), usbdisk.BACKUP_DIR)
+        # 普通用户预检只读扫描：目录不存在或无权创建目录时不能因 makedirs 失败而无 JSON
+        with tempfile.TemporaryDirectory() as td:
+            missing = os.path.join(td, "missing_backups")
+            with mock.patch.object(usbdisk, "BACKUP_DIR", missing):
+                with mock.patch.object(usbdisk.os, "makedirs",
+                                       side_effect=PermissionError(13, "denied")):
+                    self.assertEqual(usbdisk.backup_root(create=False), missing)
+                    info = make_info()
+                    info["content"] = "FDisk_partition_scheme"
+                    with mock.patch.object(usbdisk, "validate_target", return_value=info):
+                        res = make_usb.preflight("/dev/rdisk9")
+                    self.assertTrue(res["ok"], res)
+                    self.assertFalse(res["has_backup"])
+                    self.assertEqual(res["backup_state"], "none")
+                    with self.assertRaises(IOError):
+                        usbdisk.backup_root(create=True)
+                self.assertFalse(os.path.exists(missing))
+
+
 class LayoutTests(unittest.TestCase):
     @staticmethod
     def _mbr_entry(start, count, status=0, ptype=0x0C, bps=BPS):
@@ -1128,39 +1159,303 @@ class DeviceFlowTests(unittest.TestCase):
         self.assertEqual(self.read_dev()[self.sector_off + 20],
                          usbdisk.build_payload_sector(b"/bin/true")[20] ^ 0x77)
 
+    def test_restore_rejects_uncertain_or_multiple_same_disk_candidates(self):
+        usbdisk.write_tail("/dev/rdisk9", b"/bin/true")
+        path, header, data = usbdisk.find_backup_for_disk("/dev/rdisk9", self.info)
+        layout_sha = header["layout_sha256"]
+        orig_a = self.initial[self.sector_off:self.sector_off + self.bps]
+        orig_b = bytearray(orig_a); orig_b[1] ^= 0xFF
+        payload = usbdisk.build_payload_sector(b"/bin/true")
+        post_b = bytearray(orig_b); post_b[self.in_sector:self.in_sector + 512] = payload
+        raw_b = usbdisk.build_backup_bytes(bytes(orig_b), self.info, self.lba, self.in_sector,
+                                           self.sector_off, self.info["node"], layout_sha,
+                                           sha(post_b), sha(payload))
+        bpath = os.path.join(self.bdir, "b_valid.bak")
+        with open(bpath, "wb") as f:
+            f.write(raw_b)
+        # A、B 两份同盘同布局原件都有效：即使只有 A 匹配当前写后摘要，也先按候选计数拒绝
+        with self.assertRaises(ValueError) as cm:
+            usbdisk.find_backup_for_disk("/dev/rdisk9", self.info)
+        msg = str(cm.exception)
+        self.assertIn("无法自动确定备份", msg)
+        self.assertIn("2 份", msg)
+        self.assertIn("人工核对", msg)
+        # 制作侧也计 2 份，覆盖也拒绝
+        with self.assertRaises(IOError) as cm:
+            usbdisk.write_tail("/dev/rdisk9", b"/bin/false", allow_dedicated=True,
+                               overwrite_backup=True)
+        self.assertIn("多份原始备份", str(cm.exception))
+        # 一份可读 A + 一份截断 B -> 无法核实候选，拒绝自动选择 A
+        with open(bpath, "wb") as f:
+            f.write(raw_b[:-20])
+        with self.assertRaises(ValueError) as cm:
+            usbdisk.find_backup_for_disk("/dev/rdisk9", self.info)
+        msg = str(cm.exception)
+        self.assertIn("无法核实", msg); self.assertIn("损坏的候选", msg)
+        self.assertIn("人工核对", msg)
+        # 一份可读 A + 一份权限不足 B（读取失败） -> 同样拒绝
+        with open(bpath, "wb") as f:
+            f.write(raw_b)
+        real_open = builtins.open
+        def fake_open(p, *a, **kw):
+            if os.path.abspath(str(p)) == os.path.abspath(bpath):
+                raise PermissionError(13, "denied", bpath)
+            return real_open(p, *a, **kw)
+        with mock.patch("builtins.open", side_effect=fake_open):
+            with self.assertRaises(ValueError) as cm:
+                usbdisk.find_backup_for_disk("/dev/rdisk9", self.info)
+        msg = str(cm.exception)
+        self.assertIn("无法核实", msg); self.assertIn("损坏的候选", msg)
+        self.assertIn("人工核对", msg)
+        # 移除不确定候选后唯一 A 才可自动恢复
+        os.remove(bpath)
+        got_path, got_h, got_d = usbdisk.find_backup_for_disk("/dev/rdisk9", self.info)
+        self.assertEqual(got_path, path)
+        self.assertEqual(got_d, data)
+
+    def test_backup_scan_errors_layout_change_and_no_silent_new(self):
+        r = usbdisk.write_tail("/dev/rdisk9", b"/bin/true")
+        backup_path = os.path.join(self.bdir, r["backup"])
+        disk_after = self.read_dev()
+        # 目录枚举异常不能当空目录：写/恢复/preflight 均阻止并要求人工核对
+        real_listdir = os.listdir
+        def bad_listdir(p):
+            if os.path.abspath(str(p)) == os.path.abspath(self.bdir):
+                raise PermissionError(13, "denied", self.bdir)
+            return real_listdir(p)
+        with mock.patch.object(usbdisk.os, "listdir", side_effect=bad_listdir):
+            self.assertEqual(usbdisk.backup_usage(self.info)["state"], "dir_error")
+            with self.assertRaises(IOError) as cm:
+                usbdisk.write_tail("/dev/rdisk9", b"/bin/false", allow_dedicated=True,
+                                   overwrite_backup=True)
+            self.assertIn("无法枚举备份目录", str(cm.exception))
+            self.assertIn("人工核对", str(cm.exception))
+            with self.assertRaises(ValueError) as cm:
+                usbdisk.find_backup_for_disk("/dev/rdisk9", self.info)
+            self.assertIn("无法扫描备份目录", str(cm.exception))
+            self.assertIn("人工核对", str(cm.exception))
+        self.assertEqual(self.read_dev(), disk_after)
+        self.assertEqual(os.listdir(self.bdir), [r["backup"]])
+        # 唯一原件不可读不能当无备份：不得未经覆盖授权再次制作
+        real_open = builtins.open
+        def fail_open(p, *a, **kw):
+            if os.path.abspath(str(p)) == os.path.abspath(backup_path):
+                raise PermissionError(13, "denied", backup_path)
+            return real_open(p, *a, **kw)
+        with mock.patch("builtins.open", side_effect=fail_open):
+            usage = usbdisk.backup_usage(self.info)
+            self.assertEqual(usage["state"], "uncertain")
+            self.assertIn("人工核对", usage["reason"])
+            with self.assertRaises(IOError) as cm:
+                usbdisk.write_tail("/dev/rdisk9", b"/bin/false", allow_dedicated=True)
+            self.assertIn("人工核对", str(cm.exception))
+            with self.assertRaises(ValueError) as cm:
+                usbdisk.find_backup_for_disk("/dev/rdisk9", self.info)
+            self.assertIn("人工核对", str(cm.exception))
+        self.assertEqual(os.listdir(self.bdir), [r["backup"]])
+        # 首块变化（布局改变）后仍按盘识别旧件，默认拒绝且不静默新增 .bak
+        changed = bytearray(self.read_dev())
+        struct.pack_into("<I", changed, 446 + 12, 99)
+        self.write_dev(bytes(changed))
+        with self.assertRaises(usbdisk.BackupConflict) as cm:
+            usbdisk.write_tail("/dev/rdisk9", b"/bin/false", allow_dedicated=True)
+        self.assertEqual(cm.exception.state, "layout_changed")
+        self.assertIn("布局", str(cm.exception))
+        self.assertIn("人工核对", str(cm.exception))
+        self.assertEqual(os.listdir(self.bdir), [r["backup"]])
+        mm = dict(self.info); mm["content"] = "FDisk_partition_scheme"
+        with mock.patch.object(usbdisk, "validate_target", return_value=mm):
+            pre = make_usb.preflight("/dev/rdisk9")
+        self.assertTrue(pre["ok"]); self.assertTrue(pre["has_backup"])
+        self.assertTrue(pre["needs_overwrite_confirmation"])
+        # 显式覆盖：归档旧件并只留一份新 .bak
+        r2 = usbdisk.write_tail("/dev/rdisk9", b"/bin/false", allow_dedicated=True,
+                                overwrite_backup=True)
+        self.assertEqual(r2["write_state"], "成功")
+        self.assertEqual(len([f for f in os.listdir(self.bdir) if f.endswith(".bak")]), 1)
+        self.assertEqual([f for f in os.listdir(self.bdir) if ".bak.old" in f],
+                         [r["backup"] + ".old"])
+
+    def test_precheck_failure_and_rollback_restore_previous_active_backup(self):
+        r1 = usbdisk.write_tail("/dev/rdisk9", b"/bin/true")
+        a_path = os.path.join(self.bdir, r1["backup"])
+        before = self.read_dev()
+        # 最终写前复检失败（尚未写）：删除新备份，原活动备份 A 未被归档
+        real_hm = usbdisk._handle_matches
+        calls = {"n": 0}
+        def fail_second(dev, info, fd):
+            calls["n"] += 1
+            if calls["n"] == 2:
+                return False, "模拟最终复检失败"
+            return real_hm(dev, info, fd)
+        with mock.patch.object(usbdisk, "_handle_matches", side_effect=fail_second):
+            with self.assertRaises(usbdisk.IdentityMismatch) as cm:
+                usbdisk.write_tail("/dev/rdisk9", b"/bin/false", allow_dedicated=True,
+                                   overwrite_backup=True)
+        self.assertIn("最终复检失败", str(cm.exception))
+        self.assertEqual(self.read_dev(), before)
+        self.assertEqual(sorted(os.listdir(self.bdir)), [r1["backup"]])
+        # 写后校验失败且回退成功：删除新备份并还原原活动备份 A
+        with mock.patch.object(usbdisk, "_verify_block", return_value="模拟写后校验失败"):
+            with self.assertRaises(IOError) as cm:
+                usbdisk.write_tail("/dev/rdisk9", b"/bin/false", allow_dedicated=True,
+                                   overwrite_backup=True)
+        msg = str(cm.exception)
+        self.assertIn("回读校验失败", msg)
+        self.assertIn("回退=成功", msg)
+        self.assertIn("已还原原活动备份", msg)
+        self.assertEqual(self.read_dev(), before)
+        self.assertEqual(sorted(os.listdir(self.bdir)), [r1["backup"]])
+        p, _, _ = usbdisk.find_backup_for_disk("/dev/rdisk9", self.info)
+        self.assertEqual(p, a_path)
+        # 回退因外部改动未执行：保留新备份与归档旧备份，并提示人工核对及路径
+        def mutate_verify(dev, info, path, off, bps, expected):
+            arr = bytearray(self.read_dev())
+            arr[self.sector_off + 7] ^= 0x55
+            self.write_dev(bytes(arr))
+            return "模拟外部改动后校验失败"
+        with mock.patch.object(usbdisk, "_verify_block", side_effect=mutate_verify):
+            with self.assertRaises(IOError) as cm:
+                usbdisk.write_tail("/dev/rdisk9", b"/bin/false", allow_dedicated=True,
+                                   overwrite_backup=True)
+        msg = str(cm.exception)
+        self.assertIn("回退=未执行", msg)
+        self.assertIn("人工核对", msg)
+        self.assertIn(r1["backup"] + ".old", msg)
+        files = os.listdir(self.bdir)
+        self.assertTrue(any(f.endswith(".bak") for f in files))
+        self.assertEqual([f for f in files if ".bak.old" in f], [r1["backup"] + ".old"])
+
+    def test_list_disks_duplicate_uuid_and_unverifiable_peer(self):
+        a = dict(self._info(make_info(uuid=UUID1, name="NameA")))
+        a.update(node="/dev/disk9", raw="/dev/rdisk9")
+        b = dict(self._info(make_info(uuid=UUID1, name="NameB")))
+        b.update(node="/dev/disk8", raw="/dev/rdisk8", media_name="NameB", model="NameB")
+        b["media_id"] = usbdisk.media_identity(b)
+        self.assertNotEqual(a["media_id"], b["media_id"])
+        with mock.patch.object(usbdisk, "_external_physical_nodes",
+                               return_value=["/dev/disk9", "/dev/disk8"]), \
+             mock.patch.object(usbdisk, "disk_info",
+                               side_effect=lambda dev: b if "disk8" in dev else a):
+            res = make_usb.list_disks()
+        self.assertEqual(len(res), 2)
+        for it in res:
+            self.assertFalse(it["eligible"])
+            self.assertIn("规范化 UUID", it["reason"])
+            self.assertIn("重复", it["reason"])
+        # 其它盘 UUID 无法核实 -> 可用盘也必须排除并说明原因
+        w = dict(self._info(make_info(uuid="", name="Weak")))
+        w.update(node="/dev/disk8", raw="/dev/rdisk8")
+        with mock.patch.object(usbdisk, "_external_physical_nodes",
+                               return_value=["/dev/disk9", "/dev/disk8"]), \
+             mock.patch.object(usbdisk, "disk_info",
+                               side_effect=lambda dev: w if "disk8" in dev else a):
+            res = make_usb.list_disks()
+        by = {it["device"]: it for it in res}
+        self.assertFalse(by["/dev/disk9"]["eligible"])
+        self.assertIn("无法核实可靠 UUID", by["/dev/disk9"]["reason"])
+        # 单一有效盘正常可用
+        with mock.patch.object(usbdisk, "_external_physical_nodes",
+                               return_value=["/dev/disk9"]), \
+             mock.patch.object(usbdisk, "disk_info", side_effect=lambda dev: a):
+            res = make_usb.list_disks()
+        self.assertTrue(res[0]["eligible"], res)
+
+    def test_backup_file_permissions_and_preflight_dir_error(self):
+        r = usbdisk.write_tail("/dev/rdisk9", b"/bin/true")
+        self.assertEqual(os.stat(os.path.join(self.bdir, r["backup"])).st_mode & 0o777, 0o644)
+        # 预检与提权操作读取同一备份目录（普通用户可读）：明确返回需要确认
+        mm = dict(self.info); mm["content"] = "FDisk_partition_scheme"
+        with mock.patch.object(usbdisk, "validate_target", return_value=mm):
+            res = make_usb.preflight("/dev/rdisk9")
+        self.assertTrue(res["ok"]); self.assertTrue(res["has_backup"])
+        self.assertEqual(res["backup_state"], "needs_confirm")
+        self.assertTrue(res["needs_overwrite_confirmation"])
+        # 目录无权限/枚举失败时 preflight 返回目录错误 JSON 而非抛异常
+        real_listdir = os.listdir
+        def bad_listdir(p):
+            if os.path.abspath(str(p)) == os.path.abspath(self.bdir):
+                raise PermissionError(13, "denied", self.bdir)
+            return real_listdir(p)
+        with mock.patch.object(usbdisk, "validate_target", return_value=mm), \
+             mock.patch.object(usbdisk.os, "listdir", side_effect=bad_listdir):
+            res = make_usb.preflight("/dev/rdisk9")
+        self.assertFalse(res["ok"]); self.assertTrue(res["forbidden"])
+        self.assertEqual(res["backup_state"], "dir_error")
+        self.assertIn("无法枚举备份目录", res["reason"])
+        self.assertIn("人工核对", res["reason"])
+
     def test_preflight_contract(self):
         info = self.info
+        none_usage = dict(state='none', reason='', backups=[])
+        need_usage = dict(state='needs_confirm',
+                          reason='该盘已有原始备份，请先恢复或确认用途；覆盖原始备份需显式 --overwrite-backup / 界面明确确认（未修改原盘）',
+                          backups=[])
+        layout_usage = dict(state='layout_changed',
+                            reason='该盘已有原始备份，但当前磁盘布局与备份时不一致，需要人工核对',
+                            backups=[])
         for content in ("FDisk_partition_scheme", "fdisk_partition_scheme",
                         "MBR_partition_scheme", "mbr_partition_scheme"):
-            with mock.patch.object(usbdisk, "validate_target", return_value=info), \
-                 mock.patch.object(usbdisk, "has_existing_backup", return_value=False):
-                mm = dict(info); mm["content"] = content
-                with mock.patch.object(usbdisk, "validate_target", return_value=mm):
-                    res = make_usb.preflight("/dev/rdisk9")
+            mm = dict(info); mm["content"] = content
+            with mock.patch.object(usbdisk, "validate_target", return_value=mm), \
+                 mock.patch.object(usbdisk, "backup_usage", return_value=none_usage):
+                res = make_usb.preflight("/dev/rdisk9")
             self.assertTrue(res["ok"], (content, res))
             self.assertFalse(res["forbidden"])
             self.assertEqual(res["state"], "confirm")
             self.assertFalse(res["has_backup"])
+            self.assertEqual(res["backup_state"], "none")
+            self.assertFalse(res["needs_overwrite_confirmation"])
         for content in ("", "Apple_partition_scheme", "GUID_partition_scheme",
                         "unknown_scheme"):
             mm = dict(info); mm["content"] = content
-            with mock.patch.object(usbdisk, "validate_target", return_value=mm):
+            with mock.patch.object(usbdisk, "validate_target", return_value=mm), \
+                 mock.patch.object(usbdisk, "backup_usage", return_value=none_usage):
                 res = make_usb.preflight("/dev/rdisk9")
             self.assertFalse(res["ok"], content)
             self.assertTrue(res["forbidden"], content)
             self.assertIn("不支持的布局", res["reason"])
-        # validate_target 失败/异常 -> 阻止
+        # validate_target 失败/异常 -> 结构化阻止 JSON
         with mock.patch.object(usbdisk, "validate_target", side_effect=IOError("禁止设备")):
             res = make_usb.preflight("/dev/rdisk9")
         self.assertFalse(res["ok"]); self.assertTrue(res["forbidden"])
         self.assertIn("禁止设备", res["reason"])
-        # has_backup 透传，供 UI 确认覆盖
+        # 需要确认：明确结构化字段，UI 二次确认覆盖
         mm = dict(info); mm["content"] = "FDisk_partition_scheme"
         with mock.patch.object(usbdisk, "validate_target", return_value=mm), \
-             mock.patch.object(usbdisk, "has_existing_backup", return_value=True):
+             mock.patch.object(usbdisk, "backup_usage", return_value=need_usage):
             res = make_usb.preflight("/dev/rdisk9")
         self.assertTrue(res["ok"]); self.assertTrue(res["has_backup"])
-        # Swift 预检契约：必须检查退出码，且 ok/forbidden 缺失均阻止
+        self.assertEqual(res["backup_state"], "needs_confirm")
+        self.assertTrue(res["needs_overwrite_confirmation"])
+        with mock.patch.object(usbdisk, "validate_target", return_value=mm), \
+             mock.patch.object(usbdisk, "backup_usage", return_value=layout_usage):
+            res = make_usb.preflight("/dev/rdisk9")
+        self.assertTrue(res["ok"]); self.assertTrue(res["has_backup"])
+        self.assertEqual(res["backup_state"], "layout_changed")
+        self.assertTrue(res["needs_overwrite_confirmation"])
+        # 目录/候选无法核实：阻止并返回可区分状态与人工核对提示，绝不抛异常无 JSON
+        for st in ("dir_error", "uncertain", "ambiguous"):
+            bad_usage = dict(state=st, reason='无法核实/多份，请人工核对', backups=[])
+            with mock.patch.object(usbdisk, "validate_target", return_value=mm), \
+                 mock.patch.object(usbdisk, "backup_usage", return_value=bad_usage):
+                res = make_usb.preflight("/dev/rdisk9")
+            self.assertFalse(res["ok"], st)
+            self.assertTrue(res["forbidden"], st)
+            self.assertEqual(res["backup_state"], st)
+            self.assertIn("人工核对", res["reason"])
+        # 目录枚举抛异常（普通用户无权读取等）也必须返回 JSON 结果
+        with mock.patch.object(usbdisk, "validate_target", return_value=mm), \
+             mock.patch.object(usbdisk, "backup_usage",
+                               side_effect=PermissionError("无法枚举备份目录：denied")):
+            res = make_usb.preflight("/dev/rdisk9")
+        self.assertFalse(res["ok"]); self.assertTrue(res["forbidden"])
+        self.assertEqual(res["backup_state"], "dir_error")
+        self.assertIn("无法枚举备份目录", res["reason"])
+        # 共享系统级备份目录（不依赖 HOME），预检与提权操作使用同一位置
+        self.assertTrue(usbdisk.BACKUP_DIR.startswith('/Library/Application Support/'))
+        # Swift 预检契约与跨身份冲突重试：必须检查退出码，ok/forbidden 缺失均阻止，
+        # needs_overwrite_confirmation 由实际操作身份返回后 UI 再次明确确认
         with open(os.path.join(ROOT, "mac/app/RootSSH/main.swift"), encoding="utf-8") as f:
             main_src = f.read()
         self.assertIn("if rc != 0 || forbiddenV || !okV", main_src)
@@ -1168,16 +1463,23 @@ class DeviceFlowTests(unittest.TestCase):
         self.assertIn("strictBool(j, \"forbidden\")", main_src)
         self.assertIn("预检结果缺少严格布尔字段", main_src)
         self.assertIn("has_backup", main_src)
+        self.assertIn("needs_overwrite_confirmation", main_src)
         self.assertIn("--overwrite-backup", main_src)
+        self.assertIn("确认覆盖原始备份", main_src)
+        self.assertIn("本次操作前状态", main_src)
+        self.assertIn(".old", main_src)
         with open(os.path.join(ROOT, "mac/app/RootSSH/DiskWriter.swift"), encoding="utf-8") as f:
             dw_src = f.read()
         for token in ("peers.isEmpty", "peerKeys.contains(selfKey)", "normUUID(pi.uuid)",
                       "normUUID(cur.uuid)", "磁盘布局与本次操作前不一致",
-                      "当前盘面内容与本次操作结果不一致", "CTRL"):
-            if token == "CTRL":
-                continue
+                      "当前盘面内容与本次操作结果不一致",
+                      "scanBackupUsage", "backup_state", "needs_overwrite_confirmation",
+                      "finalizeRollbackState", "restoreActiveBackupAfterRollback",
+                      "/Library/Application Support/TeslaRootSSH/backups",
+                      "TESLA_ROOTSSH_BACKUP_DIR"):
             self.assertIn(token, dw_src, token)
         self.assertNotIn('if pi.id == cur.id', dw_src)
+        self.assertNotIn("NSHomeDirectory() + \"/Library/Application Support/TeslaRootSSH/backups\"", dw_src)
 
     def test_alias_and_empty_peer_enumeration(self):
         alias_info = dict(self.info)
@@ -1410,6 +1712,54 @@ if let b = DiskWriter.buildBackupBytes(data: data, dev: "/dev/disk9",
     try! b.write(to: URL(fileURLWithPath: CommandLine.arguments[1] + ".bak"))
     print("WROTE=\(b.count)")
 }
+let bdir = CommandLine.arguments[4]
+let mid = String(repeating: "a", count: 64)
+let lsha = String(repeating: "b", count: 64)
+let post = String(repeating: "c", count: 64)
+let pay = String(repeating: "d", count: 64)
+let u0 = DiskWriter.scanBackupUsage(mediaId: mid, total: 65536, bps: 512, lba: 126,
+    inSector: 0, sectorOff: 64512, layoutSha: lsha)
+print("SU0=\(u0.state)")
+let s1 = DiskWriter.saveBackupVerified(data: [UInt8](repeating: 0x33, count: 512),
+    dev: "/dev/disk9", mediaId: mid, mediaName: "TestUSB", idSource: "uuid",
+    total: 65536, bps: 512, lba: 126, inSector: 0, sectorOff: 64512,
+    layoutSha: lsha, postSha: post, payloadSha: pay)
+print("SS1=\(s1.err.isEmpty)|\(s1.path.isEmpty ? "" : (s1.path as NSString).lastPathComponent)")
+let u1 = DiskWriter.scanBackupUsage(mediaId: mid, total: 65536, bps: 512, lba: 126,
+    inSector: 0, sectorOff: 64512, layoutSha: lsha)
+print("SU1=\(u1.state)|\(u1.paths.count)")
+let s2 = DiskWriter.saveBackupVerified(data: [UInt8](repeating: 0x44, count: 512),
+    dev: "/dev/disk9", mediaId: mid, mediaName: "TestUSB", idSource: "uuid",
+    total: 65536, bps: 512, lba: 126, inSector: 0, sectorOff: 64512,
+    layoutSha: lsha, postSha: post, payloadSha: pay)
+let u2 = DiskWriter.scanBackupUsage(mediaId: mid, total: 65536, bps: 512, lba: 126,
+    inSector: 0, sectorOff: 64512, layoutSha: lsha)
+print("SU2=\(u2.state)|\(u2.paths.count)")
+let ar = DiskWriter.archiveBackupOld(s1.path)
+let u3 = DiskWriter.scanBackupUsage(mediaId: mid, total: 65536, bps: 512, lba: 126,
+    inSector: 0, sectorOff: 64512, layoutSha: lsha)
+print("SU3=\(ar.err.isEmpty)|\(u3.state)|\(u3.paths.count)|\(FileManager.default.fileExists(atPath: s1.path + ".old"))")
+let u4 = DiskWriter.scanBackupUsage(mediaId: mid, total: 65536, bps: 512, lba: 126,
+    inSector: 0, sectorOff: 64512, layoutSha: String(repeating: "e", count: 64))
+print("SU4=\(u4.state)")
+FileManager.default.createFile(atPath: bdir + "/bad.bak", contents: Data("garbage".utf8))
+let u5 = DiskWriter.scanBackupUsage(mediaId: mid, total: 65536, bps: 512, lba: 126,
+    inSector: 0, sectorOff: 64512, layoutSha: lsha)
+print("SU5=\(u5.state)|\(u5.reason.contains("人工核对"))")
+try? FileManager.default.removeItem(atPath: bdir + "/bad.bak")
+let rr1 = DiskWriter.restoreActiveBackupAfterRollback(prevPath: s1.path,
+    archivedPath: ar.path, newPath: s2.path)
+print("SR1=\(rr1.ok)|\(FileManager.default.fileExists(atPath: s1.path))|\(!FileManager.default.fileExists(atPath: s2.path))|\(!FileManager.default.fileExists(atPath: ar.path))")
+chmod(s1.path, 0o000)
+let u6 = DiskWriter.scanBackupUsage(mediaId: mid, total: 65536, bps: 512, lba: 126,
+    inSector: 0, sectorOff: 64512, layoutSha: lsha)
+print("SU6=\(u6.state)|\(u6.reason.contains("人工核对"))")
+chmod(s1.path, 0o644)
+chmod(bdir, 0o000)
+let u7 = DiskWriter.scanBackupUsage(mediaId: mid, total: 65536, bps: 512, lba: 126,
+    inSector: 0, sectorOff: 64512, layoutSha: lsha)
+chmod(bdir, 0o755)
+print("SU7=\(u7.state)|\(u7.reason.contains("人工核对"))")
 let p1 = ResultParser.parse("{\"ok\":true,\"write_state\":\"成功\",\"verify_state\":\"一致\"}\r__EXIT=1\r")
 print("P1=\(p1.markerCount)|\(p1.exitCode ?? -9)|\(p1.json != nil)")
 let p2 = ResultParser.parse("{\"ok\":true}\n__EXIT=1\n__EXIT=0\n")
@@ -1420,12 +1770,16 @@ let sj: [String: Any] = ["b": true, "s": "1", "n": 1]
 print("STRICT=\(ResultParser.strictBool(sj, "b") ?? false)|\(ResultParser.strictBool(sj, "n") == nil)|\(ResultParser.strictBool(sj, "s") == nil)")
 ''')
             exe = os.path.join(td, "probe")
+            bdir = os.path.join(td, "native_backups")
+            os.makedirs(bdir)
             cp = subprocess.run(["swiftc", "-swift-version", "5",
                                  os.path.join(ROOT, "mac/app/RootSSH/DiskWriter.swift"),
                                  harness, "-o", exe], capture_output=True, text=True)
             self.assertEqual(cp.returncode, 0, cp.stderr)
-            run = subprocess.run([exe, disk_path, gpt_path, bad_gpt_path],
-                                 capture_output=True, text=True)
+            env = dict(os.environ)
+            env["TESLA_ROOTSSH_BACKUP_DIR"] = bdir
+            run = subprocess.run([exe, disk_path, gpt_path, bad_gpt_path, bdir],
+                                 capture_output=True, text=True, env=env)
             self.assertEqual(run.returncode, 0, run.stderr)
             out = run.stdout.splitlines()
             vals = dict(x.split("=", 1) for x in out if "=" in x and not x.startswith("P"))
@@ -1448,6 +1802,20 @@ print("STRICT=\(ResultParser.strictBool(sj, "b") ?? false)|\(ResultParser.strict
             self.assertIn("GPT_PROBE_P=false|true", out)
             self.assertIn("GPT_PROBE_B=false|true", out)
             self.assertIn("NORM=true|true", out)
+            self.assertIn("SU0=none", out)
+            self.assertTrue(any(x.startswith("SS1=true|") for x in out))
+            self.assertIn("SU1=needs_confirm|1", out)
+            self.assertIn("SU2=ambiguous|0", out)
+            self.assertIn("SU3=true|needs_confirm|1|true", out)
+            self.assertIn("SU4=layout_changed", out)
+            self.assertIn("SU5=uncertain|true", out)
+            self.assertIn("SR1=true|true|true|true", out)
+            self.assertIn("SU6=uncertain|true", out)
+            self.assertIn("SU7=dir_error|true", out)
+            # Swift 原生保存文件权限 0644，普通用户预检与提权操作可读同一路径
+            natives = [f for f in os.listdir(bdir) if f.endswith(".bak")]
+            self.assertEqual(len(natives), 1)
+            self.assertEqual(os.stat(os.path.join(bdir, natives[0])).st_mode & 0o777, 0o644)
         finally:
             shutil.rmtree(td, ignore_errors=True)
 
@@ -1462,7 +1830,11 @@ print("STRICT=\(ResultParser.strictBool(sj, "b") ?? false)|\(ResultParser.strict
                       "AnalyzeHandleLayout", "CreateDiskRw",
                       "GPT 主头探测块读取失败", "GPT 备份头探测块读取失败",
                       "该盘已有原始备份", "该盘存在多份原始备份", "overwriteBackup", "ArchiveBackupOld",
-                      "HasExistingOriginalBackup",
+                      "HasExistingOriginalBackup", "CheckExistingBackup", "BackupCheckState",
+                      "ScanBackups", "TryScanBackupFiles", "FinalizeRollbackState",
+                      "RestoreActiveBackupAfterRollback",
+                      "备份目录存在无法核实或损坏的候选",
+                      "该盘已有原始备份，但当前磁盘布局与备份时不一致",
                       "当前盘面内容与本次操作结果不一致，可能已被外部修改",
                       "无法自动确定备份", "请人工核对",
                       "out bool exclusive, out int err",
@@ -1472,7 +1844,7 @@ print("STRICT=\(ResultParser.strictBool(sj, "b") ?? false)|\(ResultParser.strict
         for removed in ("prepared", "record_id", "chain_id",
                         "prev_record_id", "prev_sha256", "TryResolvePrevRecord",
                         "AllowedPostStates", "ConfirmBackup", "ClassifySectorKind",
-                        "IsActive", "请用显式备份文件明确指定"):
+                        "VerifyBlockRead", "IsActive", "请用显式备份文件明确指定"):
             self.assertNotIn(removed, src, removed)
         self.assertNotIn("return 512;", src)
         # CS1737：AnalyzeHandleLayout 的必填 out 参数必须在所有可选参数之前
@@ -1513,10 +1885,32 @@ print("STRICT=\(ResultParser.strictBool(sj, "b") ?? false)|\(ResultParser.strict
         self.assertNotIn("overrideData = null,\n                                                       out string err", src)
         # 独占打开仅共享冲突回退
         self.assertIn("if (err != 32 && err != 33) return new IntPtr(-1);", src)
+        # 写入顺序：先按盘扫描占用 -> 保存新备份 -> 最终复检 -> 归档旧件 -> 写盘
+        i_usage = src.index("var bstate = CheckBackupUsage(bdir")
+        i_save = src.index("bname = SaveBackupVerified(backupBytes")
+        i_pre = src.index("// 写入前再次核对句柄身份、布局与目标块未被外部修改（此时尚未归档旧件）")
+        i_arch = src.index("string aerr = ArchiveBackupOld(existingPath")
+        i_write = src.index("buf = (byte[])expectedPost.Clone()", i_arch)
+        self.assertLess(i_usage, i_save)
+        self.assertLess(i_save, i_pre)
+        self.assertLess(i_pre, i_arch)
+        self.assertLess(i_arch, i_write)
+        # 回退成功/未知都经 FinalizeRollbackState 处理活动备份
+        self.assertGreaterEqual(src.count("FinalizeRollbackState(rb0"), 3)
+        # 恢复先完整扫描唯一候选，再做布局/摘要校验
+        i_scan = src.index("var scan = ScanBackups(bdir, hi)")
+        i_vbd = src.index("ValidateBackupForDisk(best", i_scan)
+        i_lay = src.index("AnalyzeHandleLayout(h, bs, hi.Len, out _", i_vbd)
+        self.assertLess(i_scan, i_vbd)
+        self.assertLess(i_vbd, i_lay)
+        self.assertIn("无法自动确定备份", src)
+        self.assertNotIn("catch { return Array.Empty<string>(); }", src)
         with open(os.path.join(ROOT, "win", "PageHome.cs"), encoding="utf-8") as f:
             page = f.read()
-        for token in ("HasExistingOriginalBackup", "overwriteBackup: overwriteBackup",
-                      "该盘已有原始备份", "v5 原始扇区备份", "旧版 v2/v3/v4"):
+        for token in ("CheckExistingBackup", "NeedsOverwriteConfirmation",
+                      "overwriteBackup: overwriteBackup", "该盘已有原始备份",
+                      "本次操作前状态", ".old（不参与自动恢复；若前次尚未恢复",
+                      "v5 原始扇区备份", "旧版 v2/v3/v4"):
             self.assertIn(token, page, token)
         for removed in ("confirmed v4", "记录链", "快照", "断链"):
             self.assertNotIn(removed, page, removed)
