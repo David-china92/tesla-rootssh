@@ -266,9 +266,22 @@ internal static class PageHome
                     ClearSelection();
                     Log("⚠️ 设备身份/几何与确认时不一致，已清空选盘。");
                 }
-                else if (r.Ok) MessageBox.Show("制作成功：已写入末 512 字节并回读校验一致。\n注意：不保证保留盘上原有文件，请仅使用专用盘。\n插到车机 USB 口，等 3~5 秒再拔掉。", "Tesla Root SSH");
-                else if (!r.Ok) MessageBox.Show("写入未执行：\n" + r.Msg, "Tesla Root SSH",
-                                                MessageBoxButtons.OK, MessageBoxIcon.Warning);
+                else if (r.Ok) MessageBox.Show("制作成功：已写入末 512 字节并回读校验一致。\n注意：不保证保留盘上原有文件，请仅使用专用盘。\n插到车机 USB 口，等 3~5 秒再拔掉。\n\n" + r.Msg, "Tesla Root SSH");
+                else if (!r.Ok)
+                {
+                    string warn = "";
+                    if (r.WriteState.StartsWith("成功")
+                        || r.RollbackState.StartsWith("未执行")
+                        || r.RollbackState.StartsWith("失败")
+                        || r.RollbackState.StartsWith("已写回但无法验证"))
+                    {
+                        warn = "\n\n警告：写入后验证或回退未完成，盘面可能已变更，请人工核对。";
+                    }
+                    MessageBox.Show("操作未完成：\n" + r.Msg
+                                    + $"\n\n写入={r.WriteState}；验证={r.VerifyState}；回退={r.RollbackState}"
+                                    + warn,
+                                    "Tesla Root SSH", MessageBoxButtons.OK, MessageBoxIcon.Warning);
+                }
                 UpdDisk();
             }
             catch (Exception ex) { Log("写盘异常：" + ex.Message); }
@@ -301,7 +314,7 @@ internal static class PageHome
                 return;
             }
             var confirm = MessageBox.Show(
-                $"将把备份的原扇区写回 PhysicalDrive{target.Index}（{target.Model}，{target.DiskLength / 1e9:F1} GB，LBA {target.Lba}，块内偏移 {target.InSector} 字节）。\n\n只接受可靠序列号强身份且与当前盘序列号、容量、块长、位置、布局和摘要匹配的当前版本（v6）原始扇区备份（旧版 v2/v3/v4/v5 及裸 .bak 不兼容，需先用原盘重新制作备份后再恢复；残缺、身份不足/不符及 GPT 元数据布局一律拒绝）；找不到或多份匹配时停止自动选择并提示人工核对，绝不按时间/随机数/内容特征猜测；恢复前核对布局与盘面状态，只替换目标区并整块回读验证；已是原文直接返回不写。\n\n恢复写入仍可能覆盖该盘当前内容，请确认这是要恢复的专用盘。\n确认继续恢复？",
+                $"将把备份的原扇区写回 PhysicalDrive{target.Index}（{target.Model}，{target.DiskLength / 1e9:F1} GB，LBA {target.Lba}，块内偏移 {target.InSector} 字节）。\n\n只接受可靠序列号强身份且与当前盘序列号、容量、块长、位置、布局和摘要匹配的当前版本（v6）原始扇区备份（旧版 v2/v3/v4/v5 及裸 .bak 不兼容，请保留旧件并人工核对；重新制作备份只能备份当前盘面、无法找回历史内容；残缺、身份不足/不符及 GPT 元数据布局一律拒绝）；找不到或多份匹配时停止自动选择并提示人工核对，绝不按时间/随机数/内容特征猜测；恢复前核对布局与盘面状态，只替换目标区并整块回读验证；已是原文直接返回不写。\n\n恢复写入仍可能覆盖该盘当前内容，请确认这是要恢复的专用盘。\n确认继续恢复？",
                 "确认恢复 U 盘原扇区", MessageBoxButtons.YesNo, MessageBoxIcon.Warning, MessageBoxDefaultButton.Button2);
             if (confirm != DialogResult.Yes) { Log("已取消恢复。"); return; }
             SetBusy(true);

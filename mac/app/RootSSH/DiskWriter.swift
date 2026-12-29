@@ -291,6 +291,12 @@ enum DiskWriter {
         return o
     }
 
+    static func encodeJSON(_ obj: [String: Any]) -> String {
+        guard let d = try? JSONSerialization.data(withJSONObject: obj, options: [.sortedKeys]),
+              let s = String(data: d, encoding: .utf8) else { return "{}" }
+        return s
+    }
+
     static func sha256Hex(_ data: Data) -> String {
         SHA256.hash(data: data).map { String(format: "%02x", $0) }.joined()
     }
@@ -814,7 +820,7 @@ enum DiskWriter {
         return (st.state == "idle", st.reason)
     }
 
-    // MARK: - 备份格式 v5（仅原始备份，无快照链/状态机）
+    // MARK: - 备份格式 v6（仅原始备份，无快照链/状态机；旧版仅列路径）
 
     static func strVal(_ j: [String: Any], _ k: String) -> String? {
         guard let v = j[k] as? String else { return nil }
@@ -967,10 +973,12 @@ enum DiskWriter {
         let paths: [String]
         let candidate: String
         let legacyFiles: [String]
+        let rawData: Data?
         init(state: String, reason: String, paths: [String] = [], candidate: String = "",
-             legacyFiles: [String] = []) {
+             legacyFiles: [String] = [], rawData: Data? = nil) {
             self.state = state; self.reason = reason
-            self.paths = paths; self.candidate = candidate; self.legacyFiles = legacyFiles
+            self.paths = paths; self.candidate = candidate
+            self.legacyFiles = legacyFiles; self.rawData = rawData
         }
     }
 
@@ -1106,8 +1114,20 @@ enum DiskWriter {
         }
     }
 
-    /// 先完整扫描当前备份目录、按规范化稳定标识分类：无法读取/损坏 v6 候选阻止自动操作；
-    /// 旧版本(v2-v5)/裸 .bak 仅记录为 legacyFiles（不参与候选/已有备份计数、不自动改动）。
+    static func isLegacyOrBareBackup(_ raw: Data) -> Bool {
+        let oldMagics = ["TRSBAK2\n", "TRSBAK3\n", "TRSBAK4\n", "TRSBAK5\n"]
+        for m in oldMagics {
+            let b = Data(m.utf8)
+            if raw.count >= b.count && raw.prefix(b.count) == b { return true }
+        }
+        let prefix = Data("TRSBAK".utf8)
+        if raw.count >= prefix.count && raw.prefix(prefix.count) == prefix { return false }
+        let n = raw.count
+        return n >= 512 && n <= 65536 && (n & (n - 1)) == 0
+    }
+
+    /// 先完整扫描当前备份目录、按规范化稳定标识分类：不可读/损坏/未知/魔数矛盾 v6 候选阻止操作；
+    /// 仅可识别 v2-v5 魔数或符合历史整块长度的裸件列为 legacyFiles（不参与候选/计数、不自动改动）。
     static func scanBackupUsage(mediaId: String, identityKey: String, mediaName: String,
                                 total: Int, bps: Int, lba: Int, inSector: Int,
                                 sectorOff: Int, layoutSha: String?) -> BackupUsage {
@@ -1122,7 +1142,7 @@ enum DiskWriter {
                                paths: [])
         }
         var uncertain: [String] = []
-        var same: [(path: String, layout: String, token: String)] = []
+        var same: [(path: String, layout: String, token: String, raw: Data)] = []
         var legacyFiles: [String] = []
         let magic = Data(backupMagic.utf8)
         for name in names.sorted() where name.hasSuffix(".bak") {
@@ -1133,8 +1153,12 @@ enum DiskWriter {
                 uncertain.append("\(name)：无法读取备份文件（\(error.localizedDescription)）")
                 continue
             }
-            if !(raw.count > magic.count && raw.prefix(magic.count) == magic) {
-                legacyFiles.append(path)
+            if !(raw.count >= magic.count && raw.prefix(magic.count) == magic) {
+                if isLegacyOrBareBackup(raw) {
+                    legacyFiles.append(path)
+                } else {
+                    uncertain.append("\(name)：未知格式/残缺或魔数与头矛盾（非可识别旧版或裸块）")
+                }
                 continue
             }
             let rest = raw.dropFirst(magic.count)
@@ -1154,7 +1178,8 @@ enum DiskWriter {
                                      total: total, bps: bps, lba: lba,
                                      inSector: inSector, sectorOff: sectorOff)
             if c.cls == "same" {
-                same.append((path, strVal(j, "layout_sha256") ?? "", backupCandidateToken(j)))
+                same.append((path, strVal(j, "layout_sha256") ?? "",
+                             backupCandidateToken(j), raw))
             } else if c.cls == "uncertain" {
                 uncertain.append("\(name)：\(c.reason)")
             }
@@ -1167,26 +1192,33 @@ enum DiskWriter {
         }
         if same.count == 0 {
             let note = legacyFiles.isEmpty ? "" :
-                "发现旧版备份不兼容，请先用原盘重新制作备份后再恢复；发现的旧文件（未改动）："
+                "未发现合格 v6 备份；旧版备份不兼容，已保留旧件（未删除/改写），请人工核对；"
+                + "重新制作备份只能备份当前盘面、无法找回历史内容；发现的旧文件："
                 + legacyFiles.joined(separator: "、")
             return BackupUsage(state: "none", reason: note, paths: [], legacyFiles: legacyFiles)
         }
+        let legacyNote = legacyFiles.isEmpty ? "" :
+            "；另发现旧版文件（不参与候选/计数，已保留未改动）：" + legacyFiles.joined(separator: "、")
         if same.count > 1 {
             return BackupUsage(state: "ambiguous",
                                reason: "该盘存在多份原始备份（共 \(same.count) 份），"
-                                   + "无法确定覆盖哪一份，请先人工核对（未修改原盘）",
+                                   + "无法确定覆盖哪一份，请先人工核对（未修改原盘）" + legacyNote,
                                paths: [], legacyFiles: legacyFiles)
         }
         let only = same[0]
         if let ls = layoutSha, only.layout != ls {
             return BackupUsage(state: "layout_changed",
                                reason: "该盘已有原始备份，但当前磁盘布局与备份时不一致，需要人工核对；"
-                                   + "覆盖原始备份需显式 --overwrite-backup / 界面明确确认（未修改原盘）",
-                               paths: [only.path], candidate: only.token, legacyFiles: legacyFiles)
+                                   + "覆盖原始备份需显式 --overwrite-backup / 界面明确确认（未修改原盘）"
+                                   + legacyNote,
+                               paths: [only.path], candidate: only.token,
+                               legacyFiles: legacyFiles, rawData: only.raw)
         }
         return BackupUsage(state: "needs_confirm",
-                           reason: "该盘已有原始备份，请先恢复或确认用途；覆盖原始备份需显式 --overwrite-backup / 界面明确确认（未修改原盘）",
-                           paths: [only.path], candidate: only.token, legacyFiles: legacyFiles)
+                           reason: "该盘已有原始备份，请先恢复或确认用途；覆盖原始备份需显式 --overwrite-backup / 界面明确确认（未修改原盘）"
+                               + legacyNote,
+                           paths: [only.path], candidate: only.token,
+                           legacyFiles: legacyFiles, rawData: only.raw)
     }
 
     static func tightenBackupPermissions() -> String {
@@ -1196,60 +1228,79 @@ enum DiskWriter {
         do { names = try fm.contentsOfDirectory(atPath: dir) }
         catch {
             if isFileNotFound(error) { return "" }
-            return "无法检查备份目录权限（\(dir)）：\(error.localizedDescription)，请人工核对"
+            return "无法枚举备份目录检查权限（\(dir)）：\(error.localizedDescription)，请人工核对"
         }
         var errs: [String] = []
         if chmod(dir, 0o700) != 0 {
             errs.append("目录 \(dir)（\(String(cString: strerror(errno)))(\(errno))）")
         } else {
             var st = stat()
-            if stat(dir, &st) != 0 || (st.st_mode & 0o077) != 0 {
-                errs.append("目录 \(dir) 权限仍非仅属主可读写")
+            if stat(dir, &st) != 0 || (st.st_mode & 0o777) != 0o700 {
+                errs.append("目录 \(dir) 权限仍非 0700")
             }
         }
+        let magic = Data(backupMagic.utf8)
         for name in names {
             let p = dir + "/" + name
             var isDir: ObjCBool = false
             if fm.fileExists(atPath: p, isDirectory: &isDir), isDir.boolValue {
-                errs.append("意外子目录 \(p)（无法收紧为文件 0600）")
+                continue  // 无关子目录跳过，不阻止操作
+            }
+            let isBak = name.hasSuffix(".bak")
+            let isArch = name.contains(".bak.old")
+            if !(isBak || isArch) { continue }  // notes.txt 等无关文件跳过
+            let head: Data
+            do {
+                let fh = try FileHandle(forReadingFrom: URL(fileURLWithPath: p))
+                defer { try? fh.close() }
+                head = try fh.read(upToCount: magic.count) ?? Data()
+            } catch {
+                errs.append("文件 \(p)（无法读取判断是否本工具 v6 文件：\(error.localizedDescription)）")
                 continue
             }
+            if head != magic { continue }  // 旧版/裸件仅保留路径，不改写内容或权限
             if chmod(p, 0o600) != 0 {
                 errs.append("文件 \(p)（\(String(cString: strerror(errno)))(\(errno))）")
             } else {
                 var st = stat()
-                if stat(p, &st) != 0 || (st.st_mode & 0o077) != 0 {
-                    errs.append("文件 \(p) 权限仍非仅属主可读写")
+                if stat(p, &st) != 0 || (st.st_mode & 0o777) != 0o600 {
+                    errs.append("文件 \(p) 权限仍非 0600")
                 }
             }
         }
         if !errs.isEmpty {
-            return "无法收紧备份目录/文件权限为仅属主可读写：" + errs.joined(separator: "；")
-                + "；请人工核对（未修改原盘）"
+            return "无法收紧本工具管理的备份目录/文件权限（目录 0700、v6 原件/归档 0600）："
+                + errs.joined(separator: "；") + "；请人工核对（未修改原盘）"
         }
         return ""
     }
 
     static func archiveBackupOld(_ path: String) -> (path: String, err: String) {
-        var cand = path + ".old"
-        var n = 1
-        while FileManager.default.fileExists(atPath: cand) {
-            cand = path + ".old.\(n)"
-            n += 1
-        }
         if chmod(path, 0o600) != 0 {
             return ("", "无法限制待归档备份权限为仅属主可读写：\(String(cString: strerror(errno)))(\(errno))")
         }
         var st = stat()
-        if stat(path, &st) != 0 || (st.st_mode & 0o077) != 0 {
-            return ("", "待归档备份权限校验失败")
+        if stat(path, &st) != 0 || (st.st_mode & 0o777) != 0o600 {
+            return ("", "待归档备份权限校验失败（需 0600）")
         }
-        do {
-            try FileManager.default.moveItem(atPath: path, toPath: cand)
-            return (cand, "")
-        } catch {
-            return ("", error.localizedDescription)
+        var n = 0
+        var cand = ""
+        while true {
+            cand = path + ".old" + (n == 0 ? "" : ".\(n)")
+            if link(path, cand) == 0 { break }
+            if errno == EEXIST {
+                n += 1
+                if n > 10000 { return ("", "无法生成不重名的归档文件名") }
+                continue
+            }
+            return ("", "创建归档链接失败（\(cand)）：\(String(cString: strerror(errno)))(\(errno))")
         }
+        if unlink(path) != 0 {
+            let e = String(cString: strerror(errno))
+            _ = unlink(cand)
+            return ("", "归档后移除原活动路径失败（\(path)）：\(e)")
+        }
+        return (cand, "")
     }
 
     static func removeBackupFile(_ path: String) -> String {
@@ -1494,23 +1545,28 @@ enum DiskWriter {
         var idle = false, idleReason = ""
         var identityMismatch = false, inSectorV = 0, bpsV = 0
         var needsOverwrite = false, backupState = "", archivedBackup = "", backupCandidate = ""
-        var backupLayout = "", legacyBackupFiles = ""
+        var backupLayout = ""
+        var legacyBackupFiles: [String] = []
 
         func done() -> String {
-            return "{\"ok\": \(ok), \"msg\": \"\(esc(msg))\", \"lba\": \(lba), "
-                 + "\"in_sector\": \(inSectorV), \"bps\": \(bpsV), "
-                 + "\"backup\": \"\(esc(backup))\", \"path\": \"\(esc(used))\", "
-                 + "\"write_state\": \"\(esc(writeState))\", "
-                 + "\"verify_state\": \"\(esc(verifyState))\", \"rollback_state\": \"\(esc(rollbackState))\", "
-                 + "\"identity_mismatch\": \(identityMismatch), "
-                 + "\"needs_overwrite_confirmation\": \(needsOverwrite), "
-                 + "\"backup_state\": \"\(esc(backupState))\", "
-                 + "\"backup_candidate\": \"\(esc(backupCandidate))\", "
-                 + "\"backup_layout_sha256\": \"\(esc(backupLayout))\", "
-                 + "\"legacy_backup_files\": \"\(esc(legacyBackupFiles))\", "
-                 + "\"archived_backup\": \"\(esc(archivedBackup))\", "
-                 + "\"idle\": \(idle), \"idle_reason\": \"\(esc(idleReason))\", "
-                 + "\"euid\": \(geteuid()), \"exe\": \"\(esc(Bundle.main.executablePath ?? ""))\"}"
+            let obj: [String: Any] = [
+                "ok": ok, "msg": msg, "lba": lba,
+                "in_sector": inSectorV, "bps": bpsV,
+                "backup": backup, "path": used,
+                "write_state": writeState, "verify_state": verifyState,
+                "rollback_state": rollbackState,
+                "identity_mismatch": identityMismatch,
+                "needs_overwrite_confirmation": needsOverwrite,
+                "backup_state": backupState,
+                "backup_candidate": backupCandidate,
+                "backup_layout_sha256": backupLayout,
+                "legacy_backup_files": legacyBackupFiles,
+                "archived_backup": archivedBackup,
+                "idle": idle, "idle_reason": idleReason,
+                "euid": Int(geteuid()),
+                "exe": Bundle.main.executablePath ?? ""
+            ]
+            return DiskWriter.encodeJSON(obj)
         }
 
         guard let payload = buildPayload(cmd) else {
@@ -1702,7 +1758,7 @@ enum DiskWriter {
         backupState = usage.state
         backupCandidate = usage.candidate
         backupLayout = layoutSha
-        legacyBackupFiles = usage.legacyFiles.joined(separator: "|")
+        legacyBackupFiles = usage.legacyFiles
         if ["dir_error", "uncertain", "ambiguous"].contains(usage.state) {
             close(fd)
             msg = usage.reason + "（未修改原盘）；写入=未执行；验证=未执行；回退=不需要"
@@ -1777,14 +1833,27 @@ enum DiskWriter {
         var buf = orig
         for i in 0..<512 { buf[inSector + i] = payload[i] }
         var archivedPath = ""
-        var prevBackupData: Data? = nil
+        let prevBackupData: Data? = usage.rawData
         if !existingBackupPath.isEmpty {
-            do { prevBackupData = try Data(contentsOf: URL(fileURLWithPath: existingBackupPath)) }
-            catch {
+            guard let expectedRaw = prevBackupData else {
                 let rem = removeBackupFile(saved.path)
                 close(fd)
-                msg = "读取原活动备份校验失败，已中止写入（未修改原盘）："
-                    + error.localizedDescription + (rem.isEmpty ? "" : "；\(rem)")
+                msg = "缺少扫描时已校验的旧备份原始内容，已中止写入（未修改原盘）"
+                    + (rem.isEmpty ? "" : "；\(rem)") + "；请人工核对"
+                return done()
+            }
+            let curRaw: Data
+            do { curRaw = try Data(contentsOf: URL(fileURLWithPath: existingBackupPath)) }
+            catch {
+                close(fd)
+                msg = "读取原活动备份校验失败（\(existingBackupPath)），已中止写入（未修改原盘）："
+                    + error.localizedDescription + "；已保留本次可用新备份 \(saved.path)，请人工核对"
+                return done()
+            }
+            if curRaw != expectedRaw {
+                close(fd)
+                msg = "原活动备份在扫描后发生变化（\(existingBackupPath)），已停止写入（未修改原盘），"
+                    + "已保留当前文件与本次可用新备份 \(saved.path)，请人工核对"
                 return done()
             }
             let ar = archiveBackupOld(existingBackupPath)
@@ -1797,6 +1866,20 @@ enum DiskWriter {
             }
             archivedPath = ar.path
             archivedBackup = archivedPath
+            let archRaw: Data
+            do { archRaw = try Data(contentsOf: URL(fileURLWithPath: archivedPath)) }
+            catch {
+                close(fd)
+                msg = "归档后读取旧备份校验失败（\(archivedPath)）：\(error.localizedDescription)；"
+                    + "已保留归档与本次可用新备份 \(saved.path)，请人工核对（未修改原盘）"
+                return done()
+            }
+            if archRaw != expectedRaw {
+                close(fd)
+                msg = "旧备份归档后内容校验失败（\(archivedPath)，与扫描时已校验原件不一致），"
+                    + "已停止写入（未修改原盘）；已保留归档旧件与本次可用新备份 \(saved.path)，请人工核对"
+                return done()
+            }
         }
         let n2 = pwrite(fd, buf, g.bps, off_t(off))
         let werr = errno
@@ -1897,7 +1980,7 @@ enum DiskWriter {
             + "（写入=\(writeState)；验证=\(verifyState)；回退=\(rollbackState)）。"
             + "目标扇区：\(idleText)。"
             + (usage.legacyFiles.isEmpty ? "" :
-                "注意：发现旧版备份不兼容，请先用原盘重新制作备份后再恢复（旧文件未改动）："
+                "注意：另发现旧版文件（不参与候选/计数，已保留未改动）："
                 + usage.legacyFiles.joined(separator: "、") + "。")
             + "注意：不保证保留盘上原有文件，请仅使用专用盘。"
         return done()

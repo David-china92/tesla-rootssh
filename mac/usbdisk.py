@@ -615,7 +615,8 @@ def backup_root(create: bool = True) -> str:
 
 
 def _tighten_backup_permissions():
-    """实际提权操作前检查并收紧本工具已有备份目录(0700)与文件(0600)；失败列出对象并中止。"""
+    """实际提权操作前仅收紧本工具管理的常规 v6 备份(.bak)与 v6 归档(.bak.old*)：
+    目录目标 0700、文件目标 0600 并精确核对；跳过无关文件/子目录与仅保留路径的旧版文件。"""
     root = backup_root(create=False)
     try:
         names = os.listdir(root)
@@ -626,24 +627,36 @@ def _tighten_backup_permissions():
     errs = []
     try:
         os.chmod(root, 0o700)
-        if (os.stat(root).st_mode & 0o077) != 0:
-            raise OSError('目录权限仍非仅属主可读写')
+        if (os.stat(root).st_mode & 0o777) != 0o700:
+            raise OSError('目录权限仍非 0700')
     except OSError as e:
         errs.append('目录 %s（%s）' % (root, _err_text(e)))
+    magic = BACKUP_MAGIC
     for name in names:
         p = os.path.join(root, name)
         if os.path.isdir(p):
-            errs.append('意外子目录 %s（无法收紧为文件 0600）' % p)
+            continue  # 无关子目录跳过，不阻止操作
+        is_bak = name.endswith('.bak')
+        is_arch = '.bak.old' in name
+        if not (is_bak or is_arch):
+            continue  # notes.txt 等无关文件跳过
+        try:
+            with open(p, 'rb') as f:
+                head = f.read(len(magic))
+        except Exception as e:
+            errs.append('文件 %s（无法读取判断是否本工具 v6 文件：%s）' % (p, _err_text(e)))
             continue
+        if head != magic:
+            continue  # 旧版/裸件仅保留路径，不改写内容或权限
         try:
             os.chmod(p, 0o600)
-            if (os.stat(p).st_mode & 0o077) != 0:
-                raise OSError('文件权限仍非仅属主可读写')
+            if (os.stat(p).st_mode & 0o777) != 0o600:
+                raise OSError('文件权限仍非 0600')
         except OSError as e:
             errs.append('文件 %s（%s）' % (p, _err_text(e)))
     if errs:
-        raise IOError('无法收紧备份目录/文件权限为仅属主可读写：%s；请人工核对（未修改原盘）'
-                      % '；'.join(errs))
+        raise IOError('无法收紧本工具管理的备份目录/文件权限（目录 0700、v6 原件/归档 0600）：%s；'
+                      '请人工核对（未修改原盘）' % '；'.join(errs))
 
 
 def _payload_offset(total_bytes: int, bps: int):
@@ -711,8 +724,8 @@ def _validate_created(created, epoch):
 
 def _old_format_error(fmt):
     if fmt in (BACKUP_FORMAT_V2, BACKUP_FORMAT_V3, BACKUP_FORMAT_V4, BACKUP_FORMAT_V5):
-        return ('旧版备份不兼容，请先用原盘重新制作备份后再恢复（发现旧格式 %s，当前仅支持 %s）'
-                % (fmt, BACKUP_FORMAT))
+        return ('旧版备份不兼容（发现旧格式 %s，当前仅支持 %s）；请保留旧件并人工核对，'
+                '重新制作备份只能备份当前盘面、无法找回历史内容' % (fmt, BACKUP_FORMAT))
     return ''
 
 
@@ -1021,6 +1034,17 @@ def _classify_backup_record(info, header, data):
     return 'same', ''
 
 
+def _is_legacy_or_bare_backup(raw: bytes) -> bool:
+    """仅识别旧版 v2-v5 魔数，或符合历史整块长度（512..65536 的 2 的幂）且无 TRSBAK 痕迹的裸件；
+    其它未知/残缺/魔数矛盾均不当作旧件（归 uncertain）。"""
+    if raw.startswith((BACKUP_MAGIC_V2, BACKUP_MAGIC_V3, BACKUP_MAGIC_V4, BACKUP_MAGIC_V5)):
+        return True
+    if raw.startswith(b'TRSBAK'):
+        return False
+    n = len(raw)
+    return 512 <= n <= 65536 and (n & (n - 1)) == 0
+
+
 def _scan_backup_records(info):
     """完整扫描当前备份目录：目录/不可读/损坏 v6 候选归 uncertain；
     任何旧版本（v2/v3/v4/v5）或裸 .bak 仅记录为 legacy_files（不参与候选计数、不自动改动）。"""
@@ -1041,8 +1065,10 @@ def _scan_backup_records(info):
             res['uncertain'].append((path, '无法读取备份文件：%s' % _err_text(e)))
             continue
         if not raw.startswith(BACKUP_MAGIC):
-            res['legacy_files'].append((path, _old_format_error('未知/旧版格式')
-                                        or '旧版备份不兼容，请先用原盘重新制作备份后再恢复'))
+            if _is_legacy_or_bare_backup(raw):
+                res['legacy_files'].append((path, '旧版/裸备份不兼容'))
+            else:
+                res['uncertain'].append((path, '未知格式/残缺或魔数与头矛盾（非可识别旧版或裸块）'))
             continue
         try:
             header, data = parse_backup(raw)
@@ -1052,7 +1078,7 @@ def _scan_backup_records(info):
             continue
         cls, reason = _classify_backup_record(info, header, bytes(data))
         if cls == 'same':
-            res['same'].append((path, header, bytes(data)))
+            res['same'].append((path, header, bytes(data), bytes(raw)))
         elif cls == 'uncertain':
             res['uncertain'].append((path, reason))
         else:
@@ -1143,39 +1169,61 @@ def backup_usage(info: dict, layout_sha: str = None, deferred_ok: bool = False):
     if not same:
         reason = ''
         if legacy_files:
-            reason = ('发现旧版备份不兼容，请先用原盘重新制作备份后再恢复；发现的旧文件（未改动）：'
+            reason = ('未发现合格 v6 备份；发现旧版备份不兼容，已保留旧件（未删除/改写），'
+                      '请人工核对；重新制作备份只能备份当前盘面、无法找回历史内容；发现的旧文件：'
                       + '、'.join(legacy_files))
         return dict(state='none', reason=reason, backups=[], legacy_files=legacy_files)
+    legacy_note = ''
+    if legacy_files:
+        legacy_note = ('；另发现旧版文件（不参与候选/计数，已保留未改动）：'
+                       + '、'.join(legacy_files))
     if len(same) > 1:
         return dict(state='ambiguous',
-                    reason='该盘存在多份原始备份（%d 份），无法确定覆盖哪一份，请先人工核对'
-                           % len(same),
+                    reason='该盘存在多份原始备份（%d 份），无法确定覆盖哪一份，请先人工核对%s'
+                           % (len(same), legacy_note),
                     backups=[], legacy_files=legacy_files)
-    path, header, data = same[0]
+    path, header, data, raw = same[0]
     if layout_sha is not None and header.get('layout_sha256') != layout_sha:
         return dict(state='layout_changed',
                     reason='该盘已有原始备份，但当前磁盘布局与备份时不一致，需要人工核对；'
-                           '覆盖原始备份需显式 --overwrite-backup / 界面明确确认（未修改原盘）',
+                           '覆盖原始备份需显式 --overwrite-backup / 界面明确确认（未修改原盘）'
+                           + legacy_note,
                     backups=same, candidate=_backup_candidate_token(header),
                     legacy_files=legacy_files)
     return dict(state='needs_confirm',
                 reason='该盘已有原始备份，请先恢复或确认用途；覆盖原始备份需显式 '
-                       '--overwrite-backup / 界面明确确认（未修改原盘）',
+                       '--overwrite-backup / 界面明确确认（未修改原盘）' + legacy_note,
                 backups=same, candidate=_backup_candidate_token(header),
                 legacy_files=legacy_files)
 
 
 def _archive_backup_old(path: str) -> str:
-    candidate = path + '.old'
-    n = 1
-    while os.path.exists(candidate):
-        candidate = path + '.old.%d' % n
-        n += 1
+    """原子无覆盖归档到 .old/.old.N：用硬链接创建新名（已存在则下一编号），再删原路径。"""
     os.chmod(path, 0o600)
-    if (os.stat(path).st_mode & 0o077) != 0:
+    if (os.stat(path).st_mode & 0o777) != 0o600:
         raise OSError('无法限制待归档备份权限为仅属主可读写')
-    os.rename(path, candidate)
+    n = 0
+    while True:
+        candidate = path + '.old' + ('' if n == 0 else '.%d' % n)
+        try:
+            os.link(path, candidate)
+            break
+        except FileExistsError:
+            n += 1
+            if n > 10000:
+                raise OSError('无法生成不重名的归档文件名')
+        except OSError as e:
+            raise OSError('创建归档链接失败（%s）：%s' % (candidate, _err_text(e)))
+    try:
+        os.unlink(path)
+    except OSError as e:
+        try:
+            os.unlink(candidate)
+        except OSError:
+            pass
+        raise OSError('归档后移除原活动路径失败（%s）：%s' % (path, _err_text(e)))
     return candidate
+
 
 def save_backup(data, info, lba, in_sector, sector_offset, device,
                 layout_sha256, post_sha256, payload_sha256):
@@ -1213,14 +1261,14 @@ def find_backup_for_disk(dev, info=None):
     same = scan['same']
     if not same:
         if scan['legacy_files']:
-            raise ValueError('旧版备份不兼容，请先用原盘重新制作备份后再恢复；'
-                             '发现的旧文件（未自动删除或改写）：'
-                             + '、'.join(p for p, _ in scan['legacy_files']))
+            raise ValueError('未发现合格 v6 备份；旧版备份不兼容，已保留旧件（未自动删除或改写），'
+                             '请人工核对；重新制作备份只能备份当前盘面、无法找回历史内容；'
+                             '发现的旧文件：' + '、'.join(p for p, _ in scan['legacy_files']))
         raise ValueError('没有找到该盘的原始扇区备份；无法自动确定备份，请人工核对')
     if len(same) > 1:
         raise ValueError('无法自动确定备份：找到 %d 份候选原始备份，请人工核对；'
                          '绝不按时间、随机数或内容特征猜测' % len(same))
-    path, header, data = same[0]
+    path, header, data, _raw = same[0]
     try:
         validate_backup_for_disk(header, data, info, lba, in_sector, sector_off)
     except Exception as e:
@@ -2188,6 +2236,7 @@ def _write_locked(dev: str, info: dict, cmd: bytes, allow_dedicated: bool, expec
             pass
         raise BackupStateError(usage['reason'] + '（未修改原盘）', usage['state'])
     existing_path = ''
+    prev_backup_bytes = None
     has_confirmation = bool(overwrite_candidate or overwrite_state or overwrite_layout)
     if usage['state'] == 'none' and overwrite_backup and has_confirmation:
         try:
@@ -2217,11 +2266,13 @@ def _write_locked(dev: str, info: dict, cmd: bytes, allow_dedicated: bool, expec
                       if (overwrite_candidate or overwrite_state or overwrite_layout) else '')
             raise BackupConflict(prefix + usage['reason'], usage['state'], token, layout_sha)
         existing_path = usage['backups'][0][0]
+        prev_backup_bytes = usage['backups'][0][3]
 
     buf = None
     backup_name = ''
     backup_path = ''
     archived_path = ''
+    keep_new_backup = False
     err = None
     write_attempted = False
     try:
@@ -2246,19 +2297,38 @@ def _write_locked(dev: str, info: dict, cmd: bytes, allow_dedicated: bool, expec
             raise IdentityMismatch('写入前目标块内容与读取时不一致（未修改原盘）')
         buf = bytearray(orig)
         buf[in_sector:in_sector + 512] = sec
-        prev_backup_bytes = None
+        # 归档前核对当前旧活动备份仍等于扫描时已校验的原始字节
         if existing_path:
             try:
                 with open(existing_path, 'rb') as pf:
-                    prev_backup_bytes = pf.read()
+                    cur_prev = pf.read()
             except Exception as pe:
-                raise IOError('读取原活动备份校验失败，已中止写入（未修改原盘）：%s' % _err_text(pe))
-        # 确认即将真正落盘时才归档旧活动备份，避免复检失败后活动备份丢失
-        if existing_path:
+                keep_new_backup = True
+                raise IOError('读取原活动备份校验失败（%s），已中止写入（未修改原盘）：%s；'
+                              '已保留本次可用新备份 %s，请人工核对'
+                              % (existing_path, _err_text(pe), backup_path))
+            if cur_prev != prev_backup_bytes:
+                keep_new_backup = True
+                raise IOError('原活动备份在扫描后发生变化（%s），已停止写入（未修改原盘），'
+                              '已保留当前文件与本次可用新备份 %s，请人工核对'
+                              % (existing_path, backup_path))
             try:
                 archived_path = _archive_backup_old(existing_path)
             except Exception as ae:
                 raise IOError('归档旧原始备份失败，已中止写入（未修改原盘）：%s' % ae)
+            try:
+                with open(archived_path, 'rb') as af:
+                    arch_bytes = af.read()
+            except Exception as ae2:
+                keep_new_backup = True
+                raise IOError('归档后读取旧备份校验失败（%s）：%s；已保留归档与本次新备份 %s，'
+                              '请人工核对（未修改原盘）'
+                              % (archived_path, _err_text(ae2), backup_path))
+            if arch_bytes != prev_backup_bytes:
+                keep_new_backup = True
+                raise IOError('旧备份归档后内容校验失败（%s，与扫描时已校验原件不一致），已停止写入'
+                              '（未修改原盘）；已保留归档旧件与本次可用新备份 %s，请人工核对'
+                              % (archived_path, backup_path))
         write_attempted = True
         f.seek(sector_off)
         f.write(bytes(buf))
@@ -2274,8 +2344,8 @@ def _write_locked(dev: str, info: dict, cmd: bytes, allow_dedicated: bool, expec
                 err = e
     if err is not None:
         if not write_attempted:
-            # 确定未写：删除本次新备份，原活动备份未被归档（或归档失败未执行）
-            rem = _remove_new_backup(backup_path) if backup_path else ''
+            # 确定未写：默认删除本次新备份；归档后校验失败时保留可用新备份并报告路径
+            rem = '' if keep_new_backup else (_remove_new_backup(backup_path) if backup_path else '')
             msg = str(err)
             if rem:
                 msg += '；' + rem
@@ -2487,6 +2557,13 @@ def restore_auto(dev: str, expect: dict = None, bak_path: str = None):
             path = bak_path
         else:
             path, header, data = find_backup_for_disk(dev, info)
+        legacy_files = []
+        try:
+            sc = _scan_backup_records(info)
+            legacy_files = [p for p, _ in sc.get('legacy_files', [])]
+        except Exception:
+            legacy_files = []
         r = _restore_locked(dev, info, header, data, expect)
         r['backup'] = path
+        r['legacy_backup_files'] = legacy_files
         return r

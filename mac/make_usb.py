@@ -12,7 +12,7 @@ v6（TRSBAK6 / trs-bak-6，含身份稳定标识与头部完整性）唯一原�
 覆盖需先取得当时候选/状态/实测布局，再以 --overwrite-backup --overwrite-candidate TOKEN --overwrite-state STATE --overwrite-layout LAYOUT 绑定确认；旧原件归档为 .old（不参与自动恢复）。
 目标盘必须带可靠且不重复的合法 UUID；弱身份/占位/重复盘不列出、拒绝操作并在刷新清空选择。
 自动恢复只在能唯一确定一份可信原始备份时进行；0 份/多份/不确定一律拒绝并提示人工核对；
-显式 --bak 与自动恢复都只接受当前 v6 并校验强身份/布局/摘要；旧版 v2/v3/v4/v5 及裸 .bak 拒绝并列出路径，请先用原盘重新制作备份后再恢复；残缺及 GPT 元数据布局备份一律拒绝。
+显式 --bak 与自动恢复都只接受当前 v6 并校验强身份/布局/摘要；旧版 v2/v3/v4/v5 及裸 .bak 不兼容并列出路径（旧件保留、人工核对；重新制作只能备份当前盘面、无法找回历史内容）；残缺及 GPT 元数据布局备份一律拒绝。
 
 子命令（供 SwiftUI app 调用）：
   --info                 输出 JSON 数组（可用盘/排除原因），成功退出码 0
@@ -164,8 +164,8 @@ def preflight(dev):
                     backup_candidate='', backup_reason=breason,
                     legacy_backup_files=[],
                     needs_overwrite_confirmation=False,
-                    reason='备份目录仅属主可读，普通预检无法列出；实际写入时将以管理员身份复核并收紧权限，'
-                           '如已有原始备份会再次明确确认（预检不提升权限）')
+                    reason='备份目录仅属主可读，普通预检无法列出其中可能存在的旧版文件；实际写入时将以管理员身份'
+                           '复核、收紧权限并报告发现的旧文件路径，如已有原始备份会再次明确确认（预检不提升权限）')
     if bstate in ('dir_error', 'uncertain', 'ambiguous'):
         return dict(ok=False, forbidden=True, state='forbidden',
                     reason='备份目录/候选无法核实：%s；请人工核对（未修改原盘）' % breason,
@@ -177,8 +177,13 @@ def preflight(dev):
     backup_candidate = usage.get('candidate') or ''
     reason = '目标盘为非 GPT MBR 布局；预检不提升权限，实际写入仍会严格核对分区/CRC/GUID/空闲并需确认专用盘'
     if legacy_files:
-        reason += ('；发现旧版备份不兼容，请先用原盘重新制作备份后再恢复（旧文件未改动）：'
-                   + '、'.join(legacy_files))
+        if has_backup:
+            reason += ('；另发现旧版文件（不参与候选/计数，已保留未改动）：'
+                       + '、'.join(legacy_files))
+        else:
+            reason += ('；未发现合格 v6 备份；旧版备份不兼容，已保留旧件（未删除/改写），请人工核对；'
+                       '重新制作备份只能备份当前盘面、无法找回历史内容；发现的旧文件：'
+                       + '、'.join(legacy_files))
     return dict(ok=True, forbidden=False, state='confirm',
                 has_backup=has_backup, backup_state=bstate,
                 backup_candidate=backup_candidate, backup_reason=breason,
@@ -199,17 +204,22 @@ def restore(dev, bak=None, confirmed=False, expect=None):
             head = '盘面已是备份原文，无需写入；整块回读一致：%s' % os.path.basename(path)
         else:
             head = '已恢复原扇区并完整回读校验一致：%s' % os.path.basename(path)
+        legacy_files = r.get('legacy_backup_files') or []
+        note = ('；另发现旧版文件（不参与候选/计数，已保留未改动）：'
+                + '、'.join(legacy_files)) if legacy_files else ''
         return dict(ok=True, lba=r['lba'], backup=path,
                     write_state=ws, verify_state=r['verify_state'],
                     rollback_state=r['rollback_state'], identity_mismatch=False,
-                    msg='%s（写入=%s；验证=%s；回退=%s）'
-                        % (head, r['write_state'], r['verify_state'], r['rollback_state']))
+                    legacy_backup_files=legacy_files,
+                    msg='%s（写入=%s；验证=%s；回退=%s）%s'
+                        % (head, r['write_state'], r['verify_state'], r['rollback_state'], note))
     except usbdisk.IdentityMismatch as e:
         return dict(ok=False, msg=str(e), identity_mismatch=True)
     except usbdisk.BackupConflict as e:
         return dict(ok=False, msg=str(e), identity_mismatch=False,
                     needs_overwrite_confirmation=e.state in ('needs_confirm', 'layout_changed'),
                     backup_state=e.state, backup_candidate=e.candidate,
+                    backup_layout_sha256=e.layout_sha,
                     layout_sha256=e.layout_sha)
     except usbdisk.BackupStateError as e:
         return dict(ok=False, msg=str(e), identity_mismatch=False,
@@ -263,6 +273,10 @@ def make_tail(dev, ips, yes, allow_dedicated=False, expect=None, overwrite_backu
                     unmounted=r.get('unmounted') or [],
                     idle=r.get('idle'), idle_reason=r.get('idle_reason') or '',
                     in_sector=r.get('in_sector'), overwritten=r.get('overwritten', False),
+                    archive_old=r.get('archive_old') or '',
+                    layout_sha256=r.get('layout_sha256') or '',
+                    backup_layout_sha256=r.get('layout_sha256') or '',
+                    legacy_backup_files=r.get('legacy_backup_files') or [],
                     write_state=r['write_state'], verify_state=r['verify_state'],
                     rollback_state=r['rollback_state'], identity_mismatch=False)
     except usbdisk.IdentityMismatch as e:
@@ -271,6 +285,7 @@ def make_tail(dev, ips, yes, allow_dedicated=False, expect=None, overwrite_backu
         return dict(ok=False, msg=str(e), identity_mismatch=False,
                     needs_overwrite_confirmation=e.state in ('needs_confirm', 'layout_changed'),
                     backup_state=e.state, backup_candidate=e.candidate,
+                    backup_layout_sha256=e.layout_sha,
                     layout_sha256=e.layout_sha)
     except usbdisk.BackupStateError as e:
         return dict(ok=False, msg=str(e), identity_mismatch=False,
