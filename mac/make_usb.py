@@ -4,18 +4,21 @@
 
 只写 U 盘「倒数第 2 扇区」(512 字节)。不保证保留盘内原有文件：无法证明
 目标区间空闲时默认拒绝，仅确认使用已备份的专用盘（--force-dedicated）才继续。
-写入前把原扇区按带稳定 UUID 介质标识/容量/块长/位置/布局/写后状态/载荷/记录链/
-严格时间戳的 v3（TRSBAK3 / trs-bak-3）格式备份并校验，写入后整块回读校验、
-失败按身份核对回退；另有「扇区检查 / 恢复原扇区」。
-目标盘必须带可靠 UUID；弱身份盘不列出/拒绝操作，刷新清空选择。显式 --bak 恢复
-同样要求强身份与 v3 备份（旧版 v2 明确拒绝）。
+只支持有效 MBR/非 GPT 布局；目标落在 GPT 元数据区域的新写入与恢复均被禁止。
+写入前把原扇区按带合法 UUID 介质标识/容量/块长/位置/布局/写后状态/载荷/记录链/
+严格时间戳/状态（prepared→confirmed）的 v4（TRSBAK4 / trs-bak-4）格式备份并校验，
+写入后整块回读一致才原子确认记录，失败按身份核对回退；另有「扇区检查 / 恢复原扇区」。
+目标盘必须带可靠且不重复的合法 UUID；弱身份/占位/重复盘不列出、拒绝操作并在刷新清空选择。
+显式 --bak 恢复同样要求强身份与 confirmed v4 原件；旧版 v2/v3、prepared、残缺、断链、
+快照、多原件歧义及 GPT 元数据布局备份一律拒绝（本版不提供 GPT 元数据备份的生成/恢复路径）。
 
 子命令（供 SwiftUI app 调用）：
   --info                 输出 JSON 数组（可用盘/排除原因），成功退出码 0
+  --preflight DEV        无提权预检：GPT 等禁止布局在确认前即返回 forbidden=true，失败退出码 1
   --inspect DEV          输出单个 JSON 对象（ok=true/false）；失败退出码 1
   --diag DEV             输出单个 JSON 对象（ok=true/false）；失败退出码 1
-  --restore DEV --yes [--bak F]  恢复；先核对期望再在设备锁内选择/校验备份，必须 --yes；
-                         失败输出 ok=false JSON 且退出码 1
+  --restore DEV --yes [--bak F]  恢复 confirmed v4 原件；先核对期望再在设备锁内选择/校验备份，
+                         必须 --yes；失败输出 ok=false JSON 且退出码 1
   --device DEV --ips "..." --yes [--force-dedicated]  写入；失败 JSON ok=false 退出码 1
   --image/--size-mb/--hex  旧造整盘镜像路径（测试/离线，不触碰真实设备）
 """
@@ -107,6 +110,21 @@ def find_backup(dev):
         return None
 
 
+def preflight(dev):
+    """无提权预检：先排除系统盘/弱身份/重复标识/GPT 等禁止布局，供确认框前调用。"""
+    try:
+        info = usbdisk.validate_target(dev)
+    except Exception as e:
+        return dict(ok=False, forbidden=True, state='forbidden', reason=str(e))
+    content = str(info.get('content') or '')
+    if 'GUID_partition_scheme' in content or 'GPT' in content.upper():
+        return dict(ok=False, forbidden=True, state='forbidden',
+                    reason='不支持的布局：该盘为 GPT 分区表（目标扇区 N-2 落在 GPT 元数据区域），'
+                           '本版本禁止覆盖 GPT 元数据，已拒绝；请换用 MBR/非 GPT 专用盘')
+    return dict(ok=True, forbidden=False, state='confirm',
+                reason='目标盘为非 GPT 布局；写入时仍会严格核对分区/CRC/GUID/空闲并需明确确认专用盘')
+
+
 def restore(dev, bak=None, confirmed=False, expect=None):
     if not confirmed:
         return dict(ok=False, msg='需要 --yes 明确确认恢复操作（未修改原盘）',
@@ -185,6 +203,7 @@ def make_tail(dev, ips, yes, allow_dedicated=False, expect=None):
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument('--info', action='store_true')
+    ap.add_argument('--preflight', metavar='DEV')
     ap.add_argument('--inspect', metavar='DEV')
     ap.add_argument('--diag', metavar='DEV')
     ap.add_argument('--restore', metavar='DEV')
@@ -214,6 +233,10 @@ def main():
 
     if a.info:
         print(json.dumps(list_disks(), ensure_ascii=False)); return
+    if a.preflight:
+        res = preflight(a.preflight)
+        print(json.dumps(res, ensure_ascii=False))
+        sys.exit(0 if res.get('ok') else 1)
     if a.inspect:
         try:
             res = dict(ok=True, **inspect(a.inspect, a.lba))

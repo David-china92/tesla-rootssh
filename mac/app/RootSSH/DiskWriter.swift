@@ -393,11 +393,18 @@ enum DiskWriter {
         return Array(Set(vols)).sorted()
     }
 
-    static func unmountAndCheck(_ dev: String) -> String {
+    static func unmountAndCheck(_ dev: String, expectedId: String, expectedTotal: Int,
+                                expectedBps: Int, expectedLba: Int) -> String {
         let base = dev.replacingOccurrences(of: "/dev/rdisk", with: "/dev/disk")
         let diskname = base.replacingOccurrences(of: "/dev/", with: "")
         if associatedMountedVolumes(diskname) == nil {
             return "无法核对整盘/关联卷挂载状态（mount 或 diskutil 查询失败）"
+        }
+        // 关联卷查询之后、卸载命令之前做最终身份/唯一性核对，防编号复用先卸载 B
+        let finalCheck = confirmDevice(dev: dev, expectedId: expectedId, expectedTotal: expectedTotal,
+                                       expectedBps: expectedBps, expectedLba: expectedLba)
+        if !finalCheck.isEmpty {
+            return "卸载前最终身份/唯一性核对失败：\(finalCheck)（已停止，未执行卸载）"
         }
         guard let r = runDiskutil(["unmountDisk", "force", base]) else {
             return "调用 diskutil 失败"
@@ -510,6 +517,15 @@ enum DiskWriter {
             }
         }
         let hasGPT = entries.contains(where: { $0.0 == 0xEE })
+        if !hasGPT {
+            func isEfiHeader(_ b: [UInt8]?) -> Bool {
+                guard let b = b, b.count == bps, b.count >= 8 else { return false }
+                return b[0..<8].elementsEqual("EFI PART".utf8)
+            }
+            if isEfiHeader(readBlock(1)) || isEfiHeader(readBlock(totalBlocks - 1)) {
+                return bad("检测到 GPT 主/备头但 MBR 保护分区缺失或类型损坏，布局冲突")
+            }
+        }
         if hasGPT {
             if entries.count != 1 { return bad("GPT 保护分区与其它 MBR 表项矛盾") }
             let (_, start, count, _, _) = entries[0]
@@ -689,6 +705,9 @@ enum DiskWriter {
         guard let lay = lay, lay.valid else {
             return ("forbidden", "分区布局无效/未知（\(lay?.error ?? "无法读取布局")），无法证明目标扇区空闲")
         }
+        if targetBlock.count != bps {
+            return ("forbidden", "读目标扇区失败（整块不足 \(bps) 字节），无法证明目标扇区空闲，已停止")
+        }
         let tStart = targetOff, tEnd = targetOff + targetLen
         for r in lay.ranges {
             if r.start < tEnd && tStart < r.end {
@@ -697,9 +716,6 @@ enum DiskWriter {
                 }
                 return ("occupied", "目标扇区落在 \(r.desc) 内")
             }
-        }
-        if targetBlock.count != bps {
-            return ("forbidden", "读目标扇区失败，无法证明目标扇区空闲")
         }
         if !isZero(targetBlock, 0, bps) {
             return ("occupied", "目标扇区已有数据")
@@ -722,15 +738,15 @@ enum DiskWriter {
         if !lay.valid {
             return (false, "分区布局无效/未知（\(lay.error)），无法证明目标扇区空闲")
         }
+        let tb = readBlock(targetOff / bps)
+        if tb == nil || tb!.count != bps {
+            return (false, "读目标扇区失败（整块不足），无法证明目标扇区空闲")
+        }
         let tStart = targetOff, tEnd = targetOff + targetLen
         for r in lay.ranges {
             if r.start < tEnd && tStart < r.end {
                 return (false, "目标扇区落在 \(r.desc) 内")
             }
-        }
-        let tb = readBlock(targetOff / bps)
-        if tb == nil || tb!.count != bps {
-            return (false, "读目标扇区失败，无法证明目标扇区空闲")
         }
         if !isZero(tb!, 0, bps) {
             return (false, "目标扇区已有数据，无法证明目标扇区空闲")
@@ -837,15 +853,15 @@ enum DiskWriter {
         return true
     }
 
-    /// 扫描备份目录找与当前盘面块对应的已确认 v4 记录并核验链连续性/邻区/目标摘要
-    static func findPrevRecord(mediaId: String, total: Int, bps: Int, lba: Int, inSector: Int,
-                               sectorOff: Int, layoutSha: String,
-                               origBlock: [UInt8]) -> (recordId: String, chainId: String, postSha: String)? {
+    /// 写前沿已确认记录链追溯到唯一原件根；根缺失/断链/多不同原件均返回错误，禁止自动续链或无根快照
+    static func resolvePrevRecord(mediaId: String, total: Int, bps: Int, lba: Int, inSector: Int,
+                                  sectorOff: Int, layoutSha: String, origBlock: [UInt8])
+        -> (prev: (recordId: String, chainId: String, postSha: String)?, err: String) {
         let dir = backupDir()
-        guard let names = try? FileManager.default.contentsOfDirectory(atPath: dir) else { return nil }
-        let origHash = sha256Hex(Data(origBlock))
-        let origTargetSha = sha256Hex(Data(origBlock[inSector..<(inSector + 512)]))
-        var best: (Int, String, String, String)? = nil
+        guard let names = try? FileManager.default.contentsOfDirectory(atPath: dir) else {
+            return (nil, "无法读取备份目录，无法追溯已确认原始根")
+        }
+        var records: [String: ([String: Any], [UInt8])] = [:]
         for name in names where name.hasSuffix(".bak") {
             let path = dir + "/" + name
             guard let raw = try? Data(contentsOf: URL(fileURLWithPath: path)) else { continue }
@@ -863,20 +879,69 @@ enum DiskWriter {
                   intVal(j, "lba") == lba, intVal(j, "in_sector") == inSector,
                   intVal(j, "sector_offset") == sectorOff,
                   strVal(j, "layout_sha256") == layoutSha,
-                  strVal(j, "post_sha256") == origHash,
-                  strVal(j, "payload_sha256") == origTargetSha,
-                  nonTargetEqual(data, origBlock, inSector),
-                  let epoch = intVal(j, "created_epoch"),
-                  let recId = strVal(j, "record_id"),
-                  let chainId = strVal(j, "chain_id") else { continue }
-            if let b = best {
-                if (epoch, recId) > (b.0, b.1) { best = (epoch, recId, chainId, origHash) }
-            } else {
-                best = (epoch, recId, chainId, origHash)
-            }
+                  let rid = strVal(j, "record_id") else { continue }
+            records[rid] = (j, data)
         }
-        guard let b = best else { return nil }
-        return (b.1, b.2, b.3)
+        if records.isEmpty {
+            return (nil, "无法追溯到已确认原始根（没有该盘已确认记录链），拒绝生成无根快照/自动续链写入（未修改原盘）")
+        }
+        let origHash = sha256Hex(Data(origBlock))
+        let origTargetSha = sha256Hex(Data(origBlock[inSector..<(inSector + 512)]))
+        var matches: [(rootHash: String, recId: String, chainId: String, post: String, epoch: Int)] = []
+        var errors = Set<String>()
+        for (rid, pair) in records {
+            let (mh, md) = pair
+            guard strVal(mh, "post_sha256") == origHash,
+                  strVal(mh, "payload_sha256") == origTargetSha,
+                  nonTargetEqual(md, origBlock, inSector) else { continue }
+            var cur = rid
+            var seen = Set<String>()
+            var rootHash: String? = nil
+            var traceErr = ""
+            while true {
+                if seen.contains(cur) { traceErr = "cycle"; break }
+                guard let p = records[cur] else { traceErr = "missing"; break }
+                seen.insert(cur)
+                let (ch, cd) = p
+                let prevId = strVal(ch, "prev_record_id") ?? ""
+                if prevId.isEmpty {
+                    if strVal(ch, "kind") != "original" {
+                        traceErr = "root_not_original"
+                    } else {
+                        rootHash = sha256Hex(Data(cd))
+                    }
+                    break
+                }
+                guard let pp = records[prevId] else { traceErr = "missing_prev"; break }
+                let (ph, pd) = pp
+                guard strVal(ch, "prev_sha256") == strVal(ph, "post_sha256") else {
+                    traceErr = "prev_sha_mismatch"; break
+                }
+                guard strVal(ch, "sha256") == strVal(ch, "prev_sha256") else {
+                    traceErr = "link_sha_mismatch"; break
+                }
+                guard nonTargetEqual(cd, pd, inSector) else { traceErr = "neighbor_changed"; break }
+                guard sha256Hex(Data(cd[inSector..<(inSector + 512)])) == strVal(ph, "payload_sha256") else {
+                    traceErr = "payload_sha_mismatch"; break
+                }
+                cur = prevId
+            }
+            if !traceErr.isEmpty { errors.insert(traceErr); continue }
+            guard let rh = rootHash, let chainId = strVal(mh, "chain_id"),
+                  let post = strVal(mh, "post_sha256"), let epoch = intVal(mh, "created_epoch") else { continue }
+            matches.append((rh, rid, chainId, post, epoch))
+        }
+        if matches.isEmpty {
+            let detail = errors.isEmpty ? "未找到与当前盘面匹配的已确认前序记录" : errors.sorted().joined(separator: ",")
+            return (nil, "无法追溯到可验证的已确认原始根/记录链（\(detail)），拒绝自动续链/生成无根快照写入（未修改原盘）")
+        }
+        let rootHashes = Set(matches.map { $0.rootHash })
+        if rootHashes.count > 1 {
+            return (nil, "当前盘面存在多个不同原件/链根可解释（\(rootHashes.count) 个），拒绝按时间或随机 record_id 消歧自动续链（未修改原盘）")
+        }
+        matches.sort { ($0.epoch, $0.recId) < ($1.epoch, $1.recId) }
+        let chosen = matches.last!
+        return ((chosen.recId, chosen.chainId, chosen.post), "")
     }
 
     static func buildBackupBytes(kind: String, data: [UInt8], dev: String,
@@ -1262,7 +1327,8 @@ enum DiskWriter {
                                 baselineId: baselineId)
         if !eerr3.isEmpty { identityMismatch = true; msg = eerr3; return done() }
 
-        let umErr = unmountAndCheck(dev)
+        let umErr = unmountAndCheck(dev, expectedId: baselineId, expectedTotal: g.total,
+                                    expectedBps: g.bps, expectedLba: lba)
         if !umErr.isEmpty {
             msg = umErr + "。已停止写入（未修改原盘）"
             return done()
@@ -1330,18 +1396,36 @@ enum DiskWriter {
         idleReason = stPost.reason
 
         let orig = snapPost.target
+        guard orig.count == g.bps else {
+            close(fd)
+            msg = "读目标扇区失败（整块不足 \(g.bps) 字节），已中止写入（未修改原盘）"
+            return done()
+        }
         let payloadRegion = Array(orig[inSector..<(inSector + 512)])
         kind = classifyKind(payloadRegion)
         var expectedPost = orig
         for i in 0..<512 { expectedPost[inSector + i] = payload[i] }
         let postSha = sha256Hex(Data(expectedPost))
         let payloadSha = sha256Hex(Data(payload))
-        let prev = findPrevRecord(mediaId: baselineId, total: g.total, bps: g.bps, lba: lba,
-                                  inSector: inSector, sectorOff: off, layoutSha: layoutSha,
-                                  origBlock: orig)
-        let chainId = prev?.chainId ?? randomHex32()
-        let prevId = prev?.recordId ?? ""
-        let prevSha = prev?.postSha ?? ""
+        var chainId = randomHex32()
+        var prevId = ""
+        var prevSha = ""
+        if kind == "snapshot" {
+            let resolved = resolvePrevRecord(mediaId: baselineId, total: g.total, bps: g.bps,
+                                             lba: lba, inSector: inSector, sectorOff: off,
+                                             layoutSha: layoutSha, origBlock: orig)
+            if !resolved.err.isEmpty {
+                close(fd)
+                msg = resolved.err
+                return done()
+            }
+            guard let pv = resolved.prev else {
+                close(fd)
+                msg = "无法追溯到已确认原始根，拒绝生成无根快照写入（未修改原盘）"
+                return done()
+            }
+            chainId = pv.chainId; prevId = pv.recordId; prevSha = pv.postSha
+        }
         let saved = saveBackupVerified(kind: kind, data: orig, dev: dev,
                                        mediaId: baselineId, mediaName: lockedIdent.name,
                                        idSource: "uuid", total: g.total, bps: g.bps,
@@ -1357,6 +1441,26 @@ enum DiskWriter {
         }
         backup = saved.name
 
+        // 写入前再次核对句柄身份、布局与目标块未被外部修改
+        let preW = confirmOpenedFd(dev: dev, fd: fd, expectedId: baselineId,
+                                   expectedTotal: g.total, expectedBps: g.bps, expectedLba: lba)
+        if !preW.isEmpty {
+            close(fd)
+            msg = "写入前句柄身份复核失败：\(preW)（未修改原盘）"
+            return done()
+        }
+        guard let layW = layoutAnalysisFd(fd, total: g.total, bps: g.bps), layW.valid,
+              layW.fingerprint == layoutSha else {
+            close(fd)
+            msg = "写入前磁盘布局与筛选时不一致（未修改原盘）"
+            return done()
+        }
+        guard preadFull(fd, g.bps, off) == orig else {
+            close(fd)
+            identityMismatch = true
+            msg = "写入前目标块内容与读取时不一致（未修改原盘）"
+            return done()
+        }
         var buf = orig
         for i in 0..<512 { buf[inSector + i] = payload[i] }
         let n2 = pwrite(fd, buf, g.bps, off_t(off))

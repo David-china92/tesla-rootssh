@@ -208,6 +208,23 @@ final class Backend: ObservableObject {
                          json: p.json, raw: p.raw, msg: p.msg)
     }
 
+    /// 确认前无提权预检：GPT 等禁止布局在确认框前就阻止（写入时仍会做完整严格校验）
+    nonisolated static func preflight(_ dev: String) -> (blocked: Bool, reason: String) {
+        let cmd = "cd \(q(Paths.scriptsDir)) && \(Paths.python) "
+            + "\(q(Paths.scriptsDir + "/make_usb.py")) --preflight \(q(dev))"
+        let (_, o) = run(cmd, env: ["PYTHONPATH": Paths.vendor])
+        let p = ResultParser.parse(o)
+        guard let j = p.json, let okV = ResultParser.strictBool(j, "ok") else {
+            return (true, "预检失败/结果未知：" + String(o.suffix(200)))
+        }
+        let forbidden = ResultParser.strictBool(j, "forbidden") ?? false
+        let reason = ResultParser.strictString(j, "reason") ?? ""
+        if forbidden || !okV {
+            return (true, reason.isEmpty ? "预检未通过（禁止的布局或目标盘不可用）" : reason)
+        }
+        return (false, reason)
+    }
+
     /// 写入/恢复前的明确确认（默认按钮为取消，必须主动点继续）
     @MainActor
     func confirmDedicated(title: String, text: String, okTitle: String) -> Bool {
@@ -335,10 +352,15 @@ extension Backend {
             usbMsg = "❌ 所选 U 盘缺少可靠 UUID 介质标识，已清空选盘，请刷新后重选。"
             return
         }
+        let pre = Backend.preflight(target.device)
+        if pre.blocked {
+            usbMsg = "❌ 预检未通过（确认前已阻止）：\n" + pre.reason
+            return
+        }
         let desc = diskDesc(target)
         if !confirmDedicated(
             title: "确认写入专用 U 盘",
-            text: "将向 \(desc) 的末尾 N-2 扇区写入触发载荷。\n\n本工具不保证保留盘上原有文件：若目标区间落在分区/文件系统内，可能覆盖文件内容或分区元数据。\n\n仅支持带可靠 UUID 介质标识的专用空盘（或已完整备份的盘）。确认继续写入？",
+            text: "将向 \(desc) 的末尾 N-2 扇区写入触发载荷。\n\n本工具不保证保留盘上原有文件：若目标区间落在分区/文件系统内，可能覆盖文件内容或分区元数据。\n\n仅支持带可靠 UUID、非 GPT（目标不得落在 GPT 元数据区域）的有效布局专用空盘（或已完整备份的盘）。确认继续写入？",
             okTitle: "继续写入") {
             usbMsg = "已取消写入。"; return
         }
@@ -412,10 +434,15 @@ extension Backend {
             usbMsg = "❌ 所选 U 盘缺少可靠 UUID 介质标识，恢复会拒绝；已清空选盘，请刷新后重选。"
             return
         }
+        let pre = Backend.preflight(target.device)
+        if pre.blocked {
+            usbMsg = "❌ 恢复预检未通过（确认前已阻止）：\n" + pre.reason
+            return
+        }
         let desc = diskDesc(target)
         if !confirmDedicated(
             title: "确认恢复 U 盘原扇区",
-            text: "将把备份的原扇区写回 \(desc)。\n\n只接受与当前盘 UUID 强标识、容量、块长、位置完全匹配的 v3 原始扇区备份（旧版 v2、弱身份、残缺、快照、身份不符一律拒绝）；恢复前核对布局与已验证写入记录，只替换目标区并整块回读验证；盘面已是原文时直接返回不写。\n\n恢复写入仍可能覆盖该盘当前内容，请确认这是要恢复的专用盘。确认继续恢复？",
+            text: "将把备份的原扇区写回 \(desc)。\n\n只接受与当前盘 UUID 强标识、容量、块长、位置完全匹配的 confirmed v4 原始扇区备份（旧版 v2/v3、预备未确认、残缺、快照、断链、身份不符及 GPT 元数据布局一律拒绝）；多个不同原件均匹配时停止自动选择；恢复前核对布局与已验证记录链，只替换目标区并整块回读验证；盘面已是原文时直接返回不写。\n\n恢复写入仍可能覆盖该盘当前内容，请确认这是要恢复的专用盘。确认继续恢复？",
             okTitle: "继续恢复") {
             usbMsg = "已取消恢复。"; return
         }
@@ -1015,7 +1042,7 @@ struct HomeView: View {
                     }.padding(4)
                 } label: { Label("3. 一键操作", systemImage: "gearshape.2") }
 
-                Text("用法：插好带可靠 UUID 的专用 U 盘（空盘或已完整备份；弱身份盘不列出/会清空选择）→ 点「一键制作」并确认 → 把 U 盘插到车机等 3~5 秒再拔掉 → 通道连通后自动读取配置。电脑和车机必须在同一个可互通的 Wi-Fi；换 Wi-Fi 后要重新制作一次 U 盘。")
+                Text("用法：插好带可靠 UUID 且非 GPT/MBR 有效布局的专用 U 盘（空盘或已完整备份；弱身份/占位/重复盘不列出/会清空选择）→ 点「一键制作」并确认 → 把 U 盘插到车机等 3~5 秒再拔掉 → 通道连通后自动读取配置。电脑和车机必须在同一个可互通的 Wi-Fi；换 Wi-Fi 后要重新制作一次 U 盘。")
                     .font(.caption).foregroundStyle(.secondary)
             }
             .padding(22)

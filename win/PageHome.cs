@@ -196,7 +196,7 @@ internal static class PageHome
                 ? "目标扇区：位于所有分区/分区表元数据之外且当前为空（可证明空闲）。"
                 : $"目标扇区：有效布局但无法证明空闲（{preReason}），继续可能覆盖文件内容或分区元数据。";
             var confirm = MessageBox.Show(
-                $"将向 PhysicalDrive{target.Index}（{target.Model}，{target.DiskLength / 1e9:F1} GB，LBA {target.Lba}，逻辑块 {target.BytesPerSector} 字节，块内偏移 {target.InSector} 字节）写入触发载荷。\n\n{idleText}\n\n仅支持带可靠序列号强介质标识的专用空盘（弱身份盘不在列表/会清空选择）。本工具不保证保留盘上原有文件；请仅使用专用空盘或已完整备份的盘。\n确认继续写入？",
+                $"将向 PhysicalDrive{target.Index}（{target.Model}，{target.DiskLength / 1e9:F1} GB，LBA {target.Lba}，逻辑块 {target.BytesPerSector} 字节，块内偏移 {target.InSector} 字节）写入触发载荷。\n\n{idleText}\n\n仅支持带可靠且不重复序列号、非 GPT（有效 MBR）布局的专用空盘（弱身份/占位/GPT 元数据布局已由预检阻止）。本工具不保证保留盘上原有文件；请仅使用专用空盘或已完整备份的盘。\n确认继续写入？",
                 "确认写入专用 U 盘", MessageBoxButtons.YesNo, MessageBoxIcon.Warning, MessageBoxDefaultButton.Button2);
             if (confirm != DialogResult.Yes) { Log("已取消写入。"); return; }
             SetBusy(true);
@@ -245,7 +245,7 @@ internal static class PageHome
                 return;
             }
             var confirm = MessageBox.Show(
-                $"将把备份的原扇区写回 PhysicalDrive{target.Index}（{target.Model}，{target.DiskLength / 1e9:F1} GB，LBA {target.Lba}，块内偏移 {target.InSector} 字节）。\n\n只接受可靠序列号强身份且与当前盘序列号匹配的 v4 原始扇区备份（旧版 v2/v3、预备未确认、残缺、快照、断链、身份不足/不符一律拒绝）；恢复前内存还原目标片段核对写前布局并严格比对已验证写后记录链摘要，只替换目标区并整块回读验证；已是原文直接返回不写。\n\n恢复写入仍可能覆盖该盘当前内容，请确认这是要恢复的专用盘。\n确认继续恢复？",
+                $"将把备份的原扇区写回 PhysicalDrive{target.Index}（{target.Model}，{target.DiskLength / 1e9:F1} GB，LBA {target.Lba}，块内偏移 {target.InSector} 字节）。\n\n只接受可靠序列号强身份且与当前盘序列号匹配的 confirmed v4 原始扇区备份（旧版 v2/v3、预备未确认、残缺、快照、断链、多原件歧义、身份不足/不符及 GPT 元数据布局一律拒绝）；恢复前核对布局与已验证记录链，只替换目标区并整块回读验证；已是原文直接返回不写。\n\n恢复写入仍可能覆盖该盘当前内容，请确认这是要恢复的专用盘。\n确认继续恢复？",
                 "确认恢复 U 盘原扇区", MessageBoxButtons.YesNo, MessageBoxIcon.Warning, MessageBoxDefaultButton.Button2);
             if (confirm != DialogResult.Yes) { Log("已取消恢复。"); return; }
             SetBusy(true);
