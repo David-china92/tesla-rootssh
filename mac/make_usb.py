@@ -4,14 +4,15 @@
 
 只写 U 盘「倒数第 2 扇区」(512 字节)。不保证保留盘内原有文件：无法证明
 目标区间空闲时默认拒绝，仅确认使用已备份的专用盘（--force-dedicated）才继续。
-写入前把原扇区按带介质标识/容量/块长/位置/校验值的 v2 格式备份并校验，
+写入前把原扇区按带介质标识/容量/块长/位置/布局/写后状态/校验值的 v2 格式备份并校验，
 写入后整块回读校验、失败自动回退；另有「扇区检查 / 恢复原扇区」。
 
-子命令（供 SwiftUI app 调用，输出 JSON）：
-  --info                 列出外接物理盘（型号/容量/总扇区/目标 LBA）
+子命令（供 SwiftUI app 调用，输出 JSON；失败时进程退出码为 1）：
+  --info                 列出外接物理盘（型号/容量/逻辑块/目标 LBA/介质标识）
   --inspect DEV          只读检查 DEV 的 N-2 扇区（是否含触发命令、十六进制、解码命令）
-  --restore DEV [--bak F] 把备份的原扇区写回 DEV（默认最新一份）
-  --device DEV --ips "..." [--yes]  只写末 512 字节（需 root）
+  --restore DEV --yes [--bak F]  把备份的原扇区写回 DEV（默认按强介质标识匹配原件；
+                         显式 --bak 时允许身份不足的备份但会提示；必须 --yes）
+  --device DEV --ips "..." --yes [--force-dedicated]  只写末 512 字节（需 root）
   --image/--size-mb/--hex  旧造整盘镜像路径（测试用）
 """
 import argparse
@@ -53,7 +54,13 @@ def list_disks():
             item = dict(device=info['node'], model=info['model'],
                         sectors=info['sectors'],
                         size_gb=round(info['total_bytes'] / 1e9, 1),
-                        bps=bps, lba=lba, eligible=(reason == ''))
+                        bps=bps, lba=lba,
+                        logical_blocks=(int(info['total_bytes']) // bps) if bps else 0,
+                        in_sector=((info['total_bytes'] // 512 - 2) * 512) % bps if bps else 0,
+                        total_bytes=int(info['total_bytes']),
+                        media_id=info.get('media_id') or '',
+                        id_source=info.get('id_source') or '',
+                        eligible=(reason == ''))
             if reason:
                 item['reason'] = reason
             res.append(item)
@@ -85,33 +92,42 @@ def find_backup(dev):
         return None
 
 
-def restore(dev, bak=None, confirmed=False):
+def restore(dev, bak=None, confirmed=False, expect=None):
     if not confirmed:
-        return dict(ok=False, msg='需要 --yes 明确确认恢复操作（未修改原盘）')
+        return dict(ok=False, msg='需要 --yes 明确确认恢复操作（未修改原盘）',
+                    identity_mismatch=False)
     try:
         info = usbdisk.validate_target(dev)
         bps = int(info['bps'] or 512)
         sector_off, in_sector, lba = usbdisk._payload_offset(int(info['total_bytes']), bps)
         if bak:
             if not os.path.exists(bak):
-                return dict(ok=False, msg='备份文件不存在：%s' % bak)
+                return dict(ok=False, msg='备份文件不存在：%s' % bak, identity_mismatch=False)
             with open(bak, 'rb') as f:
                 header, data = usbdisk.parse_backup(f.read())
-            usbdisk.validate_backup_for_disk(header, data, info, lba, in_sector, sector_off)
+            usbdisk.validate_backup_for_disk(header, data, info, lba, in_sector, sector_off,
+                                             require_strong=False)
             path = bak
+            r = usbdisk.restore_sector(dev, header, data, expect=expect, require_strong=False)
         else:
             path, header, data = usbdisk.find_backup_for_disk(dev, info)
-        r = usbdisk.restore_sector(dev, header, data)
+            r = usbdisk.restore_sector(dev, header, data, expect=expect, require_strong=True)
+        weak = ''
+        if (info.get('id_source') or usbdisk.identity_strength(info)) != 'uuid':
+            weak = '；注意：该盘缺少 UUID，备份仅按型号+容量+块长匹配，请自行确认是同一块盘'
         return dict(ok=True, lba=r['lba'], backup=path,
                     write_state=r['write_state'], verify_state=r['verify_state'],
-                    rollback_state=r['rollback_state'],
-                    msg='已恢复原扇区并完整回读校验一致：%s（写入=%s；验证=%s；回退=%s）'
+                    rollback_state=r['rollback_state'], identity_mismatch=False,
+                    msg='已恢复原扇区并完整回读校验一致：%s（写入=%s；验证=%s；回退=%s）%s'
                         % (os.path.basename(path), r['write_state'],
-                           r['verify_state'], r['rollback_state']))
+                           r['verify_state'], r['rollback_state'], weak))
+    except usbdisk.IdentityMismatch as e:
+        return dict(ok=False, msg=str(e), identity_mismatch=True)
     except PermissionError as e:
-        return dict(ok=False, msg='写盘被内核拒绝：%s' % (str(e) or '权限不足'))
+        return dict(ok=False, msg='写盘被内核拒绝：%s' % (str(e) or '权限不足'),
+                    identity_mismatch=False)
     except Exception as e:
-        return dict(ok=False, msg=str(e))
+        return dict(ok=False, msg=str(e), identity_mismatch=False)
 
 
 def diagnose(dev):
@@ -138,26 +154,29 @@ def _write_diag_log(dev, exc):
         return ''
 
 
-def make_tail(dev, ips, yes, allow_dedicated=False):
+def make_tail(dev, ips, yes, allow_dedicated=False, expect=None):
     if not yes:
-        return dict(ok=False, msg='需要 --yes 确认')
+        return dict(ok=False, msg='需要 --yes 确认', identity_mismatch=False)
     if not ips:
-        return dict(ok=False, msg='没有候选 IP')
+        return dict(ok=False, msg='没有候选 IP', identity_mismatch=False)
     try:
         r = usbdisk.write_tail(dev, trigger_cmd(ips).encode(),
-                               allow_dedicated=allow_dedicated)
+                               allow_dedicated=allow_dedicated, expect=expect)
         return dict(ok=True, lba=r['lba'], backup=r['backup'], kind=r['kind'],
                     model=r['info']['model'], sectors=r['info']['sectors'],
                     unmounted=r.get('unmounted') or [],
                     idle=r.get('idle'), idle_reason=r.get('idle_reason') or '',
+                    in_sector=r.get('in_sector'),
                     write_state=r['write_state'], verify_state=r['verify_state'],
-                    rollback_state=r['rollback_state'])
+                    rollback_state=r['rollback_state'], identity_mismatch=False)
+    except usbdisk.IdentityMismatch as e:
+        return dict(ok=False, msg=str(e), identity_mismatch=True)
     except PermissionError as e:
         log = _write_diag_log(dev, e)
         return dict(ok=False, msg=str(e) or '权限不足',
-                    diag_log=log, euid=os.geteuid())
+                    diag_log=log, euid=os.geteuid(), identity_mismatch=False)
     except Exception as e:
-        return dict(ok=False, msg=str(e))
+        return dict(ok=False, msg=str(e), identity_mismatch=False)
 
 
 def main():
@@ -175,7 +194,20 @@ def main():
     ap.add_argument('--size-mb', type=int, default=64)
     ap.add_argument('--hex', action='store_true')
     ap.add_argument('--lba', type=int, default=None)
+    ap.add_argument('--expect-id', default=None)
+    ap.add_argument('--expect-total', type=int, default=None)
+    ap.add_argument('--expect-bps', type=int, default=None)
+    ap.add_argument('--expect-lba', type=int, default=None)
+    ap.add_argument('--expect-in-sector', type=int, default=None)
     a = ap.parse_args()
+
+    expect = {}
+    if a.expect_id is not None: expect['media_id'] = a.expect_id
+    if a.expect_total is not None: expect['total_bytes'] = a.expect_total
+    if a.expect_bps is not None: expect['bps'] = a.expect_bps
+    if a.expect_lba is not None: expect['lba'] = a.expect_lba
+    if a.expect_in_sector is not None: expect['in_sector'] = a.expect_in_sector
+    expect = expect or None
 
     if a.info:
         print(json.dumps(list_disks(), ensure_ascii=False)); return
@@ -184,10 +216,14 @@ def main():
     if a.diag:
         print(json.dumps(diagnose(a.diag), ensure_ascii=False)); return
     if a.restore:
-        print(json.dumps(restore(a.restore, a.bak, a.yes), ensure_ascii=False)); return
+        res = restore(a.restore, a.bak, a.yes, expect)
+        print(json.dumps(res, ensure_ascii=False))
+        sys.exit(0 if res.get('ok') else 1)
     if a.device:
         ips = a.ips.split() if a.ips else pc_ips()
-        print(json.dumps(make_tail(a.device, ips, a.yes, a.force_dedicated), ensure_ascii=False)); return
+        res = make_tail(a.device, ips, a.yes, a.force_dedicated, expect)
+        print(json.dumps(res, ensure_ascii=False))
+        sys.exit(0 if res.get('ok') else 1)
 
     # 旧造镜像路径（测试/离线）
     ips = a.ips.split() if a.ips else pc_ips()

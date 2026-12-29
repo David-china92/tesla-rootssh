@@ -26,12 +26,17 @@ struct DiskInfo: Decodable, Identifiable {
     let lba: Int?
     let eligible: Bool?
     let reason: String?
+    let media_id: String?
+    let id_source: String?
+    let total_bytes: Int?
+    let logical_blocks: Int?
+    let in_sector: Int?
     var id: String { device }
     var label: String {
         let m = model ?? "外接盘"
         let gb = size_gb.map { String(format: "%.1f GB", $0) } ?? "?"
-        let sec = sectors.map { "\($0) 扇区" } ?? "?"
-        return "\(device) | \(m) | \(gb) | \(sec)"
+        let lb = logical_blocks.map { "\($0) 逻辑块" } ?? "?"
+        return "\(device) | \(m) | \(gb) | \(lb)"
     }
 }
 
@@ -180,6 +185,47 @@ final class Backend: ObservableObject {
         return (j["msg"] as? String) ?? ""
     }
 
+    struct RunResult {
+        let exitCode: Int
+        let json: [String: Any]?
+        let raw: String
+        let msg: String
+    }
+
+    nonisolated static func jsonBool(_ j: [String: Any]?, _ k: String) -> Bool {
+        guard let j = j, let v = j[k] else { return false }
+        if let b = v as? Bool { return b }
+        if let n = v as? NSNumber { return n.boolValue }
+        return false
+    }
+
+    nonisolated static func jsonString(_ j: [String: Any]?, _ k: String) -> String {
+        return (j?[k] as? String) ?? ""
+    }
+
+    /// 严格解析子进程输出：提取末尾 __EXIT=<码> 标记与完整 JSON；不完整/无法解析返回 json=nil。
+    nonisolated static func parseRunResult(_ o: String) -> RunResult {
+        var exitCode = -999
+        var kept: [String] = []
+        for line in o.components(separatedBy: "\n") {
+            if line.hasPrefix("__EXIT=") {
+                exitCode = Int(line.dropFirst(7).trimmingCharacters(in: .whitespaces)) ?? -999
+            } else {
+                kept.append(line)
+            }
+        }
+        let raw = kept.joined(separator: "\n").trimmingCharacters(in: .whitespacesAndNewlines)
+        guard let l = raw.firstIndex(of: "{"), let r = raw.lastIndex(of: "}"), l <= r else {
+            return RunResult(exitCode: exitCode, json: nil, raw: raw, msg: "")
+        }
+        let sub = String(raw[l...r])
+        guard let d = sub.data(using: .utf8),
+              let j = try? JSONSerialization.jsonObject(with: d) as? [String: Any] else {
+            return RunResult(exitCode: exitCode, json: nil, raw: raw, msg: "")
+        }
+        return RunResult(exitCode: exitCode, json: j, raw: raw, msg: (j["msg"] as? String) ?? "")
+    }
+
     /// 写入/恢复前的明确确认（默认按钮为取消，必须主动点继续）
     @MainActor
     func confirmDedicated(title: String, text: String, okTitle: String) -> Bool {
@@ -261,53 +307,87 @@ extension Backend {
     }
 
     func refreshDisks() async {
+        let prev = disks.first { $0.device == selectedDisk }
         let (rc, o) = await pyScript("make_usb.py", ["--info"])
         guard rc == 0, let d = o.data(using: .utf8),
               let arr = try? JSONDecoder().decode([DiskInfo].self, from: d) else { return }
         let usable = arr.filter { $0.eligible ?? false }
         disks = usable
-        // 初始不选盘；刷新后保留仍在列表中的原选择，否则清空（不自动选第一项）
-        if !usable.contains(where: { $0.device == selectedDisk }) {
+        // 初始不选盘；刷新只按唯一身份+几何保留原选择，换盘复用设备名/编号也不沿用
+        if let prev = prev, let same = usable.first(where: {
+            $0.device == prev.device && $0.media_id == prev.media_id
+            && $0.total_bytes == prev.total_bytes && $0.bps == prev.bps
+            && $0.lba == prev.lba && $0.in_sector == prev.in_sector
+        }) {
+            selectedDisk = same.device
+        } else {
             selectedDisk = ""
         }
     }
 
-    func diskDesc(_ dev: String) -> String {
-        guard let d = disks.first(where: { $0.device == dev }) else { return dev }
+    func diskDesc(_ d: DiskInfo) -> String {
         let m = d.model ?? "外接盘"
         let gb = d.size_gb.map { String(format: "%.1f GB", $0) } ?? "?"
-        return "\(dev) | \(m) | \(gb)"
+        let lba = d.lba.map(String.init) ?? "—"
+        let lb = d.logical_blocks.map(String.init) ?? "—"
+        let bps = d.bps.map(String.init) ?? "—"
+        let ins = d.in_sector.map(String.init) ?? "—"
+        return "\(d.device) | \(m) | \(gb) | LBA \(lba)（逻辑块 \(lb) 个，每块 \(bps) 字节，块内偏移 \(ins) 字节）"
+    }
+
+    func expectArgs(_ t: DiskInfo) -> String {
+        return "--expect-id \(Backend.q(t.media_id ?? "")) --expect-total \(t.total_bytes ?? 0)"
+            + " --expect-bps \(t.bps ?? 0) --expect-lba \(t.lba ?? 0) --expect-in-sector \(t.in_sector ?? 0)"
     }
 
     // MARK: 一键制作 U 盘并启动 SSH
     func createUSB() async {
         guard !selectedDisk.isEmpty else { usbMsg = "⚠️ 先选择 U 盘（点“刷新 U 盘”）"; return }
+        guard let target = disks.first(where: { $0.device == selectedDisk }) else {
+            selectedDisk = ""; usbMsg = "⚠️ 所选 U 盘已不在列表，已清空选盘，请刷新后重选"; return
+        }
         let ip = selectedNic.isEmpty ? (nics.first?.ip ?? "") : selectedNic
         guard !ip.isEmpty else { usbMsg = "⚠️ 未探测到电脑 IP，请检查网络"; return }
-        let desc = diskDesc(selectedDisk)
+        let desc = diskDesc(target)
+        let weakNote = (target.id_source ?? "") == "uuid" ? ""
+            : "\n注意：该盘缺少 UUID，介质标识强度不足，写入后自动恢复将被拒绝。"
         if !confirmDedicated(
             title: "确认写入专用 U 盘",
-            text: "将向 \(desc) 的末尾 N-2 扇区写入触发载荷。\n\n本工具不保证保留盘上原有文件：若目标区间落在分区/文件系统内，可能覆盖文件内容或分区元数据。\n\n请仅使用专用空盘（或已完整备份的盘）。确认继续写入？",
+            text: "将向 \(desc) 的末尾 N-2 扇区写入触发载荷。\n\n本工具不保证保留盘上原有文件：若目标区间落在分区/文件系统内，可能覆盖文件内容或分区元数据。\n\n请仅使用专用空盘（或已完整备份的盘）。\(weakNote)\n确认继续写入？",
             okTitle: "继续写入") {
             usbMsg = "已取消写入。"; return
         }
         busy = true
+        defer { busy = false }
         usbMsg = "① 准备后台服务…"
         await startServices(silent: true)
-        usbMsg = "② 只写末 512 字节到 \(selectedDisk)，请输入系统密码…"
+        usbMsg = "② 只写末 512 字节到 \(target.device)，请输入系统密码…"
         // 用 App 自身二进制写盘（不是 python）：TCC 的授权归属是真正执行 open() 的进程，
         // 走 python 时归属 python3.13，用户在「完全磁盘访问」里给 RootSSH.app 勾选不生效。
         let exe = Bundle.main.executablePath ?? Paths.scriptsDir + "/../MacOS/RootSSH"
-        let inner = "\(Backend.q(exe)) --write-tail \(Backend.q(selectedDisk)) \(Backend.q(ip)) --allow-dedicated"
-        let osa = "do shell script \(Backend.osaq(inner)) with administrator privileges"
+        let inner = "\(Backend.q(exe)) --write-tail \(Backend.q(target.device)) \(Backend.q(ip)) --allow-dedicated \(expectArgs(target))"
+        let wrapped = inner + "; echo __EXIT=$?"
+        let osa = "do shell script \(Backend.osaq(wrapped)) with administrator privileges"
         let (rc, o) = Backend.run("osascript -e \(Backend.q(osa))")
-        busy = false
         if o.contains("-128") { usbMsg = "已取消写入。"; return }
-        if rc == 0 && o.contains("\"ok\": true") {
-            let detail = Backend.jsonMsg(o)
-            usbMsg = "✅ 制作成功：插到车机 USB 口，等 3~5 秒再拔掉。\n" + detail
+        let res = Backend.parseRunResult(o)
+        let code = res.exitCode != -999 ? res.exitCode : Int(rc)
+        if res.json == nil {
+            usbMsg = "❌ 制作结果未知：未收到完整 JSON 校验结果（退出码 \(code)）\n" + String(res.raw.suffix(300))
+            return
+        }
+        if Backend.jsonBool(res.json, "identity_mismatch") {
+            selectedDisk = ""
+            usbMsg = "❌ 已取消写入：设备身份/几何与确认时不一致，已清空选盘。\n\(res.msg)"
+            return
+        }
+        if code == 0 && Backend.jsonBool(res.json, "ok")
+            && Backend.jsonString(res.json, "write_state") == "成功"
+            && Backend.jsonString(res.json, "verify_state").hasPrefix("一致") {
+            usbMsg = "✅ 制作成功：插到车机 USB 口，等 3~5 秒再拔掉。\n" + res.msg
         } else {
-            usbMsg = "❌ 制作失败：\n\(Backend.friendly(o))"
+            let reason = res.msg.isEmpty ? String(res.raw.suffix(300)) : res.msg
+            usbMsg = "❌ 制作失败（退出码 \(code)）：\n" + reason
         }
     }
 
@@ -322,22 +402,44 @@ extension Backend {
 
     func restoreDisk() async {
         guard !selectedDisk.isEmpty else { usbMsg = "⚠️ 先选择 U 盘"; return }
-        let desc = diskDesc(selectedDisk)
+        guard let target = disks.first(where: { $0.device == selectedDisk }) else {
+            selectedDisk = ""; usbMsg = "⚠️ 所选 U 盘已不在列表，已清空选盘，请刷新后重选"; return
+        }
+        let desc = diskDesc(target)
+        let weakNote = (target.id_source ?? "") == "uuid" ? ""
+            : "\n注意：该盘缺少 UUID，自动恢复会被拒绝；显式指定备份也会提示身份不足。"
         if !confirmDedicated(
             title: "确认恢复 U 盘原扇区",
-            text: "将把备份的原扇区写回 \(desc)。\n\n只会恢复与当前盘介质标识、容量、块长、位置完全匹配的原始扇区备份；找不到、身份不符或是写入后的快照都会拒绝恢复。\n\n恢复写入仍可能覆盖该盘当前内容，请确认这是要恢复的专用盘。确认继续恢复？",
+            text: "将把备份的原扇区写回 \(desc)。\n\n只会恢复与当前盘介质标识、容量、块长、位置完全匹配的原始扇区备份；找不到、身份不足、身份不符或是写入后的快照都会拒绝恢复。恢复前还会核对磁盘布局与预期写后状态，只替换目标区并整块回读验证。\n\n恢复写入仍可能覆盖该盘当前内容，请确认这是要恢复的专用盘。\(weakNote)\n确认继续恢复？",
             okTitle: "继续恢复") {
             usbMsg = "已取消恢复。"; return
         }
-        let py = "\(Paths.python) \(Backend.q(Paths.scriptsDir + "/make_usb.py")) --restore \(Backend.q(selectedDisk)) --yes"
+        busy = true
+        defer { busy = false }
+        let py = "\(Paths.python) \(Backend.q(Paths.scriptsDir + "/make_usb.py")) --restore \(Backend.q(target.device)) --yes \(expectArgs(target))"
         let script = "cd \(Backend.q(Paths.scriptsDir)) && " + py
-        let osa = "do shell script \(Backend.osaq(script)) with administrator privileges"
-        let (_, o) = Backend.run("osascript -e \(Backend.q(osa))")
-        if o.contains("\"ok\": true") {
-            let detail = Backend.jsonMsg(o)
-            usbMsg = "✅ 恢复成功：" + (detail.isEmpty ? "已写回原扇区并完整回读校验一致" : detail)
+        let wrapped = script + "; echo __EXIT=$?"
+        let osa = "do shell script \(Backend.osaq(wrapped)) with administrator privileges"
+        let (rc, o) = Backend.run("osascript -e \(Backend.q(osa))")
+        if o.contains("-128") { usbMsg = "已取消恢复。"; return }
+        let res = Backend.parseRunResult(o)
+        let code = res.exitCode != -999 ? res.exitCode : Int(rc)
+        if res.json == nil {
+            usbMsg = "❌ 恢复结果未知：未收到完整 JSON 校验结果（退出码 \(code)）\n" + String(res.raw.suffix(300))
+            return
+        }
+        if Backend.jsonBool(res.json, "identity_mismatch") {
+            selectedDisk = ""
+            usbMsg = "❌ 已取消恢复：设备身份/几何与确认时不一致，已清空选盘。\n\(res.msg)"
+            return
+        }
+        if code == 0 && Backend.jsonBool(res.json, "ok")
+            && Backend.jsonString(res.json, "write_state") == "成功"
+            && Backend.jsonString(res.json, "verify_state").hasPrefix("一致") {
+            usbMsg = "✅ 恢复成功：" + res.msg
         } else {
-            usbMsg = "❌ 恢复失败：\n\(Backend.friendly(o))"
+            let reason = res.msg.isEmpty ? String(res.raw.suffix(300)) : res.msg
+            usbMsg = "❌ 恢复失败（退出码 \(code)）：\n" + reason
         }
     }
 
@@ -837,16 +939,23 @@ struct HomeView: View {
                         HStack {
                             Text("U 盘").frame(width: 44, alignment: .leading)
                             Picker("", selection: $backend.selectedDisk) {
-                                if backend.disks.isEmpty { Text("未检测到外接盘").tag("") }
-                                ForEach(backend.disks) { d in Text(d.label).tag(d.device) }
-                            }.labelsHidden()
+                                if backend.disks.isEmpty {
+                                    Text("未检测到外接盘").tag("")
+                                } else {
+                                    Text("（未选择 U 盘）").tag("")
+                                    ForEach(backend.disks) { d in Text(d.label).tag(d.device) }
+                                }
+                            }.labelsHidden().disabled(backend.busy)
                             Button("刷新 U 盘") { Task { await backend.refreshDisks() } }
+                                .disabled(backend.busy)
                         }
-                        Text("目标 LBA = \(curDisk?.lba.map(String.init) ?? "—")（总扇区 \(curDisk?.sectors.map(String.init) ?? "—") - 2，扇区 \(curDisk?.bps.map(String.init) ?? "512") 字节），只写末尾 512 字节；不保证保留盘上原有文件，仅用专用空盘")
+                        Text("目标 LBA = \(curDisk?.lba.map(String.init) ?? "—")（逻辑块 \(curDisk?.logical_blocks.map(String.init) ?? "—") 个，每块 \(curDisk?.bps.map(String.init) ?? "512") 字节，块内偏移 \(curDisk?.in_sector.map(String.init) ?? "—") 字节；512B 扇区 \(curDisk?.sectors.map(String.init) ?? "—") 个 - 2），只写末尾 512 字节；不保证保留盘上原有文件，仅用专用空盘")
                             .font(.system(.caption, design: .monospaced)).foregroundStyle(.secondary)
                         HStack(spacing: 10) {
                             Button("扇区检查") { Task { await backend.inspectDisk() } }
+                                .disabled(backend.busy || backend.selectedDisk.isEmpty)
                             Button("恢复 U 盘原扇区") { Task { await backend.restoreDisk() } }
+                                .disabled(backend.busy || backend.selectedDisk.isEmpty)
                         }
                     }.padding(4)
                 } label: { Label("2. 专用 U 盘（只写末尾 N-2 扇区，不保证保留现有文件，仅用专用空盘）", systemImage: "sdcard") }
@@ -1755,13 +1864,22 @@ struct ModelManagerView: View {
 struct RootSSHApp: App {
     init() {
         // 隐藏子命令：以 RootSSH.app 自身身份写盘（TCC 归属才会是本 App）。
-        // 用法：RootSSH --write-tail /dev/rdiskN "IP1 IP2" [--allow-dedicated]
+        // 用法：RootSSH --write-tail /dev/rdiskN "IP1 IP2" [--allow-dedicated] [--expect-id ... --expect-total ... --expect-bps ... --expect-lba ... --expect-in-sector ...]
         let a = CommandLine.arguments
         if a.count >= 3, a[1] == "--write-tail" {
             let ips = a.count >= 4 ? a[3] : ""
             let allowDedicated = a.contains("--allow-dedicated")
+            func opt(_ flag: String) -> String? {
+                if let i = a.firstIndex(of: flag), i + 1 < a.count { return a[i + 1] }
+                return nil
+            }
             print(DiskWriter.runJSON(dev: a[2], cmd: RootSSHApp.triggerCmd(ips),
-                                     allowDedicated: allowDedicated))
+                                     allowDedicated: allowDedicated,
+                                     expectId: opt("--expect-id"),
+                                     expectTotal: opt("--expect-total").flatMap(Int.init),
+                                     expectBps: opt("--expect-bps").flatMap(Int.init),
+                                     expectLba: opt("--expect-lba").flatMap(Int.init),
+                                     expectInSector: opt("--expect-in-sector").flatMap(Int.init)))
             exit(0)
         }
         if a.count >= 2, a[1] == "--write-probe" {
