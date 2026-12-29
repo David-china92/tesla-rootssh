@@ -26,7 +26,7 @@ from netinfo import pc_ips
 
 def trigger_cmd(ips):
     return ("/bin/sh -c 'for H in %s; do "
-            "curl -fsS -m 3 -o /home/tesla/fixip.sh http://$H:18000/fixip.sh && break; "
+            "curl -fsS -m 3 -o /home/tesla/fixip.sh http://$H:8000/fixip.sh && break; "
             "done; chmod 755 /home/tesla/fixip.sh && sh /home/tesla/fixip.sh'"
             % ' '.join(ips))
 

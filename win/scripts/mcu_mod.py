@@ -98,9 +98,55 @@ HL_ORIG = "/tmp/hl_run.orig"
 HL_PATCHED = "/tmp/hl_run.patched"
 CAM_DV = "GUI_mobileCameraAccessEnabled"
 
+# ── 摄像头全能力放开（参考 ZZctines/tesla-infoz-webcam-unlock）──
+# 三个库各有一份独立的摄像头能力判定，互不共用：
+#   QtCarServer  = 手机请求放行（WebcamCommandHandler::checkWebcamAllowed）
+#   libQtCarGUI  = 车机界面开关/文案/哨兵预览
+#   libQtCarVAPI = 上报给手机的能力值（webcam_supported 等）——只改前两个，手机端仍显示「车辆禁用了远程摄像头访问」
+# 全部按「符号名」动态定位（别的固件也能用，不写死偏移）。入口恒真：
+#   b0 01 c3 90 90 = mov al,1; ret; nop;nop
+#   b0 00 c3 90 90 = mov al,0; ret; nop;nop（webcamInteriorOnlyMode 必须 false，否则退化成「只准看车内」）
+VAPI_LIB = "/usr/tesla/UI/lib/libQtCarVAPI.so.1.0.0"
+VAPI_COPY = "/var/car-menu/libVAPI.patch"
+VAPI_SVC = "qtcar-vehicle"
+FLAG_PHOTO = "/tmp/dashcam/remote_photobooth_enabled"
+ENTRY_TRUE5 = "b001c39090"
+ENTRY_FALSE5 = "b000c39090"
+
+# QtCarServer 的遥测录像回放三处（A 区一键启用），按符号名定位：
+QCS_SYMS = [
+    ("hasMobileDashcamViewer", "_ZN12VehicleUtils22hasMobileDashcamViewerEv"),
+    ("mobileDashcamViewerEnabled", "_ZN12VehicleUtils26mobileDashcamViewerEnabledEv"),
+    ("hasWebcamFeature", "_ZN12VehicleUtils16hasWebcamFeatureEv"),
+]
+# 全能力放开：三库共有的 10 个 VehicleUtils::* 布尔能力函数（入口恒真）
+WEBCAM_SYMS = [
+    ("hasWebcamCapabilities", "_ZN12VehicleUtils21hasWebcamCapabilitiesEv"),
+    ("hasWebcamFeature", "_ZN12VehicleUtils16hasWebcamFeatureEv"),
+    ("hasMobileDashcamViewer", "_ZN12VehicleUtils22hasMobileDashcamViewerEv"),
+    ("mobileDashcamViewerEnabled", "_ZN12VehicleUtils26mobileDashcamViewerEnabledEv"),
+    ("webcamSupportsSummon", "_ZN12VehicleUtils20webcamSupportsSummonEv"),
+    ("hasSentryPreviewsFeature", "_ZN12VehicleUtils24hasSentryPreviewsFeatureEv"),
+    ("hasSentryPreviewsEnabled", "_ZN12VehicleUtils24hasSentryPreviewsEnabledEv"),
+    ("webcamSupportsSelfie", "_ZN12VehicleUtils20webcamSupportsSelfieEv"),
+    ("isCabinCameraEnabled", "_ZN12VehicleUtils20isCabinCameraEnabledEv"),
+    ("remotePhotoboothEnabled", "_ZN12VehicleUtils23remotePhotoboothEnabledEv"),
+]
+# 仅 GUI 有的设置页可用性判断
+GUI_EXTRA_SYMS = [("WebCamSettings::isAvailable", "_ZN14WebCamSettings11isAvailableEv")]
+
 
 def emit(o):
     print(json.dumps(o, ensure_ascii=False))
+
+
+def note_state(key, on=True):
+    """记录「已启用过的模块」，供车机重启后 restore.py 一键重放。失败不挡主流程。"""
+    try:
+        import trs_state
+        trs_state.set_flag(key, on)
+    except Exception:
+        pass
 
 
 def ssh(cmd, timeout=90):
@@ -324,6 +370,75 @@ def _gui_locate(syms=None, path=None):
             return {"ok": False, "msg": err}
         out[key] = r
     return dict(ok=True, **out)
+
+
+def _locate_qcs_patches():
+    """按符号名定位 QtCarServer 的三处（has/enabled/webcamFeature）入口，
+    统一把入口写成 ENTRY_TRUE5（mov al,1;ret）。取代以前写死的 DEFAULT_PATCHES 偏移
+    —— 硬偏移换固件就会打错函数，而且旧「回读校验」只核对写入不发现问题。
+    返回 (patches, err)。patches 里每项 {id,what,offset,old,new,sym}。
+    """
+    lay = _elf_layout(BINPATH)
+    if lay is None:
+        return None, "读取 QtCarServer 的 ELF 头/节表失败（文件不在或格式不对）"
+    out = []
+    for i, (what, sym) in enumerate(QCS_SYMS, start=1):
+        r, err = _sym_off(BINPATH, lay, sym)
+        if r is None:
+            return None, "%s：%s" % (what, err)
+        out.append({"id": i, "what": what, "offset": r["off"],
+                    "old": r["old"], "new": ENTRY_TRUE5, "sym": sym})
+    return out, None
+
+
+def _patch_sym_entries(path, targets, skip_names=frozenset(), false_names=frozenset()):
+    """在 path（已备好的副本）上按符号名把各函数入口打成恒真（或 false_names 里的恒假）。
+
+    - skip_names：这些函数跳过（GUI 上与 A 区 GUI 守卫重叠的两处，避免覆盖守卫字节）。
+    - 幂等：入口已是目标 5 字节就跳过。
+    - 返回 (dict, err)：dict = {ok, written:[{name,off,ok,bytes}], skipped:[{name,status}]}。
+    """
+    lay = _elf_layout(path)
+    if lay is None:
+        return None, "读取 %s 的 ELF 表失败" % path
+    plan = []
+    for name, sym in targets:
+        if name in skip_names:
+            plan.append((name, None, None, "skip(guard)"))
+            continue
+        r, err = _sym_off(path, lay, sym)
+        if r is None:
+            plan.append((name, None, None, "miss: " + err))
+            continue
+        tgt = ENTRY_FALSE5 if name in false_names else ENTRY_TRUE5
+        cur5 = (r["old"] or "")[:10]
+        if cur5 == tgt:
+            plan.append((name, r["off"], tgt, "already"))
+        else:
+            plan.append((name, r["off"], tgt, "write"))
+
+    cmds = [hexdd_at(path, off, tgt) for (n, off, tgt, st) in plan if st == "write"]
+    if cmds:
+        ok, o, e = ssh_ok(" && ".join(cmds), timeout=120)
+        if not ok:
+            return None, "写补丁失败：%s" % (e or o)
+
+    todo = [(n, off, tgt) for (n, off, tgt, st) in plan if st in ("write", "already")]
+    parts = []
+    for i, (n, off, tgt) in enumerate(todo):
+        parts.append("echo P%d $(od -An -v -tx1 -j %d -N %d %s 2>/dev/null | tr -d ' \\n')"
+                     % (i, off, len(tgt) // 2, path))
+    got = {}
+    if parts:
+        ok, o, _ = ssh_ok("; ".join(parts), timeout=60)
+        for line in (o or "").splitlines():
+            p = line.split()
+            if len(p) == 2 and p[0].startswith("P") and p[0][1:].isdigit():
+                got[int(p[0][1:])] = p[1].lower()
+    written = [{"name": n, "off": off, "ok": got.get(i) == tgt, "bytes": got.get(i)}
+               for i, (n, off, tgt) in enumerate(todo)]
+    skipped = [{"name": n, "status": st} for (n, off, tgt, st) in plan if st == "skip(guard)" or st.startswith("miss")]
+    return {"ok": all(x["ok"] for x in written), "written": written, "skipped": skipped}, None
 
 
 def _gui_meta():
@@ -766,6 +881,8 @@ def apply_live(do_restart=True):
     ok, o, e = ssh_ok(cmd, timeout=60)
     steps.append({"step": "打开 %s" % CAM_DV, "ok": "cam=1" in (o or ""),
                   "detail": (o or e).strip()[-120:]})
+    if "cam=1" in (o or ""):
+        note_state("live", True)
     return steps, "cam=1" in (o or "")
 
 
@@ -781,7 +898,111 @@ def revert_live():
     steps.append({"step": "清理 hermes-livestream 副本", "ok": ok, "detail": (o or e).strip()})
     ok, o, e = ssh_ok("sdv %s false; echo done" % CAM_DV, timeout=30)
     steps.append({"step": "关闭 %s" % CAM_DV, "ok": ok, "detail": (o or e).strip()})
+    note_state("live", False)
     return steps
+
+
+# ---------------------------------------------------------------- 摄像头能力全放开
+
+def apply_webcam_full(do_restart=True):
+    """摄像头全能力放开（参考 ZZctines/tesla-infoz-webcam-unlock）。
+
+    对 QtCarServer / libQtCarGUI / libQtCarVAPI 三个库，按符号名把 10 个 VehicleUtils 能力
+    函数入口打成恒真（b001c39090），webcamInteriorOnlyMode 有符号则恒假（b000c39090，取消
+    「仅内舱」）；建 dashcam/photobooth 两个标志文件；bind-mount 并重启三服务。
+    全部幂等、缺符号自动跳过、GUI 上与 A 区守卫重叠的两处不碰。
+    """
+    if not tunnel_up():
+        return {"ok": False, "msg": "SSH 隧道未连通"}
+    steps = []
+
+    ok, o, e = ssh_ok("echo 0 > %s && cat %s" % (XPIN, XPIN), timeout=20)
+    steps.append({"step": "关闭 xpin", "ok": ok, "detail": (o or e).strip()})
+    if not ok:
+        return {"ok": False, "msg": "关闭 xpin 失败：%s" % e, "steps": steps}
+
+    files = [
+        ("QtCarServer", BINPATH, PATCHED, SVC, WEBCAM_SYMS, frozenset(), frozenset()),
+        ("libQtCarGUI", GUI_LIB, GUI_COPY, GUI_SVC, WEBCAM_SYMS + GUI_EXTRA_SYMS,
+         frozenset({"hasMobileDashcamViewer", "mobileDashcamViewerEnabled"}), frozenset()),
+        ("libQtCarVAPI", VAPI_LIB, VAPI_COPY, VAPI_SVC, WEBCAM_SYMS, frozenset(),
+         frozenset({"webcamInteriorOnlyMode"})),
+    ]
+    overall = True
+    for label, orig, copy, svc, syms, skip, falses in files:
+        ex, _, _ = ssh_ok("test -f %s && echo ok" % orig, timeout=20)
+        if "ok" not in (ex or ""):
+            steps.append({"step": "%s：原文件不存在，跳过" % label, "ok": True, "detail": orig})
+            continue
+        ssh_ok("mkdir -p /var/car-menu; if [ ! -f %s ]; then cp -f %s %s && chmod 644 %s; fi; echo ok"
+               % (copy, orig, copy, copy), timeout=180)
+        pr, err = _patch_sym_entries(copy, syms, skip_names=skip, false_names=falses)
+        if pr is None:
+            steps.append({"step": "%s 打补丁" % label, "ok": False, "detail": err})
+            overall = False
+            continue
+        n_ok = sum(1 for x in pr["written"] if x["ok"])
+        n_miss = len([s for s in pr["skipped"] if s["status"].startswith("miss")])
+        guardnames = ",".join(s["name"] for s in pr["skipped"] if s["status"] == "skip(guard)")
+        detail = "定位+写入 %d 处通过" % n_ok
+        if guardnames:
+            detail += "；守卫已覆盖跳过：" + guardnames
+        if n_miss:
+            detail += "；%d 个符号缺失" % n_miss
+        steps.append({"step": "%s 能力函数打补丁" % label, "ok": pr["ok"], "detail": detail})
+        overall = overall and pr["ok"]
+
+        mq, mo, _ = ssh_ok("awk -v t=%s '$2==t{print \"m\"}' /proc/mounts" % orig, timeout=20)
+        if "m" not in (mo or ""):
+            mk, mo2, me = ssh_ok(
+                "mount --bind %s %s && mount -o remount,bind,exec,nosuid,nodev %s 2>/dev/null "
+                "&& awk -v t=%s '$2==t{print \"mounted\"}' /proc/mounts" % (copy, orig, orig, orig),
+                timeout=60)
+            steps.append({"step": "%s bind-mount" % label, "ok": mk and "mounted" in (mo2 or ""),
+                          "detail": (mo2 or me).strip()})
+            overall = overall and mk and ("mounted" in (mo2 or ""))
+        if do_restart:
+            rk, ro, re_ = ssh_ok("sv restart %s 2>/dev/null || sv start %s 2>/dev/null; sleep 3; "
+                                 "sv status %s 2>/dev/null | head -1" % (svc, svc, svc), timeout=90)
+            steps.append({"step": "重启 %s" % svc, "ok": rk, "detail": (ro or re_).strip()})
+
+    ok, o, e = ssh_ok(
+        "mkdir -p /tmp/dashcam; printf '\\n' > %s; printf '\\n' > %s; "
+        "chown tesla:tesla %s %s 2>/dev/null; chmod 770 %s %s; echo created"
+        % (FLAG, FLAG_PHOTO, FLAG, FLAG_PHOTO, FLAG, FLAG_PHOTO), timeout=30)
+    steps.append({"step": "建 dashcam / photobooth 标志文件", "ok": ok and "created" in (o or ""),
+                  "detail": "remote_dashcam_enabled + remote_photobooth_enabled"})
+    ok, o, e = ssh_ok("sdv FEATURE_CamViewerServiceEnabled true; sdv GUI_CamViewerServiceEnabled true; "
+                      "echo sdv_ok", timeout=40)
+    steps.append({"step": "持久开关（sdv）", "ok": ok, "detail": (o or e).strip()[-200:]})
+
+    bad = [s for s in steps if not s["ok"]]
+    if not bad:
+        note_state("webcam_full", True)
+    return {"ok": not bad,
+            "msg": ("摄像头能力已全放开（实时/自拍/拍照/哨兵预览）。手机端仍需 App 侧补丁；"
+                    "实时画面需开哨兵模式 + LSPosed 模块") if not bad
+                   else "有步骤失败：%s" % ", ".join(s["step"] for s in bad),
+            "steps": steps}
+
+
+def revert_webcam_full():
+    """回滚全能力放开：先单独卸 VAPI（revert() 不管它），再走完整回滚。"""
+    steps = []
+    ok, o, e = ssh_ok("sv stop %s 2>/dev/null; sleep 2; echo stopped" % VAPI_SVC, timeout=30)
+    steps.append({"step": "停止 qtcar-vehicle", "ok": ok, "detail": (o or e).strip()})
+    if _is_mounted(VAPI_LIB):
+        uok, udet = _umount_all(VAPI_LIB)
+        steps.append({"step": "卸载 libQtCarVAPI", "ok": uok, "detail": udet})
+    ok, o, e = ssh_ok("rm -f %s; echo cleaned" % VAPI_COPY, timeout=30)
+    steps.append({"step": "清理 libQtCarVAPI 副本", "ok": ok, "detail": (o or e).strip()})
+    rv = revert()
+    steps.extend(rv.get("steps", []))
+    allok = all(s["ok"] for s in steps)
+    if allok:
+        note_state("webcam_full", False)
+    return {"ok": allok, "steps": steps,
+            "msg": "已回滚摄像头全放开" if allok else "回滚有未完成步骤"}
 
 
 def _is_mounted(target):
@@ -807,9 +1028,10 @@ def status():
         "echo \"hlmount=$(awk '$2==\"%s\"{print \"yes\"}' /proc/mounts)\";"
         "echo \"hlrun=$(sv status %s 2>/dev/null | head -1)\";"
         "echo \"camdv=$(lv %s 2>/dev/null || echo NA)\";"
+        "echo \"vapim=$(awk '$2==\"%s\"{print \"yes\"}' /proc/mounts)\";"
         "sdv 2>/dev/null | grep -E 'CamViewerServiceEnabled' || true;"
         "echo '__END__'"
-    ) % (XPIN, BINPATH, PATCHED, BINPATH, FLAG, SVC, HERMES_RUN, HERMES_SVC, CAM_DV)
+    ) % (XPIN, BINPATH, PATCHED, BINPATH, FLAG, SVC, HERMES_RUN, HERMES_SVC, CAM_DV, VAPI_LIB)
 
     ok, o, e = ssh_ok(cmd, timeout=40)
     if not ok or "__BEGIN__" not in o:
@@ -846,6 +1068,10 @@ def status():
     flags["live_cam_dv"] = cam == "true"
     flags["live_ready"] = flags["live_gated_off"] and flags["live_cam_dv"]
 
+    # 摄像头能力全放开：三库副本都挂载（VAPI 只有「能力全放开」才会挂 → 用它当判据）
+    flags["webcam_full_ready"] = (flags.get("bind_mounted") and flags.get("gui_mounted")
+                                  and (d.get("vapim") == "yes"))
+
     missing = []
     if d.get("bin") in (None, "", "0"):
         missing.append("找不到 %s（这台车机可能不是 Ryzen MCU3）" % BINPATH)
@@ -859,36 +1085,19 @@ def status():
 def apply(patches=None, do_restart=True):
     if not tunnel_up():
         return {"ok": False, "msg": "SSH 隧道未连通"}
-    patches = list(patches or DEFAULT_PATCHES)
-
     steps = []
 
-    # 0) 实时画面能力：QtCarServer 的 hasWebcamFeature 恒 true（上报 webcam_supported）
-    #    按符号名动态定位（不写死偏移，换固件也能用）；找不到只是警告，不挡主流程。
-    web = None
-    loc = _gui_locate([("webcam", SYM_BIN_WEBCAM)], path=BINPATH)
-    if loc.get("ok"):
-        w = loc["webcam"]
-        got_ok, got_o, _ = ssh_ok(
-            "od -An -v -tx1 -j %d -N %d %s 2>/dev/null | tr -d ' \\n'"
-            % (w["off"], len(w["old"]) // 2, BINPATH), timeout=30)
-        got = (got_o or "").strip().lower()
-        if got == GUI_ENTRY_NEW:
-            steps.append({"step": "定位 hasWebcamFeature 入口", "ok": True,
-                          "detail": "@0x%X 已是恒 true（跳过）" % w["off"]})
-        elif got == w["old"]:
-            web = {"id": 7, "what": "hasWebcamFeature 入口（实时画面能力上报）",
-                   "offset": w["off"], "old": w["old"], "new": GUI_ENTRY_NEW}
-            patches.append(web)
-            steps.append({"step": "定位 hasWebcamFeature 入口", "ok": True,
-                          "detail": "@0x%X（%s → %s）" % (w["off"], w["old"], GUI_ENTRY_NEW)})
-        else:
-            steps.append({"step": "定位 hasWebcamFeature 入口", "ok": False,
-                          "detail": "字节不符：实得 %s（期望 %s）—— 跳过 webcam 能力补丁"
-                                    % (got, w["old"])})
+    # 0) 按符号名定位 QtCarServer 三处（不再用写死的偏移：偏移随固件变，写死会打错函数，
+    #    而旧「回读校验」只核对写入、不会发现打错位置 → 假绿）。
+    if patches is None:
+        patches, lerr = _locate_qcs_patches()
+        if patches is None:
+            return {"ok": False, "msg": "定位 QtCarServer 补丁点失败：" + lerr, "steps": steps}
+        steps.append({"step": "定位 QtCarServer 三处入口（按符号名）", "ok": True,
+                      "detail": " / ".join("%s@0x%X" % (p["what"], p["offset"]) for p in patches)})
     else:
-        steps.append({"step": "定位 hasWebcamFeature 入口", "ok": True,
-                      "detail": "找不到符号，跳过 webcam 能力补丁：%s" % loc.get("msg", "")})
+        patches = list(patches)
+        steps.append({"step": "使用自定义补丁表", "ok": True, "detail": "%d 处" % len(patches)})
 
     # 1) 关 xpin：bind-mount 覆盖可执行文件会被 xpin 拒（buried_kind="verity"）
     ok, o, e = ssh_ok("echo 0 > %s && cat %s" % (XPIN, XPIN), timeout=20)
@@ -978,6 +1187,8 @@ def apply(patches=None, do_restart=True):
                 "steps": steps, "checks": checks}
 
     bad = [s for s in steps if not s["ok"]]
+    if not bad:
+        note_state("mcu", True)
     return {"ok": not bad,
             "msg": "已启用。请在手机上完全退出 Tesla App 再重开 → 安全页 → 行车记录仪查看器；"
                    "实时画面需开哨兵模式 + 手机端 LSPosed 模块"
@@ -1003,7 +1214,7 @@ def revert():
 
     cmds = [
         ("删除补丁文件", "rm -f %s; echo removed" % PATCHED),
-        ("删除标志文件", "rm -f %s; echo removed" % FLAG),
+        ("删除标志文件", "rm -f %s %s; echo removed" % (FLAG, FLAG_PHOTO)),
         ("恢复 xpin", "echo 1 > %s; cat %s" % (XPIN, XPIN)),
         ("重启用原版", "sv start %s 2>/dev/null || sv restart %s 2>/dev/null; sleep 6; "
                    "sv status %s 2>/dev/null | head -1" % (SVC, SVC, SVC)),
@@ -1014,6 +1225,9 @@ def revert():
         ok, o, e = ssh_ok(c, timeout=60)
         steps.append({"step": name, "ok": ok, "detail": (o or e).strip()[-300:]})
     bad = [s for s in steps if not s["ok"]]
+    if not bad:
+        note_state("mcu", False)
+        note_state("live", False)
     return {"ok": not bad,
             "msg": "已回滚，车机恢复原版 QtCarServer / libQtCarGUI" if not bad
                    else "回滚有未完成步骤：%s" % ", ".join(s["step"] for s in bad),
@@ -1068,6 +1282,8 @@ def main():
     ap.add_argument("--revert", action="store_true")
     ap.add_argument("--live", action="store_true", help="只做实时画面（hermes-livestream + 摄像头 DV）")
     ap.add_argument("--live-revert", action="store_true", help="回滚实时画面")
+    ap.add_argument("--webcam-full", action="store_true", help="摄像头全能力放开（三库，按符号名）")
+    ap.add_argument("--webcam-full-revert", action="store_true", help="回滚摄像头全放开")
     ap.add_argument("--no-restart", action="store_true")
     ap.add_argument("--locate", action="store_true", help="拉取车机二进制并定位偏移")
     ap.add_argument("--bin", help="已在本地的 QtCarServer 路径")
@@ -1083,6 +1299,10 @@ def main():
                      else "实时画面有步骤失败：%s" % ", ".join(s["step"] for s in st if not s["ok"])})
     elif a.live_revert:
         emit({"ok": True, "steps": revert_live(), "msg": "已回滚实时画面"})
+    elif a.webcam_full:
+        emit(apply_webcam_full(do_restart=not a.no_restart))
+    elif a.webcam_full_revert:
+        emit(revert_webcam_full())
     elif a.revert:
         emit(revert())
     elif a.locate:
@@ -1098,7 +1318,7 @@ def main():
             r["local_bin"] = pr["path"]
             emit(r)
     elif a.apply:
-        patches = json.loads(a.patches) if a.patches else DEFAULT_PATCHES
+        patches = json.loads(a.patches) if a.patches else None
         emit(apply(patches, do_restart=not a.no_restart))
     else:
         emit({"ok": False, "msg": "需要 --status / --apply / --revert / --locate 之一"})

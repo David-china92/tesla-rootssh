@@ -2,12 +2,14 @@ using System;
 using System.Diagnostics;
 using System.IO;
 using System.Security.Principal;
+using System.Text;
 
 namespace TeslaRootSSH;
 
 public static class ServiceMgr
 {
     public static Process? Agent, Rev;
+    private static readonly object _logLock = new();
 
     public static bool IsAdmin()
     {
@@ -52,6 +54,7 @@ public static class ServiceMgr
 
     private static Process Launch(string script, string logName)
     {
+        var logPath = Path.Combine(Backend.ScriptsDir, logName);
         var psi = new ProcessStartInfo
         {
             FileName = Backend.PythonExe,
@@ -59,11 +62,39 @@ public static class ServiceMgr
             WorkingDirectory = Backend.ScriptsDir,
             UseShellExecute = false,
             CreateNoWindow = true,
-            RedirectStandardOutput = false,
-            RedirectStandardError = false
+            RedirectStandardOutput = true,
+            RedirectStandardError = true,
+            StandardOutputEncoding = Encoding.UTF8,
+            StandardErrorEncoding = Encoding.UTF8
         };
-        var p = Process.Start(psi)!;
+        psi.EnvironmentVariables["PYTHONUTF8"] = "1";
+        psi.EnvironmentVariables["PYTHONIOENCODING"] = "utf-8";
+        try { File.WriteAllText(logPath, $"=== {DateTime.Now:yyyy-MM-dd HH:mm:ss} start {script} (python={Backend.PythonExe}) ===\r\n"); } catch { }
+        var p = new Process { StartInfo = psi };
+        p.OutputDataReceived += (s, e) => { if (e.Data != null) AppendLog(logPath, e.Data); };
+        p.ErrorDataReceived += (s, e) => { if (e.Data != null) AppendLog(logPath, e.Data); };
+        p.Start();
+        p.BeginOutputReadLine();
+        p.BeginErrorReadLine();
         return p;
+    }
+
+    private static void AppendLog(string path, string line)
+    {
+        try { lock (_logLock) File.AppendAllText(path, line + "\r\n", Encoding.UTF8); } catch { }
+    }
+
+    // 调试概要：本地 IP、三个端口监听状态、python 路径是否存在
+    public static string DiagSummary()
+    {
+        var sb = new StringBuilder();
+        sb.AppendLine($"本地 IP：{LocalIps()}");
+        sb.AppendLine($"HTTP 8000：{(PortUp(8000) ? "监听中 ✓" : "未监听 ✗")}    "
+                      + $"反向 SSH 2222：{(PortUp(2222) ? "监听中 ✓" : "未监听 ✗")}    "
+                      + $"车机隧道 2200：{(PortUp(2200) ? "已连接 ✓" : "未连接 ✗")}");
+        sb.AppendLine($"python：{Backend.PythonExe}  存在={(File.Exists(Backend.PythonExe) ? "是" : "否")}    "
+                      + $"scripts：{Backend.ScriptsDir}");
+        return sb.ToString();
     }
 
     public static void Stop()

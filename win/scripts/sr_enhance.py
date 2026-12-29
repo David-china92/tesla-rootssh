@@ -795,6 +795,12 @@ def apply(do_restart=True, side=2):
         {"id": 2, "expect": cz_sha[:16], "got": hz2[:16], "ok": hz2 == cz_sha},
     ]
     good = bool(kc_ok) and all(x["ok"] for x in checks) and hl2 != ORIG_LIB
+    if good:
+        try:
+            import trs_state
+            trs_state.set_sr(int(side) or 0)
+        except Exception:
+            pass
     return {"ok": good,
             "msg": "已启用 SR 显示增强（车机重启后挂载失效，需回本页重跑）" if good
                    else "挂载后校验不一致，请看明细",
@@ -835,6 +841,12 @@ def revert():
         {"id": 1, "expect": ORIG_LIB[:16], "got": sh1[:16], "ok": sh1 == ORIG_LIB},
         {"id": 2, "expect": ORIG_ZIP[:16], "got": sh2[:16], "ok": sh2 == ORIG_ZIP},
     ]
+    if good:
+        try:
+            import trs_state
+            trs_state.set_sr(0)
+        except Exception:
+            pass
     return {"ok": good,
             "msg": "已回到原版 libApVizGodot + ap_visualization" if good
                    else "已卸载并重启，但文件哈希不是原版（lib %s / zip %s）—— 请手工核对"

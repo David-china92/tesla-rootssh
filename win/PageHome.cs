@@ -117,11 +117,12 @@ internal static class PageHome
         var bSsh = Ui.Btn("只启动 SSH 通道", 130); bSsh.Location = new Point(246, y); Add(bSsh);
         var bRoot = Ui.Btn("进入 Root SSH", 120); bRoot.Location = new Point(386, y); Add(bRoot);
         var bStat = Ui.Btn("检查状态", 96); bStat.Location = new Point(516, y); Add(bStat);
+        var bDbg = Ui.Btn("调试日志", 110); bDbg.Location = new Point(620, y); Add(bDbg);
         y += 40;
         var bStop = Ui.Btn("停止后台服务", 110); bStop.Location = new Point(24, y); Add(bStop);
         var status = Ui.Sub1(StatusText()); status.Location = new Point(150, y + 7); Add(status);
         y += 42;
-        var logLbl = Ui.Sub1("日志"); logLbl.Location = new Point(24, y); Add(logLbl); y += 20;
+        var logLbl = Ui.Sub1("日志（若「车机隧道 2200」一直未连接，点上方「调试日志」看车机有没有来拉 fixip.sh / 有没有反连 2222）"); logLbl.Location = new Point(24, y); Add(logLbl); y += 20;
         var log = new TextBox
         {
             Multiline = true, ReadOnly = true, ScrollBars = ScrollBars.Vertical,
@@ -130,13 +131,15 @@ internal static class PageHome
             Font = new Font("Consolas", 9F), BorderStyle = BorderStyle.FixedSingle
         }; Add(log);
         void Log(string t) => log.AppendText($"[{DateTime.Now:HH:mm:ss}] {t}\r\n");
+        void LogDiag() { foreach (var ln in ServiceMgr.DiagSummary().Split('\n')) { var s = ln.TrimEnd('\r'); if (s.Trim().Length > 0) Log(s); } }
         y += 216;
         var usage = Ui.Sub1("用法：插好专用 U 盘 → 点「一键制作」→ 把 U 盘插到车机等 3~5 秒再拔掉 → 通道连通后自动读取配置。电脑和车机必须在同一个可互通的 Wi-Fi；换 Wi-Fi 后要重新制作一次 U 盘。");
         usage.Location = new Point(20, y); usage.MaximumSize = new Size(1040, 0); Add(usage);
 
         void RefreshStatus() { status.Text = StatusText(); }
-        bStat.Click += (s, e) => { RefreshStatus(); Log("状态：" + status.Text); };
-        bSsh.Click += (s, e) => { ServiceMgr.Start(out var m); Log(m); RefreshStatus(); };
+        bStat.Click += (s, e) => { RefreshStatus(); Log("状态：" + status.Text); LogDiag(); };
+        bDbg.Click += (s, e) => DebugLog.Show(bDbg.FindForm()!);
+        bSsh.Click += (s, e) => { ServiceMgr.Start(out var m); Log(m); LogDiag(); RefreshStatus(); };
         bStop.Click += (s, e) => { ServiceMgr.Stop(); Log("已停止后台服务"); RefreshStatus(); };
         bMake.Click += (s, e) =>
         {
@@ -145,7 +148,7 @@ internal static class PageHome
             if (!ServiceMgr.IsAdmin()) { Log("⚠️ 写盘需要管理员权限：请关闭程序，右键「以管理员身份运行」后再试。"); MessageBox.Show("写 U 盘需要管理员权限，请右键「以管理员身份运行」本程序。", "Tesla Root SSH"); return; }
             var ip = (nic.SelectedIndex >= 0 && nic.SelectedIndex < nics.Count) ? nics[nic.SelectedIndex].ip : "";
             if (ip == "") { Log("⚠️ 未探测到电脑 IP"); return; }
-            ServiceMgr.Start(out var sm); Log(sm);
+            ServiceMgr.Start(out var sm); Log(sm); LogDiag();
             Log($"正在写 PhysicalDrive{d.Index}（LBA {d.Lba}），只写末 512 字节…");
             try
             {

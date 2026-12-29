@@ -56,6 +56,15 @@ def emit(o):
     print(json.dumps(o, ensure_ascii=False))
 
 
+def _note_group(gid, on):
+    """记录已启用的组，供车机重启后 restore.py 一键重放（失败不挡主流程）。"""
+    try:
+        import trs_state
+        trs_state.group(gid, on)
+    except Exception:
+        pass
+
+
 def tunnel_up():
     return mcu_mod.tunnel_up()
 
@@ -278,6 +287,7 @@ def apply_lib(gid):
                           "sv status %s 2>/dev/null | head -1" % (svc, svc, svc), timeout=90)
         steps.append({"step": "重启 %s" % svc, "ok": ok, "detail": (o or e).strip()})
 
+    _note_group(gid, True)
     return {"ok": True,
             "msg": "已启用「%s」。车机重启后挂载失效，需回本页重跑。" % TITLES[gid],
             "steps": steps, "checks": checks}
@@ -336,6 +346,7 @@ def revert_lib(gid):
                           % (svc, svc), timeout=90)
         steps.append({"step": "重启 %s" % svc, "ok": ok, "detail": (o or e).strip()})
 
+    _note_group(gid, False)
     return {"ok": True, "msg": "已回滚「%s」" % TITLES[gid], "steps": steps}
 
 
@@ -389,6 +400,8 @@ def apply_noelon():
 
     st = status(["noelon"])
     good = bool(st.get("ok")) and st["groups"]["noelon"]["state"] == "on"
+    if good:
+        _note_group("noelon", True)
     return {"ok": good,
             "msg": "已禁用 17 个后台服务并封堵 odin 远程执行面" if good
                    else "部分步骤未完成，请看明细",
@@ -407,6 +420,7 @@ def revert_noelon():
     ok, o, e = ssh_ok("; ".join(cmds) + "; sv restart odin-engine 2>/dev/null; echo done",
                       timeout=120)
     steps.append({"step": "恢复 odin 三个脚本", "ok": ok, "detail": (o or e).strip()[-80:]})
+    _note_group("noelon", False)
     return {"ok": True, "msg": "已恢复后台服务与 odin 脚本", "steps": steps}
 
 
