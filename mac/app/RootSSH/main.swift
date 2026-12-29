@@ -354,13 +354,15 @@ extension Backend {
         let wrapped = inner + "; echo __EXIT=$?"
         let osa = "do shell script \(Backend.osaq(wrapped)) with administrator privileges"
         let (rc, o) = Backend.run("osascript -e \(Backend.q(osa))")
-        if o.contains("-128") { usbMsg = "已取消写入。"; return }
         let res = Backend.parseRunResult(o)
-        if rc != 0 || res.markerCount != 1 || res.exitCode == nil || res.json == nil {
-            let why = res.markerCount != 1 ? "缺少唯一退出码标记（marker=\(res.markerCount)）"
-                : (res.json == nil ? "未收到完整 JSON" : "外层 osascript 失败（rc=\(rc)）")
-            usbMsg = "❌ 制作结果未知：\(why)（内部退出码 \(res.exitCode.map(String.init) ?? "未知")）\n"
-                + String(res.raw.suffix(300))
+        // 只在完全没有 JSON/退出码标记时才把 -128 视为用户取消，避免搜索 JSON 文本
+        if res.markerCount == 0 && res.json == nil && o.contains("-128") {
+            usbMsg = "已取消写入。"; return
+        }
+        if res.markerCount != 1 || res.exitCode == nil || res.json == nil {
+            let why = res.markerCount != 1 ? "缺少唯一退出码标记（marker=\(res.markerCount)，外层 rc=\(rc)）"
+                : (res.json == nil ? "未收到完整 JSON（外层 rc=\(rc)）" : "退出码缺失")
+            usbMsg = "❌ 制作结果未知：\(why)\n" + String(res.raw.suffix(300))
             return
         }
         let code = res.exitCode!
@@ -369,17 +371,25 @@ extension Backend {
             usbMsg = "❌ 已取消写入：设备身份/几何与确认时不一致，已清空选盘。\n\(res.msg)"
             return
         }
-        guard let okV = Backend.jsonBool(res.json, "ok"),
-              let ws = Backend.jsonString(res.json, "write_state"),
+        guard let okV = Backend.jsonBool(res.json, "ok") else {
+            usbMsg = "❌ 制作结果未知：JSON 缺少严格布尔类型 ok 字段\n" + res.msg
+            return
+        }
+        if !okV {
+            // 明确失败：直接展示 Python/原生命令返回的失败原因
+            let reason = res.msg.isEmpty ? String(res.raw.suffix(300)) : res.msg
+            usbMsg = "❌ 制作失败（退出码 \(code)）：\n" + reason
+            return
+        }
+        guard let ws = Backend.jsonString(res.json, "write_state"),
               let vs = Backend.jsonString(res.json, "verify_state") else {
-            usbMsg = "❌ 制作结果未知：JSON 缺少严格类型的 ok/write_state/verify_state 字段\n" + res.msg
+            usbMsg = "❌ 制作结果未知：成功 JSON 缺少严格字符串 write_state/verify_state\n" + res.msg
             return
         }
         if rc == 0 && code == 0 && okV && ResultParser.isSuccessState(ws, vs) {
             usbMsg = "✅ 制作成功：插到车机 USB 口，等 3~5 秒再拔掉。\n" + res.msg
         } else {
-            let reason = res.msg.isEmpty ? String(res.raw.suffix(300)) : res.msg
-            usbMsg = "❌ 制作失败（退出码 \(code)）：\n" + reason
+            usbMsg = "❌ 制作结果异常（退出码 \(code)，外层 rc=\(rc)）：写入=\(ws)，验证=\(vs)\n" + res.msg
         }
     }
 
@@ -416,13 +426,14 @@ extension Backend {
         let wrapped = script + "; echo __EXIT=$?"
         let osa = "do shell script \(Backend.osaq(wrapped)) with administrator privileges"
         let (rc, o) = Backend.run("osascript -e \(Backend.q(osa))")
-        if o.contains("-128") { usbMsg = "已取消恢复。"; return }
         let res = Backend.parseRunResult(o)
-        if rc != 0 || res.markerCount != 1 || res.exitCode == nil || res.json == nil {
-            let why = res.markerCount != 1 ? "缺少唯一退出码标记（marker=\(res.markerCount)）"
-                : (res.json == nil ? "未收到完整 JSON" : "外层 osascript 失败（rc=\(rc)）")
-            usbMsg = "❌ 恢复结果未知：\(why)（内部退出码 \(res.exitCode.map(String.init) ?? "未知")）\n"
-                + String(res.raw.suffix(300))
+        if res.markerCount == 0 && res.json == nil && o.contains("-128") {
+            usbMsg = "已取消恢复。"; return
+        }
+        if res.markerCount != 1 || res.exitCode == nil || res.json == nil {
+            let why = res.markerCount != 1 ? "缺少唯一退出码标记（marker=\(res.markerCount)，外层 rc=\(rc)）"
+                : (res.json == nil ? "未收到完整 JSON（外层 rc=\(rc)）" : "退出码缺失")
+            usbMsg = "❌ 恢复结果未知：\(why)\n" + String(res.raw.suffix(300))
             return
         }
         let code = res.exitCode!
@@ -431,17 +442,25 @@ extension Backend {
             usbMsg = "❌ 已取消恢复：设备身份/几何与确认时不一致，已清空选盘。\n\(res.msg)"
             return
         }
-        guard let okV = Backend.jsonBool(res.json, "ok"),
-              let ws = Backend.jsonString(res.json, "write_state"),
+        guard let okV = Backend.jsonBool(res.json, "ok") else {
+            usbMsg = "❌ 恢复结果未知：JSON 缺少严格布尔类型 ok 字段\n" + res.msg
+            return
+        }
+        if !okV {
+            // 明确失败（找不到备份/旧版拒绝/布局不符等）直接展示原因
+            let reason = res.msg.isEmpty ? String(res.raw.suffix(300)) : res.msg
+            usbMsg = "❌ 恢复失败（退出码 \(code)）：\n" + reason
+            return
+        }
+        guard let ws = Backend.jsonString(res.json, "write_state"),
               let vs = Backend.jsonString(res.json, "verify_state") else {
-            usbMsg = "❌ 恢复结果未知：JSON 缺少严格类型的 ok/write_state/verify_state 字段\n" + res.msg
+            usbMsg = "❌ 恢复结果未知：成功 JSON 缺少严格字符串 write_state/verify_state\n" + res.msg
             return
         }
         if rc == 0 && code == 0 && okV && ResultParser.isSuccessState(ws, vs) {
             usbMsg = "✅ 恢复成功：" + res.msg
         } else {
-            let reason = res.msg.isEmpty ? String(res.raw.suffix(300)) : res.msg
-            usbMsg = "❌ 恢复失败（退出码 \(code)）：\n" + reason
+            usbMsg = "❌ 恢复结果异常（退出码 \(code)，外层 rc=\(rc)）：写入=\(ws)，验证=\(vs)\n" + res.msg
         }
     }
 

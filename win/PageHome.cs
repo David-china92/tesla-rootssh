@@ -183,10 +183,18 @@ internal static class PageHome
                 MessageBox.Show(verr, "Tesla Root SSH", MessageBoxButtons.OK, MessageBoxIcon.Warning);
                 return;
             }
-            UsbDisk.TryCheckIdle(target.Index, out bool idle, out string idleReason);
-            string idleText = idle
+            if (!UsbDisk.CheckPreflight(target.Index, out var preState, out string preReason)
+                || preState == PreflightState.Forbidden)
+            {
+                string why = preState == PreflightState.Forbidden ? preReason : "无法完成目标预检：" + preReason;
+                Log("⚠️ " + why);
+                MessageBox.Show(why + "\n\n已阻止写入（未修改原盘）。", "Tesla Root SSH",
+                                MessageBoxButtons.OK, MessageBoxIcon.Warning);
+                return;
+            }
+            string idleText = preState == PreflightState.Idle
                 ? "目标扇区：位于所有分区/分区表元数据之外且当前为空（可证明空闲）。"
-                : $"目标扇区：无法证明空闲（{idleReason}），继续可能覆盖文件内容或分区元数据。";
+                : $"目标扇区：有效布局但无法证明空闲（{preReason}），继续可能覆盖文件内容或分区元数据。";
             var confirm = MessageBox.Show(
                 $"将向 PhysicalDrive{target.Index}（{target.Model}，{target.DiskLength / 1e9:F1} GB，LBA {target.Lba}，逻辑块 {target.BytesPerSector} 字节，块内偏移 {target.InSector} 字节）写入触发载荷。\n\n{idleText}\n\n仅支持带可靠序列号强介质标识的专用空盘（弱身份盘不在列表/会清空选择）。本工具不保证保留盘上原有文件；请仅使用专用空盘或已完整备份的盘。\n确认继续写入？",
                 "确认写入专用 U 盘", MessageBoxButtons.YesNo, MessageBoxIcon.Warning, MessageBoxDefaultButton.Button2);
@@ -215,8 +223,15 @@ internal static class PageHome
             var d = SelDisk(); if (d == null) { Log("先选 U 盘"); return; }
             if (!ServiceMgr.IsAdmin()) { Log("⚠️ 检查扇区需管理员权限"); return; }
             var r = UsbDisk.Inspect(d.Index);
-            Log($"扇区检查：{r.Msg}（LBA {r.Lba}，逻辑块 {r.BytesPerSector} 字节，块内偏移 {r.InSector} 字节）");
-            if (r.Sector != null) Log("  前 64 字节：" + BitConverter.ToString(r.Sector, 0, 64).Replace("-", " "));
+            if (!r.Ok)
+            {
+                Log("扇区检查失败：" + r.Msg + "（几何/扇区未知，不显示数值）");
+            }
+            else
+            {
+                Log($"扇区检查：{r.Msg}（LBA {r.Lba}，逻辑块 {r.BytesPerSector} 字节，块内偏移 {r.InSector} 字节）");
+                if (r.Sector != null) Log("  前 64 字节：" + BitConverter.ToString(r.Sector, 0, 64).Replace("-", " "));
+            }
         };
         bRes.Click += (s, e) =>
         {
@@ -230,7 +245,7 @@ internal static class PageHome
                 return;
             }
             var confirm = MessageBox.Show(
-                $"将把备份的原扇区写回 PhysicalDrive{target.Index}（{target.Model}，{target.DiskLength / 1e9:F1} GB，LBA {target.Lba}，块内偏移 {target.InSector} 字节）。\n\n只接受可靠序列号强身份且与当前盘序列号匹配的 v3 原始扇区备份（旧版 v2、残缺、快照、身份不足/不符一律拒绝）；恢复前内存还原目标片段核对写前布局并严格比对已验证写后记录链摘要，只替换目标区并整块回读验证；已是原文直接返回不写。\n\n恢复写入仍可能覆盖该盘当前内容，请确认这是要恢复的专用盘。\n确认继续恢复？",
+                $"将把备份的原扇区写回 PhysicalDrive{target.Index}（{target.Model}，{target.DiskLength / 1e9:F1} GB，LBA {target.Lba}，块内偏移 {target.InSector} 字节）。\n\n只接受可靠序列号强身份且与当前盘序列号匹配的 v4 原始扇区备份（旧版 v2/v3、预备未确认、残缺、快照、断链、身份不足/不符一律拒绝）；恢复前内存还原目标片段核对写前布局并严格比对已验证写后记录链摘要，只替换目标区并整块回读验证；已是原文直接返回不写。\n\n恢复写入仍可能覆盖该盘当前内容，请确认这是要恢复的专用盘。\n确认继续恢复？",
                 "确认恢复 U 盘原扇区", MessageBoxButtons.YesNo, MessageBoxIcon.Warning, MessageBoxDefaultButton.Button2);
             if (confirm != DialogResult.Yes) { Log("已取消恢复。"); return; }
             SetBusy(true);
@@ -243,7 +258,13 @@ internal static class PageHome
                     ClearSelection();
                     Log("⚠️ 设备身份/几何与确认时不一致，已清空选盘。");
                 }
-                else if (r.Ok) MessageBox.Show("恢复成功：已写回原扇区并完整回读校验一致。", "Tesla Root SSH");
+                else if (r.Ok)
+                {
+                    string okMsg = r.WriteState.StartsWith("未执行（已是原文）")
+                        ? "恢复成功：盘面已是备份原文，无需写入，整块回读校验一致。"
+                        : "恢复成功：已写回原扇区并完整回读校验一致。";
+                    MessageBox.Show(okMsg, "Tesla Root SSH");
+                }
                 UpdDisk();
             }
             catch (Exception ex)

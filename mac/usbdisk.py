@@ -25,7 +25,7 @@
 真实设备只接受整盘设备名（/dev/rdiskN 或 /dev/diskN），分区名一律拒绝。
 """
 
-import argparse, datetime, glob, hashlib, json, os, secrets, struct, sys, tempfile, time
+import argparse, datetime, glob, hashlib, json, os, re, secrets, struct, sys, tempfile, time, zlib
 
 SIG = b"Intel Raid ISM Cfg Sig. "
 assert len(SIG) == 24
@@ -353,6 +353,8 @@ def media_identity(info: dict) -> str:
     没有 UUID 时回落到型号+容量+块长（id_source=attributes，身份不足，禁止操作）。
     缺少型号/UUID/容量返回空串（身份不明）。"""
     uuid = str(info.get('uuid') or '').strip()
+    if not is_valid_uuid(uuid):
+        uuid = ''
     name = str(info.get('media_name') or '').strip()
     total = int(info.get('total_bytes') or 0)
     bps = int(info.get('bps') or 0)
@@ -362,9 +364,27 @@ def media_identity(info: dict) -> str:
     return hashlib.sha256(canon.encode('utf-8')).hexdigest()
 
 
+_UUID_RE = re.compile(r'^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$')
+_PLACEHOLDER_IDS = {'none', 'unknown', 'n/a', 'na', 'null', 'nil', 'default',
+                    'not set', 'notset', '00000000', 'ffffffff'}
+
+
+def is_valid_uuid(u) -> bool:
+    """严格 UUID 格式，并拒绝全零/全 F 等占位值。"""
+    if not isinstance(u, str):
+        return False
+    t = u.strip()
+    if not _UUID_RE.match(t):
+        return False
+    digits = t.replace('-', '').lower()
+    if set(digits) <= {'0'} or set(digits) <= {'f'}:
+        return False
+    return True
+
+
 def identity_strength(info: dict) -> str:
     """uuid = 唯一标识充分；attributes = 仅型号+容量+块长，身份不足；空串 = 身份不明。"""
-    if str(info.get('uuid') or '').strip():
+    if is_valid_uuid(str(info.get('uuid') or '').strip()):
         return 'uuid'
     if str(info.get('media_name') or '').strip():
         return 'attributes'
@@ -387,7 +407,7 @@ def disk_info(dev: str) -> dict:
         if v is not None:
             t = str(v).strip()
             if t:
-                uuid = t
+                uuid = t if is_valid_uuid(t) else ''
                 break
     info = dict(
         node='/dev/' + base,
@@ -430,8 +450,22 @@ def eligible_reason(info: dict) -> str:
     return ''
 
 
+def _external_physical_nodes():
+    """枚举外接物理盘节点用于唯一性核对；命令失败返回 None（未知）。"""
+    r = _sp.run(['diskutil', 'list', 'external', 'physical'], capture_output=True, text=True)
+    if r.returncode != 0:
+        return None
+    nodes = []
+    for line in (r.stdout or '').splitlines():
+        if '/dev/disk' in line:
+            tok = line[line.index('/dev/disk'):].split()[0]
+            if tok not in nodes:
+                nodes.append(tok)
+    return nodes
+
+
 def validate_target(dev: str, info: dict = None) -> dict:
-    """写入与恢复共用的目标复核：拒绝内置/系统盘、分区设备、只读/未知、弱身份、异常介质。"""
+    """写入与恢复共用的目标复核：拒绝内置/系统盘、分区设备、只读/未知、弱身份、占位/重复标识、异常介质。"""
     info = info or disk_info(dev)
     if info.get('internal') or info.get('os_internal'):
         raise IOError('拒绝操作内置/系统盘：%s。请选择外接 U 盘。' % info.get('node'))
@@ -454,6 +488,23 @@ def validate_target(dev: str, info: dict = None) -> dict:
     if info.get('writable_media') is not True:
         raise IOError('无法确认该盘可写（diskutil 未返回 WritableMedia=True），已拒绝操作：%s'
                       % info.get('node'))
+    # 确认物理介质标识唯一：不能枚举或无法确认其它外接盘时停止操作
+    peers = _external_physical_nodes()
+    if peers is None:
+        raise IOError('无法枚举外接物理盘以确认介质标识唯一性，已拒绝操作：%s' % info.get('node'))
+    cur_id = info.get('media_id') or media_identity(info)
+    for peer in peers:
+        if peer == info.get('node'):
+            continue
+        try:
+            p = disk_info(peer)
+            p_id = p.get('media_id') or media_identity(p)
+        except Exception as e:
+            raise IOError('无法读取其它外接盘 %s 的介质标识，无法确认唯一性，已拒绝操作（%s）'
+                          % (peer, e))
+        if p_id and p_id == cur_id:
+            raise IOError('检测到多个外接物理盘使用相同介质标识（%s 与 %s，可能克隆卷或同读卡器换卡），'
+                          '无法区分物理介质，已拒绝操作' % (info.get('node'), peer))
     return info
 
 
@@ -502,12 +553,14 @@ def _payload_offset(total_bytes: int, bps: int):
     return sector_off, off - sector_off, sector_off // bps
 
 
-# ─────────────────── 备份格式 v3 / 记录链 / 严格字段校验 ───────────────────
+# ─────────────────── 备份格式 v4 / 记录链 / 严格字段校验 ───────────────────
 LOCK_DIR = '/tmp/tesla-rootssh-locks'
-BACKUP_MAGIC = b"TRSBAK3\n"
+BACKUP_MAGIC = b"TRSBAK4\n"
 BACKUP_MAGIC_V2 = b"TRSBAK2\n"
-BACKUP_FORMAT = "trs-bak-3"
+BACKUP_MAGIC_V3 = b"TRSBAK3\n"
+BACKUP_FORMAT = "trs-bak-4"
 BACKUP_FORMAT_V2 = "trs-bak-2"
+BACKUP_FORMAT_V3 = "trs-bak-3"
 _HEX32 = set('0123456789abcdef')
 _HEX64 = _HEX32
 
@@ -558,16 +611,19 @@ def _validate_created(created, epoch):
 
 
 def _validate_header_types(header) -> dict:
-    """严格校验 v3 备份头字段类型、值域与记录链字段；任何异常抛 ValueError。"""
+    """严格校验 v4 备份头字段类型、值域、状态与记录链字段；任何异常抛 ValueError。"""
     if not isinstance(header, dict):
         raise ValueError('备份文件头格式错误')
     if header.get('format') == BACKUP_FORMAT_V2:
-        raise ValueError('旧版备份格式 trs-bak-2（上一版本生成）与当前 trs-bak-3 不兼容：'
-                         '缺少记录链与严格时间字段，已拒绝；请重新制作备份')
+        raise ValueError('旧版备份格式 trs-bak-2（更早版本生成）与当前 trs-bak-4 不兼容：'
+                         '缺少记录链/状态字段，已拒绝；请重新制作备份')
+    if header.get('format') == BACKUP_FORMAT_V3:
+        raise ValueError('旧版备份格式 trs-bak-3（上一版本生成，缺少状态/CRC 校验）与当前 trs-bak-4 不兼容，'
+                         '已拒绝；请重新制作备份')
     str_fields = ('format', 'kind', 'media_id', 'media_name', 'id_source',
                   'created', 'sha256', 'device', 'layout_sha256',
                   'post_sha256', 'payload_sha256', 'record_id', 'chain_id',
-                  'prev_record_id', 'prev_sha256')
+                  'prev_record_id', 'prev_sha256', 'status')
     for k in str_fields:
         if k not in header or not isinstance(header[k], str):
             raise ValueError('备份文件头字段 %s 缺失或类型错误' % k)
@@ -598,6 +654,11 @@ def _validate_header_types(header) -> dict:
         raise ValueError('备份前序记录字段不完整')
     if header['kind'] == 'original' and header['prev_record_id'] != '':
         raise ValueError('原始备份不应带前序记录')
+    if header['status'] not in ('prepared', 'confirmed'):
+        raise ValueError('备份状态字段无效：%r（需 prepared/confirmed）' % (header['status'],))
+    if header['kind'] == 'snapshot' and header['prev_record_id'] != '':
+        if header['sha256'] != header['prev_sha256']:
+            raise ValueError('快照前序校验值与实际原块 sha256 不一致（断链）')
     _validate_created(header['created'], header['created_epoch'])
     if header['total_bytes'] <= 0:
         raise ValueError('备份容量字段无效')
@@ -616,7 +677,8 @@ def _validate_header_types(header) -> dict:
 def build_backup_bytes(kind, data, info, lba, in_sector, sector_offset, device,
                        layout_sha256, post_sha256, payload_sha256,
                        chain_id=None, prev_record_id='', prev_sha256='',
-                       record_id=None, created=None, created_epoch=None):
+                       record_id=None, created=None, created_epoch=None,
+                       status='prepared'):
     if kind not in ('original', 'snapshot'):
         raise ValueError('未知的备份类型：%r' % (kind,))
     media_id = info.get('media_id') or media_identity(info)
@@ -654,6 +716,7 @@ def build_backup_bytes(kind, data, info, lba, in_sector, sector_offset, device,
         'chain_id': str(chain_id),
         'prev_record_id': str(prev_record_id),
         'prev_sha256': str(prev_sha256),
+        'status': str(status),
     }
     _validate_header_types(header)
     return (BACKUP_MAGIC
@@ -661,16 +724,28 @@ def build_backup_bytes(kind, data, info, lba, in_sector, sector_offset, device,
             + b'\n' + data)
 
 
+def serialize_backup(header: dict, data: bytes) -> bytes:
+    _validate_header_types(header)
+    if len(data) != header['data_len'] or _sha256_hex(data) != header['sha256']:
+        raise ValueError('备份数据与头不一致')
+    return (BACKUP_MAGIC
+            + json.dumps(header, ensure_ascii=False, sort_keys=True).encode('utf-8')
+            + b'\n' + bytes(data))
+
+
 def parse_backup(raw: bytes):
-    """严格解析 v3 备份；旧版 v2 明确拒绝并说明版本差异。"""
+    """严格解析 v4 备份；旧版 v2/v3 明确拒绝并说明版本差异。"""
     if not isinstance(raw, (bytes, bytearray)):
         raise ValueError('备份内容类型错误')
     raw = bytes(raw)
     if raw.startswith(BACKUP_MAGIC_V2):
-        raise ValueError('旧版备份格式 TRSBAK2 / trs-bak-2（上一版本生成）与当前 TRSBAK3 / '
-                         'trs-bak-3 不兼容：缺少记录链与严格时间字段，已拒绝；请重新制作备份')
+        raise ValueError('旧版备份格式 TRSBAK2 / trs-bak-2（更早版本生成）与当前 TRSBAK4 / '
+                         'trs-bak-4 不兼容，已拒绝；请重新制作备份')
+    if raw.startswith(BACKUP_MAGIC_V3):
+        raise ValueError('旧版备份格式 TRSBAK3 / trs-bak-3（上一版本生成，缺少状态/CRC 校验）与当前 '
+                         'TRSBAK4 / trs-bak-4 不兼容，已拒绝；请重新制作备份')
     if not raw.startswith(BACKUP_MAGIC):
-        raise ValueError('未识别的备份格式（缺少 TRSBAK3 头，可能是更旧版本或残缺文件）')
+        raise ValueError('未识别的备份格式（缺少 TRSBAK4 头，可能是更旧版本或残缺文件）')
     rest = raw[len(BACKUP_MAGIC):]
     nl = rest.find(b'\n')
     if nl <= 0:
@@ -719,6 +794,9 @@ def validate_backup_for_disk(header, data, info, lba, in_sector, sector_offset,
         raise ValueError('当前盘介质标识不足（缺少 UUID，仅型号+容量+块长相同），'
                          '无法唯一确认属于当前盘，拒绝恢复')
     data = _validate_backup_record(header, data)
+    if header.get('status') != 'confirmed':
+        raise ValueError('备份状态为 %r（预备/未回读确认的记录），拒绝恢复'
+                         % (header.get('status'),))
     if header.get('id_source') != 'uuid':
         raise ValueError('备份介质标识不足（缺少 UUID），拒绝恢复')
     if not header.get('media_id'):
@@ -798,11 +876,31 @@ def _scan_backup_files():
     return sorted(glob.glob(os.path.join(root, '*.bak'))) if os.path.isdir(root) else []
 
 
-def find_prev_record(info, lba, in_sector, sector_offset, layout_sha, orig_hash):
-    """查找与当前盘面（sha256=orig_hash）对应的已验证写入记录，返回最新一条 header 或 None。"""
+def _non_target_equal(a: bytes, b: bytes, in_sector: int) -> bool:
+    if len(a) != len(b):
+        return False
+    return (a[:in_sector] == b[:in_sector]
+            and a[in_sector + 512:] == b[in_sector + 512:])
+
+
+def _record_post_consistent(header, orig_block: bytes, data: bytes) -> bool:
+    """确认当前盘面块正是该记录的预期写后块：整块摘要、目标载荷摘要与邻区均一致。"""
+    in_sector = header['in_sector']
+    if len(orig_block) != header['bps']:
+        return False
+    if _sha256_hex(orig_block) != header['post_sha256']:
+        return False
+    if _sha256_hex(orig_block[in_sector:in_sector + 512]) != header['payload_sha256']:
+        return False
+    return _non_target_equal(bytes(orig_block), data, in_sector)
+
+
+def find_prev_record(info, lba, in_sector, sector_offset, layout_sha, orig_block):
+    """查找与当前盘面块对应的已确认（confirmed）写入记录，并核验链连续性/邻区/目标摘要。"""
     cur_id = info.get('media_id') or media_identity(info)
     if not cur_id:
         return None
+    orig_hash = _sha256_hex(orig_block)
     best = None
     for path in _scan_backup_files():
         try:
@@ -810,6 +908,8 @@ def find_prev_record(info, lba, in_sector, sector_offset, layout_sha, orig_hash)
                 raw = f.read()
             header, data = parse_backup(raw)
             _validate_backup_record(header, data)
+            if header['status'] != 'confirmed':
+                continue
             if header['media_id'] != cur_id:
                 continue
             if (header['total_bytes'] != int(info['total_bytes'])
@@ -819,6 +919,8 @@ def find_prev_record(info, lba, in_sector, sector_offset, layout_sha, orig_hash)
                     or header['layout_sha256'] != layout_sha):
                 continue
             if header['post_sha256'] != orig_hash:
+                continue
+            if not _record_post_consistent(header, orig_block, data):
                 continue
             if best is None or (header['created_epoch'], header['record_id']) > (
                     best['created_epoch'], best['record_id']):
@@ -831,11 +933,11 @@ def find_prev_record(info, lba, in_sector, sector_offset, layout_sha, orig_hash)
 def save_backup(kind, data, info, lba, in_sector, sector_offset, device,
                 layout_sha256, post_sha256, payload_sha256,
                 chain_id=None, prev_record_id='', prev_sha256=''):
-    """把 v3 备份持久化并完整回读校验；独占临时文件、发布禁止覆盖、只清理本次文件。"""
+    """把 v4 预备（prepared）备份持久化并完整回读校验；确认记录由 confirm_backup 落定。"""
     raw = build_backup_bytes(kind, data, info, lba, in_sector, sector_offset, device,
                              layout_sha256, post_sha256, payload_sha256,
                              chain_id=chain_id, prev_record_id=prev_record_id,
-                             prev_sha256=prev_sha256)
+                             prev_sha256=prev_sha256, status='prepared')
     root = backup_root()
     tag = os.path.basename(info['node'])
     base = '%s_LBA%d_%s' % (tag, lba, time.strftime('%Y%m%d_%H%M%S'))
@@ -853,7 +955,7 @@ def save_backup(kind, data, info, lba, in_sector, sector_offset, device,
         if back != raw:
             raise IOError('备份文件回读内容不一致')
         header, bdata = parse_backup(back)
-        if bdata != bytes(data) or header.get('kind') != kind:
+        if bdata != bytes(data) or header.get('kind') != kind or header.get('status') != 'prepared':
             raise IOError('备份文件回读校验不一致')
         n = 0
         while True:
@@ -889,9 +991,43 @@ def save_backup(kind, data, info, lba, in_sector, sector_offset, device,
         raise IOError('备份原扇区失败，已中止写入（未修改原盘）：%s' % e)
 
 
+def confirm_backup(path: str, header: dict, data: bytes):
+    """把预备记录原子更新为 confirmed（已回读确认），回读校验；失败抛 IOError。"""
+    h2 = dict(header)
+    h2['status'] = 'confirmed'
+    raw = serialize_backup(h2, bytes(data))
+    root = os.path.dirname(path)
+    tmp = None
+    try:
+        fd, tmp = tempfile.mkstemp(dir=root, prefix='.confirm.', suffix='.tmp')
+        with os.fdopen(fd, 'wb') as f:
+            f.write(raw)
+            f.flush()
+            os.fsync(f.fileno())
+        with open(tmp, 'rb') as f:
+            back = f.read()
+        if back != raw:
+            raise IOError('确认记录回读不一致')
+        os.replace(tmp, path)
+        tmp = None
+        with open(path, 'rb') as f:
+            back2 = f.read()
+        h3, d3 = parse_backup(back2)
+        if h3.get('status') != 'confirmed' or d3 != bytes(data) or back2 != raw:
+            raise IOError('确认记录落盘校验不一致')
+        return h3
+    except Exception as e:
+        if tmp and os.path.exists(tmp):
+            try:
+                os.remove(tmp)
+            except Exception:
+                pass
+        raise IOError('备份记录确认失败：%s' % e)
+
+
 def find_backup_for_disk(dev, info=None):
-    """按介质标识/容量/块长/位置匹配当前盘的原始备份；严格强身份、逐文件隔离，
-    按已校验的 created_epoch 选最新（不再按字符串字典序）。"""
+    """按介质标识/容量/块长/位置/布局/当前盘面摘要匹配已确认原件；
+    多个不同原件均符合当前盘面时停止自动选择；逐文件隔离坏头。"""
     info = info or disk_info(dev)
     bps = int(info['bps'] or 512)
     sector_off, in_sector, lba = _payload_offset(int(info['total_bytes']), bps)
@@ -904,8 +1040,22 @@ def find_backup_for_disk(dev, info=None):
     if (info.get('id_source') or identity_strength(info)) != 'uuid':
         raise ValueError('当前盘介质标识不足（缺少 UUID，仅型号+容量+块长相同），'
                          '无法唯一确认属于当前盘，拒绝恢复')
-    saw_legacy = saw_snapshot = saw_mismatch = saw_corrupt = False
-    candidates = []
+    fcur, errs = _open_disk_read(info)
+    if fcur is None:
+        raise ValueError('无法读取当前盘面核对备份：%s' % '；'.join(errs))
+    try:
+        with fcur:
+            fcur.seek(sector_off)
+            cur = fcur.read(bps)
+        if len(cur) != bps:
+            raise ValueError('读取当前目标块失败（%d/%d 字节）' % (len(cur), bps))
+    except ValueError:
+        raise
+    except Exception as e:
+        raise ValueError('读取当前盘面失败：%s' % e)
+    saw_legacy = saw_snapshot = saw_mismatch = saw_corrupt = saw_prepared = False
+    saw_layout = saw_post = False
+    matched = []
     for path in files:
         try:
             with open(path, 'rb') as f:
@@ -923,36 +1073,61 @@ def find_backup_for_disk(dev, info=None):
                 saw_corrupt = True
             continue
         try:
+            if header.get('status') != 'confirmed':
+                saw_prepared = True
+                continue
             if header.get('kind') == 'snapshot':
                 if (header.get('media_id') == cur_id
                         and header.get('total_bytes') == int(info['total_bytes'])):
                     saw_snapshot = True
                 continue
             validate_backup_for_disk(header, data, info, lba, in_sector, sector_off)
-            candidates.append((header['created_epoch'], header['record_id'], path, header, data))
+            lay_now = layout_fingerprint(info, override=(sector_off, in_sector, data))
+            if not lay_now or lay_now != header['layout_sha256']:
+                saw_layout = True
+                continue
+            records = allowed_post_states(header, data, info, lba, in_sector, sector_off)
+            if verify_post_state(header, data, cur, in_sector, bps, records):
+                saw_post = True
+                continue
+            matched.append((header['created_epoch'], header['record_id'], path, header, data))
         except Exception:
             saw_mismatch = True
             continue
-    if not candidates:
+    if not matched:
+        if saw_prepared:
+            raise ValueError('只找到预备/未确认（prepared）备份记录，未完成回读确认，拒绝自动恢复')
         if saw_snapshot:
             raise ValueError('只找到写入后的快照备份（snapshot），没有原始扇区备份，拒绝恢复')
         if saw_legacy:
-            raise ValueError('找到的备份是旧版或未识别格式（v2 与当前 v3 不兼容），'
-                             '缺少记录链与严格校验，已拒绝；请重新制作备份')
+            raise ValueError('找到的备份是旧版或未识别格式（v2/v3 与当前 v4 不兼容），'
+                             '缺少记录链/状态与严格校验，已拒绝；请重新制作备份')
+        if saw_layout:
+            raise ValueError('找到的备份但当前磁盘布局与备份记录不一致，拒绝自动恢复')
+        if saw_post:
+            raise ValueError('找到的备份但当前盘面摘要与已验证写入记录不符，拒绝自动恢复')
         if saw_corrupt:
-            raise ValueError('找到的备份文件残缺、时间字段无效或校验失败，已拒绝恢复')
+            raise ValueError('找到的备份文件残缺、时间字段无效、断链或校验失败，已拒绝恢复')
         if saw_mismatch:
             raise ValueError('找到的备份与当前盘的介质标识/容量/块长/位置不匹配，拒绝恢复')
         raise ValueError('没有找到该盘的原始扇区备份')
-    candidates.sort(key=lambda x: (x[0], x[1]))
-    _, _, path, header, data = candidates[-1]
+    distinct = {}
+    for item in matched:
+        distinct.setdefault(_sha256_hex(item[4]), item)
+    if len(distinct) > 1:
+        raise ValueError('找到多份均与当前盘面匹配的不同原始备份（%d 份），无法自动确定，'
+                         '请用 --bak 明确指定备份文件' % len(distinct))
+    matched.sort(key=lambda x: (x[0], x[1]))
+    _, _, path, header, data = matched[-1]
     return path, header, data
 
 
-def allowed_post_states(header, info, lba, in_sector, sector_offset):
-    """通过同原件关联的已验证后续记录（链）构建允许的当前盘面摘要集合。"""
-    allowed = {header['post_sha256']}
-    records = {header['record_id']: header['post_sha256']}
+def allowed_post_states(header, header_data, info, lba, in_sector, sector_offset):
+    """通过已确认记录链构建可接受记录列表；逐条验证前后块连续性、目标摘要与邻区不变。"""
+    if header.get('status') != 'confirmed':
+        return []
+    hdata = _validate_backup_record(header, header_data)
+    records = {header['record_id']: (header, bytes(hdata))}
     changed = True
     while changed:
         changed = False
@@ -962,6 +1137,8 @@ def allowed_post_states(header, info, lba, in_sector, sector_offset):
                     raw = f.read()
                 h, d = parse_backup(raw)
                 _validate_backup_record(h, d)
+                if h['status'] != 'confirmed':
+                    continue
                 if h['kind'] != 'snapshot':
                     continue
                 if h['chain_id'] != header['chain_id']:
@@ -975,16 +1152,23 @@ def allowed_post_states(header, info, lba, in_sector, sector_offset):
                     continue
                 if h['record_id'] in records:
                     continue
-                if h['prev_record_id'] not in records:
+                prev = records.get(h['prev_record_id'])
+                if prev is None:
                     continue
-                if records[h['prev_record_id']] != h['prev_sha256']:
+                phead, pdata = prev
+                if h['prev_sha256'] != phead['post_sha256']:
                     continue
-                records[h['record_id']] = h['post_sha256']
-                allowed.add(h['post_sha256'])
+                if h['sha256'] != h['prev_sha256']:
+                    continue
+                if not _non_target_equal(d, pdata, in_sector):
+                    continue
+                if _sha256_hex(d[in_sector:in_sector + 512]) != phead['payload_sha256']:
+                    continue
+                records[h['record_id']] = (h, bytes(d))
                 changed = True
             except Exception:
                 continue
-    return allowed
+    return list(records.values())
 
 
 # ─────────────────── 布局严格解析 / 空闲判定 / 指纹 ───────────────────
@@ -1004,8 +1188,26 @@ def _is_zero(b: bytes) -> bool:
     return all(x == 0 for x in b)
 
 
+def _crc32(data) -> int:
+    return zlib.crc32(bytes(data)) & 0xFFFFFFFF
+
+
+def _check_gpt_header(hdr, bps: int, label: str) -> str:
+    if not hdr or len(hdr) != bps or hdr[:8] != b'EFI PART':
+        return 'GPT %s无效' % label
+    hsize = _le32(hdr, 12)
+    if hsize < 92 or hsize > bps:
+        return 'GPT %s长度无效' % label
+    tmp = bytearray(hdr[:hsize])
+    tmp[16:20] = b'\x00\x00\x00\x00'
+    if _crc32(tmp) != _le32(hdr, 16):
+        return 'GPT %s CRC 校验失败' % label
+    return ''
+
+
 def analyze_layout(block0, read_block, total_bytes: int, bps: int):
-    """严格解析 MBR/GPT 布局；矛盾、越界、残缺、未对齐一律归为无效/未知。
+    """严格解析 MBR/GPT 布局（MBR 分区 LBA 按设备逻辑块计，保留独立 512 字节目标偏移语义）；
+    校验状态位、表项、交叠、越界、逻辑块边界、GPT GUID/CRC/主备一致与无溢出范围。
     返回 dict(valid, error, fingerprint, ranges=[(start,end,is_meta,desc)])。"""
     res = dict(valid=False, error='', fingerprint='', ranges=[])
     if not block0 or len(block0) != bps:
@@ -1015,7 +1217,6 @@ def analyze_layout(block0, read_block, total_bytes: int, bps: int):
     if total_bytes <= 0 or total_bytes % bps != 0:
         res['error'] = '磁盘容量无效'; return res
     total_blocks = total_bytes // bps
-    total512 = total_bytes // 512
     if len(block0) < 512 or block0[510:512] != b'\x55\xaa':
         res['error'] = '首块无有效分区表签名'; return res
     entries = []
@@ -1032,13 +1233,11 @@ def analyze_layout(block0, read_block, total_bytes: int, bps: int):
                 res['error'] = 'MBR 空表项残留非零起始/扇区数'; return res
             continue
         if start == 0 or count == 0:
-            res['error'] = 'MBR 表项残缺（类型 0x%02x，起始 %d，扇区数 %d）' % (ptype, start, count); return res
-        a = start * 512
-        b = (start + count) * 512
-        if a % bps != 0 or b % bps != 0:
-            res['error'] = 'MBR 分区未对齐逻辑块边界（%d..%d，块长 %d）' % (a, b, bps); return res
-        if a >= total_bytes or b > total_bytes:
-            res['error'] = 'MBR 分区越界（%d..%d，磁盘 %d 字节）' % (a, b, total_bytes); return res
+            res['error'] = 'MBR 表项残缺（类型 0x%02x，起始 %d，块数 %d）' % (ptype, start, count); return res
+        if start >= total_blocks or count > total_blocks - start:
+            res['error'] = 'MBR 分区越界（起始块 %d，块数 %d，磁盘 %d 块）' % (start, count, total_blocks); return res
+        a = start * bps
+        b = (start + count) * bps
         entries.append((ptype, start, count, a, b))
     if not entries:
         res['error'] = '无有效分区表项（空/无效 MBR）'; return res
@@ -1051,15 +1250,14 @@ def analyze_layout(block0, read_block, total_bytes: int, bps: int):
         if len(entries) != 1:
             res['error'] = 'GPT 保护分区与其它 MBR 表项矛盾'; return res
         ptype, start, count, a, b = entries[0]
-        expected_prot = total512 - 1
-        if start != 1 or not (count == expected_prot or count == 0xFFFFFFFF or count > expected_prot):
-            res['error'] = 'GPT 保护分区范围异常（起始 %d，扇区数 %d）' % (start, count); return res
+        expected_prot = min(total_blocks - 1, 0xFFFFFFFF)
+        if start != 1 or count != expected_prot:
+            res['error'] = 'GPT 保护分区范围异常（起始逻辑块 %d，块数 %d，应为 1/%d）' % (
+                start, count, expected_prot); return res
         hdr = read_block(1)
-        if not hdr or len(hdr) != bps or hdr[:8] != b'EFI PART':
-            res['error'] = 'GPT 主头无效'; return res
-        hsize = _le32(hdr, 12)
-        if hsize < 92 or hsize > bps:
-            res['error'] = 'GPT 主头长度无效'; return res
+        perr = _check_gpt_header(hdr, bps, '主头')
+        if perr:
+            res['error'] = perr; return res
         my_lba = _le64(hdr, 24); alt_lba = _le64(hdr, 32)
         first_usable = _le64(hdr, 40); last_usable = _le64(hdr, 48)
         part_lba = _le64(hdr, 72); num = _le32(hdr, 80); esz = _le32(hdr, 84)
@@ -1067,13 +1265,16 @@ def analyze_layout(block0, read_block, total_bytes: int, bps: int):
             res['error'] = 'GPT 主头 LBA 字段矛盾'; return res
         if num == 0 or num > 4096 or esz < 128 or esz > 1024 or (esz & (esz - 1)) != 0:
             res['error'] = 'GPT 分区项参数无效'; return res
-        ent_blocks = (num * esz + bps - 1) // bps
-        if part_lba < 2 or part_lba + ent_blocks > total_blocks - 1:
+        ent_bytes = num * esz
+        ent_blocks = (ent_bytes + bps - 1) // bps
+        if part_lba < 2 or part_lba > total_blocks - 1 or ent_blocks > (total_blocks - 1) - part_lba:
             res['error'] = 'GPT 主分区项区域越界'; return res
-        if first_usable <= part_lba + ent_blocks - 1 or first_usable > last_usable:
+        if first_usable < part_lba + ent_blocks or first_usable > last_usable:
             res['error'] = 'GPT 可用区间字段矛盾'; return res
         if last_usable > total_blocks - 1 - ent_blocks - 1:
             res['error'] = 'GPT 可用区间与备份分区表交叠'; return res
+        if _is_zero(hdr[56:72]):
+            res['error'] = 'GPT 磁盘 GUID 为空'; return res
         primary_blocks = []
         raw = bytearray()
         for k in range(ent_blocks):
@@ -1082,7 +1283,8 @@ def analyze_layout(block0, read_block, total_bytes: int, bps: int):
                 res['error'] = '读 GPT 主分区项失败'; return res
             primary_blocks.append(blk)
             raw.extend(blk)
-        ranges = []
+        if _crc32(raw[:ent_bytes]) != _le32(hdr, 88):
+            res['error'] = 'GPT 主分区项 CRC 校验失败'; return res
         pranges = []
         for i in range(num):
             e = raw[i * esz:(i + 1) * esz]
@@ -1092,10 +1294,10 @@ def analyze_layout(block0, read_block, total_bytes: int, bps: int):
                 if not _is_zero(e[32:48]):
                     res['error'] = 'GPT 空表项残留起始/结束 LBA'; return res
                 continue
-            s = _le64(e, 32); en = _le64(e, 40)
-            if s > en or s < first_usable or en > last_usable:
+            s_lba = _le64(e, 32); en_lba = _le64(e, 40)
+            if s_lba > en_lba or s_lba < first_usable or en_lba > last_usable or en_lba >= total_blocks:
                 res['error'] = 'GPT 分区 #%d 范围无效' % (i + 1); return res
-            pranges.append((s * bps, (en + 1) * bps, 'GPT 分区 #%d' % (i + 1)))
+            pranges.append((s_lba * bps, (en_lba + 1) * bps, 'GPT 分区 #%d' % (i + 1)))
         for i in range(len(pranges)):
             for j in range(i + 1, len(pranges)):
                 if pranges[i][0] < pranges[j][1] and pranges[j][0] < pranges[i][1]:
@@ -1109,25 +1311,31 @@ def analyze_layout(block0, read_block, total_bytes: int, bps: int):
             for ms, me, _ in meta_ranges:
                 if ps < me and ms < pe:
                     res['error'] = 'GPT 分区与分区表元数据交叠'; return res
+        bak_lba = total_blocks - 1 - ent_blocks
         bak_hdr = read_block(total_blocks - 1)
-        if not bak_hdr or len(bak_hdr) != bps or bak_hdr[:8] != b'EFI PART':
-            res['error'] = 'GPT 备份头无效'; return res
-        b_hsize = _le32(bak_hdr, 12)
+        berr = _check_gpt_header(bak_hdr, bps, '备份头')
+        if berr:
+            res['error'] = berr; return res
         b_my = _le64(bak_hdr, 24); b_alt = _le64(bak_hdr, 32)
         b_first = _le64(bak_hdr, 40); b_last = _le64(bak_hdr, 48)
         b_part = _le64(bak_hdr, 72); b_num = _le32(bak_hdr, 80); b_esz = _le32(bak_hdr, 84)
-        if (b_hsize < 92 or b_hsize > bps or b_my != total_blocks - 1 or b_alt != 1
-                or b_part != total_blocks - 1 - ent_blocks
+        if (b_my != total_blocks - 1 or b_alt != 1 or b_part != bak_lba
                 or b_num != num or b_esz != esz or b_first != first_usable or b_last != last_usable):
             res['error'] = 'GPT 备份头字段与主头矛盾'; return res
+        if bak_hdr[56:72] != hdr[56:72]:
+            res['error'] = 'GPT 主/备磁盘 GUID 不一致'; return res
+        if _le32(bak_hdr, 88) != _le32(hdr, 88):
+            res['error'] = 'GPT 主/备分区项 CRC 不一致'; return res
         backup_blocks = []
         backup_raw = bytearray()
         for k in range(ent_blocks):
-            blk = read_block(total_blocks - 1 - ent_blocks + k)
+            blk = read_block(bak_lba + k)
             if not blk or len(blk) != bps:
                 res['error'] = '读 GPT 备份分区项失败'; return res
             backup_blocks.append(blk)
             backup_raw.extend(blk)
+        if _crc32(backup_raw[:ent_bytes]) != _le32(bak_hdr, 88):
+            res['error'] = 'GPT 备份分区项 CRC 校验失败'; return res
         if bytes(backup_raw) != bytes(raw):
             res['error'] = 'GPT 主/备份分区项不一致'; return res
         h = hashlib.sha256()
@@ -1137,7 +1345,6 @@ def analyze_layout(block0, read_block, total_bytes: int, bps: int):
                    ranges=[(s, e, False, d) for s, e, d in pranges] +
                           [(s, e, True, d) for s, e, d in meta_ranges])
         return res
-    # MBR (non-GPT)
     rs = [(a, b, False, 'MBR 分区') for _, _, _, a, b in entries]
     res.update(valid=True, fingerprint=_sha256_hex(block0), ranges=rs)
     return res
@@ -1167,34 +1374,40 @@ def layout_fingerprint_from_blocks(block0, read_block, total_bytes, bps) -> str:
     return lay['fingerprint'] if lay['valid'] else ''
 
 
-def layout_fingerprint(info: dict, override=None) -> str:
-    """读取当前磁盘布局指纹；override=(target_off, bps, in_sector, data) 时在内存把目标 512
-    字节还原为备份原文后再解析/哈希，用于恢复前与写前布局比较（支持目标区落在 GPT 元数据内的盘）。"""
+def _pread_full(fd: int, n: int, off: int) -> bytes:
+    out = bytearray()
+    pos = off
+    while len(out) < n:
+        try:
+            chunk = os.pread(fd, n - len(out), pos)
+        except OSError:
+            return b''
+        if not chunk:
+            break
+        out.extend(chunk)
+        pos += len(chunk)
+    return bytes(out)
+
+
+def _layout_from_fd(fd: int, info: dict, override=None):
     bps = int(info['bps'] or 512)
     total = int(info['total_bytes'])
-    f, _ = _open_disk_read(info)
-    if f is None:
-        return ''
-    with f:
-        target_block = None
-        if override is not None:
-            t_off, in_sector, data = override
-            target_block = t_off // bps
-        def read_block(n):
-            try:
-                f.seek(int(n) * bps)
-                blk = f.read(bps)
-            except Exception:
-                return b''
-            if target_block is not None and n == target_block and len(blk) == bps:
-                b = bytearray(blk)
-                b[in_sector:in_sector + 512] = data[in_sector:in_sector + 512]
-                return bytes(b)
-            return blk
-        block0 = read_block(0)
-        if len(block0) != bps:
-            return ''
-        return layout_fingerprint_from_blocks(block0, read_block, total, bps)
+    target_block = None
+    if override is not None:
+        t_off, in_sector, data = override
+        target_block = t_off // bps
+    def read_block(n):
+        try:
+            blk = _pread_full(fd, bps, int(n) * bps)
+        except Exception:
+            return b''
+        if target_block is not None and n == target_block and len(blk) == bps:
+            b = bytearray(blk)
+            b[in_sector:in_sector + 512] = data[in_sector:in_sector + 512]
+            return bytes(b)
+        return blk
+    block0 = read_block(0)
+    return analyze_layout(block0, read_block, total, bps), read_block
 
 
 def _open_disk_read(info: dict):
@@ -1207,24 +1420,62 @@ def _open_disk_read(info: dict):
     return None, errs
 
 
+def _layout_snapshot(info: dict, override=None, read_target=False):
+    """按路径只读解析布局；返回 (lay, 当前目标块原始字节或 b'' 或 None)。"""
+    f, _ = _open_disk_read(info)
+    if f is None:
+        return None, b''
+    try:
+        fd = f.fileno()
+        lay, _ = _layout_from_fd(fd, info, override)
+        bps = int(info['bps'] or 512)
+        sector_off, _, _ = _payload_offset(int(info['total_bytes']), bps)
+        tb = _pread_full(fd, bps, sector_off) if read_target else b''
+        return lay, tb
+    finally:
+        try:
+            f.close()
+        except OSError:
+            pass
+
+
+def _target_state_from_layout(lay, target_block: bytes, bps: int, target_off: int,
+                              target_len: int):
+    """返回 (state, reason)：'idle' | 'occupied' | 'forbidden'。
+    forbidden = 布局无效 / GPT 元数据区域 / 读取失败（即使明确确认专用盘也禁止写入）；
+    occupied = 有效布局但目标落在普通分区内或目标块已有数据（可确认专用盘后继续写入/快照）。"""
+    if lay is None or not lay.get('valid'):
+        return 'forbidden', '分区布局无效/未知（%s），无法证明目标扇区空闲' % (
+            (lay or {}).get('error') or '无法读取布局')
+    t_start, t_end = target_off, target_off + target_len
+    for a, b, is_meta, desc in lay['ranges']:
+        if a < t_end and t_start < b:
+            if is_meta:
+                return 'forbidden', ('不支持的布局：目标扇区落在 %s，写入会破坏 GPT 元数据；'
+                                     '如已有旧备份请先恢复原文或换用 MBR/非 GPT 专用盘' % desc)
+            return 'occupied', '目标扇区落在 %s 内' % desc
+    if not target_block or len(target_block) != bps:
+        return 'forbidden', '读目标扇区失败，无法证明目标扇区空闲'
+    if not _is_zero(target_block):
+        return 'occupied', '目标扇区已有数据'
+    return 'idle', '目标扇区位于所有分区/分区表元数据之外且当前为空'
+
+
+def layout_fingerprint(info: dict, override=None) -> str:
+    lay, _ = _layout_snapshot(info, override)
+    return lay['fingerprint'] if lay and lay.get('valid') else ''
+
+
 def check_target_idle(dev: str, info: dict = None):
     """只读检查目标扇区能否被证明空闲。返回 (idle, reason)。"""
     info = info or disk_info(dev)
     bps = int(info['bps'] or 512)
     sector_off, _, _ = _payload_offset(int(info['total_bytes']), bps)
-    f, errs = _open_disk_read(info)
-    if f is None:
-        return False, '无法只读打开设备检查分区表（%s）' % '；'.join(errs)
-    with f:
-        def read_block(n):
-            try:
-                f.seek(int(n) * bps)
-                return f.read(bps)
-            except Exception:
-                return b''
-        block0 = read_block(0)
-        return target_region_status(block0, read_block, int(info['total_bytes']),
-                                    bps, sector_off, bps)
+    lay, tb = _layout_snapshot(info, read_target=True)
+    if lay is None:
+        return False, '无法只读打开设备检查分区表'
+    state, reason = _target_state_from_layout(lay, tb, bps, sector_off, bps)
+    return state == 'idle', reason
 
 
 # ─────────────────── 卸载 / 关联卷检查 ───────────────────
@@ -1491,28 +1742,32 @@ def _rollback_block(dev: str, info: dict, path: str, sector_off: int, bps: int, 
         return pre_msg
     if err is not None:
         return '失败（写入/同步/关闭：%s）' % (getattr(err, 'strerror', None) or err)
+    # 已执行写回：后续任何无法验证的情况都必须明确报告“已写回但无法验证”，不得称未执行
     try:
         rf = open(path, 'rb')
     except OSError as e:
-        return '失败（回读打开被拒：%s）' % (e.strerror or e)
+        return '已写回但无法验证（回读打开被拒：%s）' % (e.strerror or e)
+    close_err = None
     try:
         ok3, why3 = _handle_matches(dev, info, rf.fileno())
         if not ok3:
-            return '未执行（回读句柄无法确认原设备身份/几何：%s）' % why3
+            return '已写回但无法验证（回读句柄无法确认原设备身份/几何：%s）' % why3
         rf.seek(sector_off)
         back = rf.read(bps)
     except OSError as e:
-        return '失败（回读：%s）' % (e.strerror or e)
+        return '已写回但无法验证（回读：%s）' % (e.strerror or e)
     finally:
         try:
             rf.close()
-        except OSError:
-            pass
+        except OSError as e:
+            close_err = e
+    if close_err is not None:
+        return '已写回但无法验证（关闭回读句柄失败：%s）' % (close_err.strerror or close_err)
     if len(back) != bps:
-        return '失败（回读短读 %d/%d 字节）' % (len(back), bps)
+        return '已写回但无法验证（回读短读 %d/%d 字节）' % (len(back), bps)
     if back != bytes(data):
         diff = next((i for i in range(bps) if back[i] != data[i]), -1)
-        return '失败（回读第 %d 字节不一致）' % diff
+        return '已写回但无法验证（回读第 %d 字节不一致）' % diff
     return '成功（已写回原扇区并回读一致）'
 
 
@@ -1545,31 +1800,83 @@ def _verify_block(dev: str, info: dict, path: str, sector_off: int, bps: int, ex
 
 
 def verify_post_state(header, data, cur: bytes, in_sector: int, bps: int,
-                      allowed_posts) -> str:
-    """只接受确切写后摘要或原始块本身；不按内容特征猜测。"""
+                      records) -> str:
+    """只接受确切写后摘要且目标载荷/邻区与对应已确认记录一致；不按内容特征猜测。"""
     if len(cur) != bps:
         return '读取当前扇区长度不符（%d/%d 字节）' % (len(cur), bps)
     if bytes(cur) == bytes(data):
         return ''
-    h = _sha256_hex(cur)
-    if h in allowed_posts:
+    hcur = _sha256_hex(cur)
+    for rh, rdata in records:
+        if rh.get('post_sha256') != hcur:
+            continue
+        if not _non_target_equal(cur, rdata, in_sector):
+            continue
+        if _sha256_hex(cur[in_sector:in_sector + 512]) != rh.get('payload_sha256'):
+            continue
         return ''
+    expected = sorted({rh.get('post_sha256', '')[:12] for rh, _ in records})
     return ('当前盘面摘要与已验证写入记录不符（当前 %s，预期之一 %s），'
-            '拒绝恢复；可能已重新分区/被其他数据写入' % (h[:12], ','.join(sorted(x[:12] for x in allowed_posts))))
+            '拒绝恢复；可能已重新分区/被其他数据写入或记录链断裂'
+            % (hcur[:12], ','.join(expected)))
+
+
+def _recheck_frozen(dev: str, frozen: dict, expect: dict = None):
+    """锁内复核：必须以首次确认的 frozen 身份/几何为基准逐项比对，禁止改用新目标。"""
+    cur = validate_target(dev)
+    cur_id = cur.get('media_id') or media_identity(cur)
+    frozen_id = frozen.get('media_id') or media_identity(frozen)
+    diffs = []
+    if cur_id != frozen_id:
+        diffs.append('介质标识')
+    if (cur.get('id_source') or identity_strength(cur)) != 'uuid':
+        diffs.append('标识来源')
+    if int(cur.get('total_bytes') or 0) != int(frozen.get('total_bytes') or 0):
+        diffs.append('容量')
+    if int(cur.get('bps') or 0) != int(frozen.get('bps') or 0):
+        diffs.append('块长')
+    try:
+        _, _, cin, clba = _geometry(cur)
+        _, _, fin, flba = _geometry(frozen)
+        if (cin, clba) != (fin, flba):
+            diffs.append('目标位置')
+    except Exception:
+        diffs.append('几何')
+    if diffs:
+        raise IdentityMismatch('锁内复核设备身份/几何与首次确认不一致（%s 已变化：%s），'
+                               '已结束操作（未修改原盘）。' % ('、'.join(diffs), dev))
+    _check_expect(dev, frozen, expect)
+
+
+def _evaluate_target_fd(fd: int, info: dict):
+    bps, sector_off, in_sector, lba = _geometry(info)
+    lay, _ = _layout_from_fd(fd, info)
+    tb = _pread_full(fd, bps, sector_off)
+    state, reason = _target_state_from_layout(lay, tb, bps, sector_off, bps)
+    return state, reason, lay, tb
 
 
 def _write_locked(dev: str, info: dict, cmd: bytes, allow_dedicated: bool, expect: dict):
     bps, sector_off, in_sector, lba = _geometry(info)
     sec = build_payload_sector(cmd)
-    idle, idle_reason = check_target_idle(dev, info)
-    if not idle and not allow_dedicated:
+
+    # 卸载前：布局/目标状态与目标块快照
+    lay, orig_pre = _layout_snapshot(info, read_target=True)
+    state, reason = _target_state_from_layout(lay, orig_pre, bps, sector_off, bps)
+    if state == 'forbidden':
+        raise IOError('%s。已拒绝写入（未修改原盘）；写入=未执行；验证=未执行；回退=不需要'
+                      % reason)
+    if state == 'occupied' and not allow_dedicated:
         raise IOError('无法证明目标扇区空闲：%s。继续可能覆盖文件内容或分区元数据，'
                       '已拒绝写入（未修改原盘）。请改用专用空盘，或在确认这是已备份的'
-                      '专用盘后明确确认。' % idle_reason)
-    layout_sha = layout_fingerprint(info)
-    if not layout_sha:
-        raise IOError('无法读取有效磁盘分区布局（MBR/GPT 矛盾、越界或残缺），已中止写入'
-                      '（未修改原盘）；写入=未执行；验证=未执行；回退=不需要')
+                      '专用盘后明确确认。' % reason)
+    layout_sha = lay['fingerprint']
+
+    # 卸载前再次核对身份，防止路径复用先卸载 B
+    ok, why = _same_device(dev, info)
+    if not ok:
+        raise IdentityMismatch('卸载前核对设备身份/几何失败：%s，已停止（未卸载未修改）。' % why)
+    _check_expect(dev, info, expect)
 
     um = unmount_volumes(dev)
     if not um.get('ok') or um.get('rc') != 0 or um.get('after'):
@@ -1591,27 +1898,61 @@ def _write_locked(dev: str, info: dict, cmd: bytes, allow_dedicated: bool, expec
         raise IdentityMismatch('设备身份/几何与确认时不一致（打开后核对：%s），已取消操作（未修改原盘）。' % why)
     _check_expect(dev, info, expect)
 
-    orig = None
+    # 卸载后：用已核实句柄重新核对布局、目标状态与目标块内容（防止卸载前判断过期）
+    state2, reason2, lay2, orig = _evaluate_target_fd(f.fileno(), info)
+    if lay2 is None or not lay2.get('valid'):
+        try:
+            f.close()
+        except OSError:
+            pass
+        raise IOError('卸载后无法读取有效分区布局（%s），已中止写入（未修改原盘）' % reason2)
+    if state2 == 'forbidden':
+        try:
+            f.close()
+        except OSError:
+            pass
+        raise IOError('卸载后布局检查：%s。已中止写入（未修改原盘）' % reason2)
+    if lay2['fingerprint'] != layout_sha:
+        try:
+            f.close()
+        except OSError:
+            pass
+        raise IdentityMismatch('卸载后磁盘布局与卸载前不一致，已中止写入（未修改原盘）。')
+    if len(orig) != bps or orig != orig_pre:
+        try:
+            f.close()
+        except OSError:
+            pass
+        raise IdentityMismatch('卸载后目标扇区内容与卸载前不一致（可能换盘或外部写入），'
+                               '已中止写入（未修改原盘）。')
+    if state2 == 'occupied' and not allow_dedicated:
+        try:
+            f.close()
+        except OSError:
+            pass
+        raise IOError('无法证明目标扇区空闲：%s。已拒绝写入（未修改原盘）。' % reason2)
+    idle = state2 == 'idle'
+    idle_reason = reason2
+
     buf = None
     kind = ''
     backup_name = ''
+    backup_path = ''
+    backup_header = None
     err = None
     write_attempted = False
     try:
-        f.seek(sector_off)
-        orig = f.read(bps)
         if len(orig) != bps:
             raise IOError('读原扇区失败（只读到 %d / %d 字节），未写入；'
                           '写入=未执行；验证=未执行；回退=不需要' % (len(orig), bps))
         kind = classify_sector_kind(orig[in_sector:in_sector + 512])
         expected_post = bytearray(orig)
         expected_post[in_sector:in_sector + 512] = sec
-        orig_hash = _sha256_hex(orig)
-        prev = find_prev_record(info, lba, in_sector, sector_off, layout_sha, orig_hash)
+        prev = find_prev_record(info, lba, in_sector, sector_off, layout_sha, orig)
         chain_id = prev['chain_id'] if prev else secrets.token_hex(16)
         prev_id = prev['record_id'] if prev else ''
         prev_sha = prev['post_sha256'] if prev else ''
-        backup_name, _, _ = save_backup(
+        backup_name, backup_path, backup_header = save_backup(
             kind, orig, info, lba, in_sector, sector_off, dev,
             layout_sha, _sha256_hex(expected_post), _sha256_hex(sec),
             chain_id=chain_id, prev_record_id=prev_id, prev_sha256=prev_sha)
@@ -1637,28 +1978,38 @@ def _write_locked(dev: str, info: dict, cmd: bytes, allow_dedicated: bool, expec
                 raise err if isinstance(err, IOError) else IOError(msg)
             raise IOError('写盘前失败（%s）；写入=未执行；验证=未执行；回退=不需要' % msg)
         rb = _rollback_block(dev, info, used, sector_off, bps, orig)
-        reason = getattr(err, 'strerror', None) or err
+        reason_ex = getattr(err, 'strerror', None) or err
         raise IOError('写 %s 失败（%s）；写入=失败；验证=未执行；回退=%s'
-                      % (used, reason, rb))
+                      % (used, reason_ex, rb))
 
     verify_err = _verify_block(dev, info, used, sector_off, bps, bytes(buf))
     if verify_err:
         rb = _rollback_block(dev, info, used, sector_off, bps, orig)
         raise IOError('回读校验失败：%s；写入=成功；验证=失败；回退=%s' % (verify_err, rb))
+
+    # 写入与整块回读一致后，才把预备记录原子确认为已验证记录
+    try:
+        backup_header = confirm_backup(backup_path, backup_header, orig)
+    except Exception as ce:
+        rb = _rollback_block(dev, info, used, sector_off, bps, orig)
+        raise IOError('备份记录确认失败（%s）；写入=成功；验证=一致；回退=%s'
+                      % (str(ce), rb))
+
     return dict(info=info, lba=lba, backup=backup_name, unmounted=um.get('before') or [],
                 path=used, kind=kind, idle=idle, idle_reason=idle_reason,
                 in_sector=in_sector, layout_sha256=layout_sha,
+                record_id=backup_header.get('record_id'),
                 write_state='成功', verify_state='一致（整块 %d 字节）' % bps,
                 rollback_state='不需要')
 
 
 def write_tail(dev: str, cmd: bytes, allow_dedicated: bool = False, expect: dict = None):
-    """只写磁盘 N-2 扇区；设备级共享锁覆盖复核/布局/卸载/变更/验证/回退全程。"""
+    """只写磁盘 N-2 扇区；设备级共享锁覆盖复核/布局/卸载/变更/验证/回退全程。
+    始终以首次确认的 info 为基准，锁内变化即结束，禁止改用新目标。"""
     info = validate_target(dev)
     _check_expect(dev, info, expect)
     with _DiskLock(info):
-        info = validate_target(dev)
-        _check_expect(dev, info, expect)
+        _recheck_frozen(dev, info, expect)
         return _write_locked(dev, info, cmd, allow_dedicated, expect)
 
 
@@ -1666,11 +2017,21 @@ def _restore_locked(dev: str, info: dict, header, data: bytes, expect: dict):
     bps, sector_off, in_sector, lba = _geometry(info)
     validate_backup_for_disk(header, data, info, lba, in_sector, sector_off)
     data = bytes(data)
-    layout_now = layout_fingerprint(info, override=(sector_off, in_sector, data))
-    if not layout_now or layout_now != header.get('layout_sha256'):
+    lay_now, cur_pre = _layout_snapshot(info, override=(sector_off, in_sector, data),
+                                        read_target=True)
+    if not lay_now or not lay_now.get('valid') or lay_now['fingerprint'] != header.get('layout_sha256'):
         raise IOError('磁盘分区布局已变化或无法确认（备份 %s，当前 %s），拒绝恢复；'
                       '写入=未执行；验证=未执行；回退=不需要'
-                      % (str(header.get('layout_sha256'))[:12], layout_now[:12] or '未知'))
+                      % (str(header.get('layout_sha256'))[:12],
+                         (lay_now or {}).get('fingerprint', '')[:12] or '未知'))
+    if len(cur_pre) != bps:
+        raise IOError('读取当前目标块失败（%d/%d 字节），未写入；写入=未执行；验证=未执行；回退=不需要'
+                      % (len(cur_pre), bps))
+
+    ok, why = _same_device(dev, info)
+    if not ok:
+        raise IdentityMismatch('卸载前核对设备身份/几何失败：%s，已停止（未卸载未修改）。' % why)
+    _check_expect(dev, info, expect)
 
     um = unmount_volumes(dev)
     if not um.get('ok') or um.get('rc') != 0 or um.get('after'):
@@ -1692,22 +2053,40 @@ def _restore_locked(dev: str, info: dict, header, data: bytes, expect: dict):
         raise IdentityMismatch('设备身份/几何与确认时不一致（打开后核对：%s），已取消恢复（未修改原盘）。' % why)
     _check_expect(dev, info, expect)
 
-    cur = None
+    # 卸载后用已核实句柄复核布局、目标块
+    lay2, _ = _layout_from_fd(f.fileno(), info, override=(sector_off, in_sector, data))
+    if not lay2 or not lay2.get('valid') or lay2['fingerprint'] != header.get('layout_sha256'):
+        try:
+            f.close()
+        except OSError:
+            pass
+        raise IOError('卸载后磁盘布局与备份记录不一致或无法确认，已拒绝恢复（未修改原盘）；'
+                      '写入=未执行；验证=未执行；回退=不需要')
+    cur = _pread_full(f.fileno(), bps, sector_off)
+    if len(cur) != bps:
+        try:
+            f.close()
+        except OSError:
+            pass
+        raise IOError('读取当前扇区失败（只读到 %d / %d 字节），未写入；'
+                      '写入=未执行；验证=未执行；回退=不需要' % (len(cur), bps))
+    if cur != cur_pre:
+        try:
+            f.close()
+        except OSError:
+            pass
+        raise IdentityMismatch('卸载后目标扇区内容与卸载前不一致（可能换盘或外部写入），'
+                               '已中止恢复（未修改原盘）。')
+
     new_block = None
     err = None
     write_attempted = False
     try:
-        f.seek(sector_off)
-        cur = f.read(bps)
-        if len(cur) != bps:
-            raise IOError('读取当前扇区失败（只读到 %d / %d 字节），未写入；'
-                          '写入=未执行；验证=未执行；回退=不需要' % (len(cur), bps))
         if bytes(cur) == data:
-            # 已是原文：直接返回不写
             pass
         else:
-            allowed = allowed_post_states(header, info, lba, in_sector, sector_off)
-            post_err = verify_post_state(header, data, cur, in_sector, bps, allowed)
+            records = allowed_post_states(header, data, info, lba, in_sector, sector_off)
+            post_err = verify_post_state(header, data, cur, in_sector, bps, records)
             if post_err:
                 raise IOError('%s；写入=未执行；验证=未执行；回退=不需要' % post_err)
             new_block = bytearray(cur)
@@ -1732,10 +2111,9 @@ def _restore_locked(dev: str, info: dict, header, data: bytes, expect: dict):
                 raise err if isinstance(err, IOError) else IOError(msg)
             raise IOError('恢复写盘前失败（%s）；写入=未执行；验证=未执行；回退=不需要' % msg)
         rb = _rollback_block(dev, info, used, sector_off, bps, cur)
-        reason = getattr(err, 'strerror', None) or err
-        raise IOError('恢复写入失败（%s）；写入=失败；验证=未执行；回退=%s' % (reason, rb))
+        reason_ex = getattr(err, 'strerror', None) or err
+        raise IOError('恢复写入失败（%s）；写入=失败；验证=未执行；回退=%s' % (reason_ex, rb))
     if not write_attempted:
-        # 已是原文：仍做一次整块回读验证，不写盘
         verify_err = _verify_block(dev, info, used, sector_off, bps, data)
         if verify_err:
             raise IOError('恢复后回读校验失败（已是原文）：%s；写入=未执行（已是原文）；验证=失败；回退=不需要'
@@ -1755,22 +2133,21 @@ def _restore_locked(dev: str, info: dict, header, data: bytes, expect: dict):
 
 
 def restore_sector(dev: str, header, data: bytes, expect: dict = None):
-    """直接恢复接口：设备级锁 + 复核后恢复；弱身份/身份不符/摘要不符一律拒绝。"""
+    """直接恢复接口：设备级锁 + 冻结身份 + 复核后恢复。"""
     info = validate_target(dev)
     _check_expect(dev, info, expect)
     with _DiskLock(info):
-        info = validate_target(dev)
-        _check_expect(dev, info, expect)
+        _recheck_frozen(dev, info, expect)
         return _restore_locked(dev, info, header, data, expect)
 
 
 def restore_auto(dev: str, expect: dict = None, bak_path: str = None):
-    """恢复入口：设备级锁覆盖期望核对、备份选择/解析、复核、变更、验证、回退全程。"""
+    """恢复入口：设备级锁覆盖期望核对、备份选择/解析、复核、变更、验证、回退全程；
+    锁内始终以首次身份为基准，变化即结束，禁止改用新目标。"""
     info = validate_target(dev)
     _check_expect(dev, info, expect)
     with _DiskLock(info):
-        info = validate_target(dev)
-        _check_expect(dev, info, expect)
+        _recheck_frozen(dev, info, expect)
         if bak_path:
             if not os.path.exists(bak_path):
                 raise ValueError('备份文件不存在：%s' % bak_path)

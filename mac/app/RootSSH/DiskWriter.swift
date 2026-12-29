@@ -5,7 +5,7 @@ import Darwin
 
 // MARK: - 原生写盘（不经 python 子进程）
 //
-// 备份格式 v3（TRSBAK3 / trs-bak-3）与 usbdisk.py / UsbDisk.cs 对齐：
+// 备份格式 v4（TRSBAK4 / trs-bak-4，区分 prepared/confirmed 记录）与 usbdisk.py / UsbDisk.cs 对齐：
 // 强 UUID 介质标识、容量、块长、位置、布局/写后/载荷摘要、严格时间与记录链。
 // 只有持久化并校验通过才改原盘；写盘/校验/回退对实际打开句柄核对身份与几何；
 // 无法确认或弱身份时禁止回写并报告“回退未执行”。不保证保留盘上原有文件。
@@ -13,9 +13,10 @@ import Darwin
 enum DiskWriter {
 
     static let sig = Array("Intel Raid ISM Cfg Sig. ".utf8)
-    static let backupMagic = "TRSBAK3\n"
+    static let backupMagic = "TRSBAK4\n"
     static let backupMagicV2 = "TRSBAK2\n"
-    static let backupFormat = "trs-bak-3"
+    static let backupMagicV3 = "TRSBAK3\n"
+    static let backupFormat = "trs-bak-4"
     static let lockDir = "/tmp/tesla-rootssh-locks"
 
     // DKIOCGETBLOCKSIZE  = _IOR('d', 24, uint32_t)
@@ -83,12 +84,42 @@ enum DiskWriter {
         p.arguments = ["info", "-plist", base]
         let pipe = Pipe(); p.standardOutput = pipe; p.standardError = pipe
         do { try p.run() } catch { return nil }
+        let d = pipe.fileHandleForReading.readDataToEndOfFile()
         p.waitUntilExit()
         guard p.terminationStatus == 0 else { return nil }
-        let d = pipe.fileHandleForReading.readDataToEndOfFile()
         guard let obj = try? PropertyListSerialization.propertyList(from: d, options: [], format: nil),
               let dict = obj as? [String: Any] else { return nil }
         return dict
+    }
+
+    static func isValidUUID(_ u: String) -> Bool {
+        let t = u.trimmingCharacters(in: .whitespacesAndNewlines)
+        if t.range(of: "^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$",
+                   options: .regularExpression) == nil { return false }
+        let digits = t.replacingOccurrences(of: "-", with: "").lowercased()
+        if digits.allSatisfy({ $0 == "0" }) || digits.allSatisfy({ $0 == "f" }) { return false }
+        return true
+    }
+
+    static func externalPhysicalDevices() -> [String]? {
+        let p = Process()
+        p.executableURL = URL(fileURLWithPath: "/usr/sbin/diskutil")
+        p.arguments = ["list", "external", "physical"]
+        let pipe = Pipe(); p.standardOutput = pipe; p.standardError = pipe
+        do { try p.run() } catch { return nil }
+        let d = pipe.fileHandleForReading.readDataToEndOfFile()
+        p.waitUntilExit()
+        if p.terminationStatus != 0 { return nil }
+        let out = String(data: d, encoding: .utf8) ?? ""
+        var nodes: [String] = []
+        for line in out.split(separator: "\n") {
+            let s = String(line)
+            if let r = s.range(of: "/dev/disk") {
+                let tok = String(s[r.lowerBound...]).split(separator: " ").first.map(String.init) ?? ""
+                if !tok.isEmpty && !nodes.contains(tok) { nodes.append(tok) }
+            }
+        }
+        return nodes
     }
 
     static func validateTarget(_ dev: String, total: Int, bps: Int) -> String {
@@ -119,6 +150,24 @@ enum DiskWriter {
         if writable != true {
             return "无法确认该盘可写（diskutil 未返回 WritableMedia=True），已拒绝操作：\(dev)"
         }
+        // 占位值/重复标识：必须能确认物理介质标识唯一
+        guard let peers = externalPhysicalDevices() else {
+            return "无法枚举外接物理盘以确认介质标识唯一性，已拒绝操作：\(dev)"
+        }
+        guard let cur = mediaIdentity(dev), cur.source == "uuid" else {
+            return "该盘缺少可靠 UUID 介质标识（占位值或弱标识），已拒绝操作：\(dev)"
+        }
+        let base = dev.replacingOccurrences(of: "/dev/rdisk", with: "/dev/disk")
+        let raw = dev.hasPrefix("/dev/rdisk") ? dev : dev.replacingOccurrences(of: "/dev/disk", with: "/dev/rdisk")
+        for peer in peers {
+            if peer == base || peer == raw || peer == dev { continue }
+            guard let pi = mediaIdentity(peer) else {
+                return "无法确认其它外接盘 \(peer) 的介质标识，无法确认唯一性，已拒绝操作"
+            }
+            if pi.id == cur.id {
+                return "检测到多个外接物理盘使用相同介质标识（\(dev) 与 \(peer)，可能克隆卷或同读卡器换卡），无法区分物理介质，已拒绝操作"
+            }
+        }
         return ""
     }
 
@@ -135,7 +184,7 @@ enum DiskWriter {
         for k in ["DiskUUID", "VolumeUUID", "MediaUUID"] {
             if let v = pl[k] as? String {
                 let t = v.trimmingCharacters(in: .whitespacesAndNewlines)
-                if !t.isEmpty { uuid = t; break }
+                if !t.isEmpty { uuid = isValidUUID(t) ? t : ""; break }
             }
         }
         let total = (pl["TotalSize"] as? NSNumber)?.int64Value
@@ -153,8 +202,8 @@ enum DiskWriter {
         p.arguments = ["-dv", "--verbose=4", Bundle.main.bundlePath]
         let pipe = Pipe(); p.standardOutput = pipe; p.standardError = pipe
         do { try p.run() } catch { return ("", true, "") }
-        p.waitUntilExit()
         let d = pipe.fileHandleForReading.readDataToEndOfFile()
+        p.waitUntilExit()
         let s = String(data: d, encoding: .utf8) ?? ""
         var cd = "", adhoc = false, id = ""
         for line in s.split(separator: "\n") {
@@ -291,9 +340,10 @@ enum DiskWriter {
         p.executableURL = URL(fileURLWithPath: "/sbin/mount")
         let pipe = Pipe(); p.standardOutput = pipe; p.standardError = pipe
         do { try p.run() } catch { return nil }
+        let data = pipe.fileHandleForReading.readDataToEndOfFile()
         p.waitUntilExit()
         guard p.terminationStatus == 0 else { return nil }
-        let out = String(data: pipe.fileHandleForReading.readDataToEndOfFile(), encoding: .utf8) ?? ""
+        let out = String(data: data, encoding: .utf8) ?? ""
         var vols: [String] = []
         let prefix = "/dev/" + diskname + "s"
         for line in out.split(separator: "\n") {
@@ -311,8 +361,9 @@ enum DiskWriter {
         p.arguments = args
         let pipe = Pipe(); p.standardOutput = pipe; p.standardError = pipe
         do { try p.run() } catch { return nil }
+        let data = pipe.fileHandleForReading.readDataToEndOfFile()
         p.waitUntilExit()
-        return (p.terminationStatus, pipe.fileHandleForReading.readDataToEndOfFile())
+        return (p.terminationStatus, data)
     }
 
     static func associatedMountedVolumes(_ diskname: String) -> [String]? {
@@ -395,6 +446,31 @@ enum DiskWriter {
         let ranges: [LayoutRange]
     }
 
+    static func crc32(_ bytes: [UInt8]) -> UInt32 {
+        var crc: UInt32 = 0xFFFF_FFFF
+        for b in bytes {
+            crc ^= UInt32(b)
+            for _ in 0..<8 {
+                crc = (crc >> 1) ^ (0xEDB8_8320 & (0 &- (crc & 1)))
+            }
+        }
+        return crc ^ 0xFFFF_FFFF
+    }
+
+    static func checkGPTHeader(_ hdr: [UInt8]?, _ bps: Int, _ label: String) -> String {
+        guard let hdr = hdr, hdr.count == bps, hdr[0..<8].elementsEqual("EFI PART".utf8) else {
+            return "GPT \(label)无效"
+        }
+        let hsize = le32(hdr, 12)
+        if hsize < 92 || hsize > bps { return "GPT \(label)长度无效" }
+        var tmp = Array(hdr[0..<hsize])
+        for i in 16..<20 { tmp[i] = 0 }
+        if crc32(tmp) != UInt32(le32(hdr, 16)) {
+            return "GPT \(label) CRC 校验失败"
+        }
+        return ""
+    }
+
     static func analyzeLayout(block0: [UInt8], readBlock: (Int) -> [UInt8]?,
                               totalBytes: Int, bps: Int) -> LayoutAnalysis {
         func bad(_ e: String) -> LayoutAnalysis { LayoutAnalysis(valid: false, error: e, fingerprint: "", ranges: []) }
@@ -402,7 +478,6 @@ enum DiskWriter {
         if bps < 512 || bps > 65536 || (bps & (bps - 1)) != 0 { return bad("块长无效") }
         if totalBytes <= 0 || totalBytes % bps != 0 { return bad("磁盘容量无效") }
         let totalBlocks = totalBytes / bps
-        let total512 = totalBytes / 512
         if block0.count < 512 || block0[510] != 0x55 || block0[511] != 0xAA {
             return bad("首块无有效分区表签名")
         }
@@ -418,11 +493,12 @@ enum DiskWriter {
                 if start != 0 || count != 0 { return bad("MBR 空表项残留非零起始/扇区数") }
                 continue
             }
-            if start == 0 || count == 0 { return bad("MBR 表项残缺（类型 0x\(String(format: "%02x", ptype))，起始 \(start)，扇区数 \(count)）") }
-            let a = start * 512
-            let b = (start + count) * 512
-            if a % bps != 0 || b % bps != 0 { return bad("MBR 分区未对齐逻辑块边界（\(a)..\(b)，块长 \(bps)）") }
-            if a >= totalBytes || b > totalBytes { return bad("MBR 分区越界（\(a)..\(b)，磁盘 \(totalBytes) 字节）") }
+            if start == 0 || count == 0 { return bad("MBR 表项残缺（类型 0x\(String(format: "%02x", ptype))，起始 \(start)，块数 \(count)）") }
+            if start >= totalBlocks || count > totalBlocks - start {
+                return bad("MBR 分区越界（起始块 \(start)，块数 \(count)，磁盘 \(totalBlocks) 块）")
+            }
+            let a = start * bps
+            let b = (start + count) * bps
             entries.append((ptype, start, count, a, b))
         }
         if entries.isEmpty { return bad("无有效分区表项（空/无效 MBR）") }
@@ -437,32 +513,34 @@ enum DiskWriter {
         if hasGPT {
             if entries.count != 1 { return bad("GPT 保护分区与其它 MBR 表项矛盾") }
             let (_, start, count, _, _) = entries[0]
-            let expectedProt = total512 - 1
-            if start != 1 || !(count == expectedProt || count == 0xFFFFFFFF || count > expectedProt) {
-                return bad("GPT 保护分区范围异常（起始 \(start)，扇区数 \(count)）")
+            let expectedProt = min(totalBlocks - 1, 0xFFFF_FFFF)
+            if start != 1 || count != expectedProt {
+                return bad("GPT 保护分区范围异常（起始逻辑块 \(start)，块数 \(count)，应为 1/\(expectedProt)）")
             }
-            guard let hdr = readBlock(1), hdr.count == bps, hdr[0..<8].elementsEqual("EFI PART".utf8) else {
-                return bad("GPT 主头无效")
-            }
-            let hsize = le32(hdr, 12)
-            if hsize < 92 || hsize > bps { return bad("GPT 主头长度无效") }
-            let myLba = le64(hdr, 24), altLba = le64(hdr, 32)
-            let firstUsable = le64(hdr, 40), lastUsable = le64(hdr, 48)
-            let partLba = le64(hdr, 72), num = le32(hdr, 80), esz = le32(hdr, 84)
+            let hdr = readBlock(1)
+            let perr = checkGPTHeader(hdr, bps, "主头")
+            if !perr.isEmpty { return bad(perr) }
+            let h = hdr!
+            let myLba = le64(h, 24), altLba = le64(h, 32)
+            let firstUsable = le64(h, 40), lastUsable = le64(h, 48)
+            let partLba = le64(h, 72), num = le32(h, 80), esz = le32(h, 84)
             if myLba != 1 || altLba != totalBlocks - 1 { return bad("GPT 主头 LBA 字段矛盾") }
             if num == 0 || num > 4096 || esz < 128 || esz > 1024 || (esz & (esz - 1)) != 0 {
                 return bad("GPT 分区项参数无效")
             }
-            let entBlocks = (num * esz + bps - 1) / bps
-            if partLba < 2 || partLba + entBlocks > totalBlocks - 1 {
+            let entBytes = num * esz
+            let entBlocks = (entBytes + bps - 1) / bps
+            // 无溢出范围检查：先验证 partLba 合法，再检查剩余块数足够
+            if partLba < 2 || partLba > totalBlocks - 1 || entBlocks > (totalBlocks - 1) - partLba {
                 return bad("GPT 主分区项区域越界")
             }
-            if firstUsable <= partLba + entBlocks - 1 || firstUsable > lastUsable {
+            if firstUsable < partLba + entBlocks || firstUsable > lastUsable {
                 return bad("GPT 可用区间字段矛盾")
             }
             if lastUsable > totalBlocks - 1 - entBlocks - 1 {
                 return bad("GPT 可用区间与备份分区表交叠")
             }
+            if isZero(h, 56, 16) { return bad("GPT 磁盘 GUID 为空") }
             var primaryBlocks: [[UInt8]] = []
             var raw: [UInt8] = []
             for k in 0..<entBlocks {
@@ -471,6 +549,9 @@ enum DiskWriter {
                 }
                 primaryBlocks.append(blk)
                 raw.append(contentsOf: blk)
+            }
+            if crc32(Array(raw[0..<entBytes])) != UInt32(le32(h, 88)) {
+                return bad("GPT 主分区项 CRC 校验失败")
             }
             var pranges: [(Int, Int, String)] = []
             for i in 0..<num {
@@ -481,7 +562,7 @@ enum DiskWriter {
                     continue
                 }
                 let s = le64(raw, eo + 32), en = le64(raw, eo + 40)
-                if s > en || s < firstUsable || en > lastUsable {
+                if s < 0 || en < 0 || s > en || s < firstUsable || en > lastUsable || en >= totalBlocks {
                     return bad("GPT 分区 #\(i + 1) 范围无效")
                 }
                 pranges.append((s * bps, (en + 1) * bps, "GPT 分区 #\(i + 1)"))
@@ -493,40 +574,48 @@ enum DiskWriter {
                     }
                 }
             }
+            let bakLba = totalBlocks - 1 - entBlocks
             let metaRanges: [(Int, Int, String)] = [
                 (partLba * bps, (partLba + entBlocks) * bps, "主 GPT 分区项区域"),
-                ((totalBlocks - 1 - entBlocks) * bps, totalBlocks * bps, "备份 GPT 分区表/头区域")
+                (bakLba * bps, totalBlocks * bps, "备份 GPT 分区表/头区域")
             ]
             for (ps, pe, _) in pranges {
                 for (ms, me, _) in metaRanges {
                     if ps < me && ms < pe { return bad("GPT 分区与分区表元数据交叠") }
                 }
             }
-            guard let bakHdr = readBlock(totalBlocks - 1), bakHdr.count == bps,
-                  bakHdr[0..<8].elementsEqual("EFI PART".utf8) else {
-                return bad("GPT 备份头无效")
-            }
-            let bHsize = le32(bakHdr, 12)
-            let bMy = le64(bakHdr, 24), bAlt = le64(bakHdr, 32)
-            let bFirst = le64(bakHdr, 40), bLast = le64(bakHdr, 48)
-            let bPart = le64(bakHdr, 72), bNum = le32(bakHdr, 80), bEsz = le32(bakHdr, 84)
-            if bHsize < 92 || bHsize > bps || bMy != totalBlocks - 1 || bAlt != 1
-                || bPart != totalBlocks - 1 - entBlocks || bNum != num || bEsz != esz
-                || bFirst != firstUsable || bLast != lastUsable {
+            let bakHdr = readBlock(totalBlocks - 1)
+            let berr = checkGPTHeader(bakHdr, bps, "备份头")
+            if !berr.isEmpty { return bad(berr) }
+            let bh = bakHdr!
+            let bMy = le64(bh, 24), bAlt = le64(bh, 32)
+            let bFirst = le64(bh, 40), bLast = le64(bh, 48)
+            let bPart = le64(bh, 72), bNum = le32(bh, 80), bEsz = le32(bh, 84)
+            if bMy != totalBlocks - 1 || bAlt != 1 || bPart != bakLba
+                || bNum != num || bEsz != esz || bFirst != firstUsable || bLast != lastUsable {
                 return bad("GPT 备份头字段与主头矛盾")
+            }
+            if !h[56..<72].elementsEqual(bh[56..<72]) {
+                return bad("GPT 主/备磁盘 GUID 不一致")
+            }
+            if UInt32(le32(bh, 88)) != UInt32(le32(h, 88)) {
+                return bad("GPT 主/备分区项 CRC 不一致")
             }
             var backupBlocks: [[UInt8]] = []
             var backupRaw: [UInt8] = []
             for k in 0..<entBlocks {
-                guard let blk = readBlock(totalBlocks - 1 - entBlocks + k), blk.count == bps else {
+                guard let blk = readBlock(bakLba + k), blk.count == bps else {
                     return bad("读 GPT 备份分区项失败")
                 }
                 backupBlocks.append(blk)
                 backupRaw.append(contentsOf: blk)
             }
+            if crc32(Array(backupRaw[0..<entBytes])) != UInt32(le32(bh, 88)) {
+                return bad("GPT 备份分区项 CRC 校验失败")
+            }
             if backupRaw != raw { return bad("GPT 主/备份分区项不一致") }
             var hasher = SHA256()
-            for blk in [block0, hdr] + primaryBlocks + [bakHdr] + backupBlocks {
+            for blk in [block0, h] + primaryBlocks + [bh] + backupBlocks {
                 hasher.update(data: Data(blk))
             }
             let fp = hasher.finalize().map { String(format: "%02x", $0) }.joined()
@@ -554,16 +643,25 @@ enum DiskWriter {
         return -1
     }
 
-    static func layoutFingerprint(dev: String, total: Int, bps: Int,
-                                  override: (targetOff: Int, inSector: Int, data: [UInt8])? = nil) -> String? {
-        let fd = openDiskRead(dev)
-        if fd < 0 { return nil }
-        defer { close(fd) }
+    static func preadFull(_ fd: Int32, _ n: Int, _ off: Int) -> [UInt8] {
+        var out = [UInt8]()
+        var pos = off
+        while out.count < n {
+            var chunk = [UInt8](repeating: 0, count: n - out.count)
+            let got = pread(fd, &chunk, n - out.count, off_t(pos))
+            if got <= 0 { return [] }
+            out.append(contentsOf: chunk[0..<got])
+            pos += got
+        }
+        return out
+    }
+
+    static func layoutAnalysisFd(_ fd: Int32, total: Int, bps: Int,
+                                 override: (targetOff: Int, inSector: Int, data: [UInt8])? = nil) -> LayoutAnalysis? {
         let targetBlock = override.map { $0.targetOff / bps }
         func readBlock(_ n: Int) -> [UInt8]? {
-            var buf = [UInt8](repeating: 0, count: bps)
-            let got = pread(fd, &buf, bps, off_t(n) * off_t(bps))
-            if got != bps { return nil }
+            let buf = preadFull(fd, bps, n * bps)
+            if buf.count != bps { return nil }
             if let ov = override, let tb = targetBlock, n == tb {
                 var b = buf
                 for i in 0..<512 { b[ov.inSector + i] = ov.data[ov.inSector + i] }
@@ -572,8 +670,49 @@ enum DiskWriter {
             return buf
         }
         guard let block0 = readBlock(0) else { return nil }
-        let res = analyzeLayout(block0: block0, readBlock: readBlock, totalBytes: total, bps: bps)
-        return res.valid ? res.fingerprint : nil
+        return analyzeLayout(block0: block0, readBlock: readBlock, totalBytes: total, bps: bps)
+    }
+
+    static func layoutFingerprint(dev: String, total: Int, bps: Int,
+                                  override: (targetOff: Int, inSector: Int, data: [UInt8])? = nil) -> String? {
+        let fd = openDiskRead(dev)
+        if fd < 0 { return nil }
+        defer { close(fd) }
+        guard let lay = layoutAnalysisFd(fd, total: total, bps: bps, override: override), lay.valid else {
+            return nil
+        }
+        return lay.fingerprint
+    }
+
+    static func targetState(_ lay: LayoutAnalysis?, targetBlock: [UInt8], bps: Int,
+                            targetOff: Int, targetLen: Int) -> (state: String, reason: String) {
+        guard let lay = lay, lay.valid else {
+            return ("forbidden", "分区布局无效/未知（\(lay?.error ?? "无法读取布局")），无法证明目标扇区空闲")
+        }
+        let tStart = targetOff, tEnd = targetOff + targetLen
+        for r in lay.ranges {
+            if r.start < tEnd && tStart < r.end {
+                if r.meta {
+                    return ("forbidden", "不支持的布局：目标扇区落在 \(r.desc)，写入会破坏 GPT 元数据；如已有旧备份请先恢复原文或换用 MBR/非 GPT 专用盘")
+                }
+                return ("occupied", "目标扇区落在 \(r.desc) 内")
+            }
+        }
+        if targetBlock.count != bps {
+            return ("forbidden", "读目标扇区失败，无法证明目标扇区空闲")
+        }
+        if !isZero(targetBlock, 0, bps) {
+            return ("occupied", "目标扇区已有数据")
+        }
+        return ("idle", "目标扇区位于所有分区/分区表元数据之外且当前为空")
+    }
+
+    static func layoutSnapshotFd(_ fd: Int32, total: Int, bps: Int, sectorOff: Int,
+                                 override: (targetOff: Int, inSector: Int, data: [UInt8])? = nil)
+        -> (lay: LayoutAnalysis?, target: [UInt8]) {
+        let lay = layoutAnalysisFd(fd, total: total, bps: bps, override: override)
+        let tb = preadFull(fd, bps, sectorOff)
+        return (lay, tb)
     }
 
     static func targetRegionStatus(block0: [UInt8], readBlock: (Int) -> [UInt8]?,
@@ -605,20 +744,13 @@ enum DiskWriter {
             return (false, "无法只读打开设备检查分区表（\(String(cString: strerror(errno)))(\(errno))）")
         }
         defer { close(fd) }
-        func readBlock(_ n: Int) -> [UInt8]? {
-            var buf = [UInt8](repeating: 0, count: bps)
-            let got = pread(fd, &buf, bps, off_t(n) * off_t(bps))
-            return got == bps ? buf : nil
-        }
-        guard let block0 = readBlock(0) else {
-            return (false, "无法只读读取首块检查分区表")
-        }
-        return targetRegionStatus(block0: block0, readBlock: readBlock,
-                                  totalBytes: total, bps: bps,
-                                  targetOff: sectorOff, targetLen: bps)
+        let lay = layoutAnalysisFd(fd, total: total, bps: bps)
+        let tb = preadFull(fd, bps, sectorOff)
+        let st = targetState(lay, targetBlock: tb, bps: bps, targetOff: sectorOff, targetLen: bps)
+        return (st.state == "idle", st.reason)
     }
 
-    // MARK: - 备份格式 v3 / 记录链（与 usbdisk.py / UsbDisk.cs 对齐）
+    // MARK: - 备份格式 v4 / 记录链（与 usbdisk.py / UsbDisk.cs 对齐）
 
     static func classifyKind(_ sectorPayload: [UInt8]) -> String {
         if sectorPayload.starts(with: sig) { return "snapshot" }
@@ -633,6 +765,7 @@ enum DiskWriter {
 
     static func intVal(_ j: [String: Any], _ k: String) -> Int? {
         guard let n = j[k] as? NSNumber, CFGetTypeID(n) != CFBooleanGetTypeID() else { return nil }
+        if CFNumberIsFloatType(n) { return nil } // 禁止浮点截断
         return n.intValue
     }
 
@@ -645,13 +778,74 @@ enum DiskWriter {
         return true
     }
 
-    /// 扫描备份目录找与当前盘面（sha256=origHash）对应的已验证 v3 记录，选最新 created_epoch
+    static func isStrictCreated(_ created: String, _ epoch: Int) -> Bool {
+        if epoch <= 0 || epoch > 4_102_444_800 { return false }
+        let f = DateFormatter()
+        f.locale = Locale(identifier: "en_US_POSIX")
+        f.dateFormat = "yyyy-MM-dd'T'HH:mm:ss"
+        f.isLenient = false
+        guard let d = f.date(from: created) else { return false }
+        return f.string(from: d) == created
+    }
+
+    static func validateRecordJSON(_ j: [String: Any], _ data: [UInt8]) -> Bool {
+        let strKeys = ["format", "kind", "media_id", "media_name", "id_source", "created",
+                       "sha256", "device", "layout_sha256", "post_sha256", "payload_sha256",
+                       "record_id", "chain_id", "prev_record_id", "prev_sha256", "status"]
+        for k in strKeys { if strVal(j, k) == nil { return false } }
+        let intKeys = ["total_bytes", "bps", "lba", "in_sector", "sector_offset",
+                       "data_len", "created_epoch"]
+        for k in intKeys { if intVal(j, k) == nil { return false } }
+        guard strVal(j, "format") == backupFormat,
+              let kind = strVal(j, "kind"), kind == "original" || kind == "snapshot",
+              strVal(j, "id_source") == "uuid",
+              strVal(j, "status") == "confirmed",
+              let mediaId = strVal(j, "media_id"), isHex(mediaId, 64),
+              let sha = strVal(j, "sha256"), isHex(sha, 64),
+              let layout = strVal(j, "layout_sha256"), isHex(layout, 64),
+              let post = strVal(j, "post_sha256"), isHex(post, 64),
+              let payload = strVal(j, "payload_sha256"), isHex(payload, 64),
+              let recId = strVal(j, "record_id"), isHex(recId, 32),
+              let chainId = strVal(j, "chain_id"), isHex(chainId, 32),
+              let prevId = strVal(j, "prev_record_id"),
+              let prevSha = strVal(j, "prev_sha256"),
+              let created = strVal(j, "created"),
+              let epoch = intVal(j, "created_epoch"),
+              let total = intVal(j, "total_bytes"), total > 0,
+              let bps = intVal(j, "bps"), bps >= 512, bps <= 65536, (bps & (bps - 1)) == 0,
+              let lba = intVal(j, "lba"), lba >= 0,
+              let inS = intVal(j, "in_sector"), inS >= 0, inS + 512 <= bps,
+              let so = intVal(j, "sector_offset"), so >= 0,
+              let dataLen = intVal(j, "data_len"), dataLen == bps, dataLen == data.count
+        else { return false }
+        if prevId.isEmpty != prevSha.isEmpty { return false }
+        if !prevId.isEmpty && !isHex(prevId, 32) { return false }
+        if !prevSha.isEmpty && !isHex(prevSha, 64) { return false }
+        if kind == "original" && !prevId.isEmpty { return false }
+        if kind == "snapshot" && !prevId.isEmpty && sha != prevSha { return false }
+        if !isStrictCreated(created, epoch) { return false }
+        if sha256Hex(Data(data)) != sha { return false }
+        let region = Array(data[inS..<(inS + 512)])
+        if classifyKind(region) != kind { return false }
+        return true
+    }
+
+    static func nonTargetEqual(_ a: [UInt8], _ b: [UInt8], _ inSector: Int) -> Bool {
+        if a.count != b.count { return false }
+        if a[0..<inSector] != b[0..<inSector] { return false }
+        if a[(inSector + 512)...] != b[(inSector + 512)...] { return false }
+        return true
+    }
+
+    /// 扫描备份目录找与当前盘面块对应的已确认 v4 记录并核验链连续性/邻区/目标摘要
     static func findPrevRecord(mediaId: String, total: Int, bps: Int, lba: Int, inSector: Int,
                                sectorOff: Int, layoutSha: String,
-                               origHash: String) -> (recordId: String, chainId: String, postSha: String)? {
+                               origBlock: [UInt8]) -> (recordId: String, chainId: String, postSha: String)? {
         let dir = backupDir()
         guard let names = try? FileManager.default.contentsOfDirectory(atPath: dir) else { return nil }
-        var best: (Int, String, String, String, String)? = nil // epoch, recordId, chainId, postSha, prev...
+        let origHash = sha256Hex(Data(origBlock))
+        let origTargetSha = sha256Hex(Data(origBlock[inSector..<(inSector + 512)]))
+        var best: (Int, String, String, String)? = nil
         for name in names where name.hasSuffix(".bak") {
             let path = dir + "/" + name
             guard let raw = try? Data(contentsOf: URL(fileURLWithPath: path)) else { continue }
@@ -662,31 +856,23 @@ enum DiskWriter {
             let hdrData = rest[rest.startIndex..<nl]
             guard let obj = try? JSONSerialization.jsonObject(with: Data(hdrData)),
                   let j = obj as? [String: Any] else { continue }
-            guard strVal(j, "format") == backupFormat,
-                  let kind = strVal(j, "kind"), kind == "original" || kind == "snapshot",
-                  strVal(j, "media_id") == mediaId,
-                  strVal(j, "id_source") == "uuid",
+            let data = [UInt8](rest[rest.index(after: nl)...])
+            guard validateRecordJSON(j, data) else { continue }
+            guard let mId = strVal(j, "media_id"), mId == mediaId,
                   intVal(j, "total_bytes") == total, intVal(j, "bps") == bps,
                   intVal(j, "lba") == lba, intVal(j, "in_sector") == inSector,
                   intVal(j, "sector_offset") == sectorOff,
                   strVal(j, "layout_sha256") == layoutSha,
                   strVal(j, "post_sha256") == origHash,
-                  let recId = strVal(j, "record_id"), isHex(recId, 32),
-                  let chainId = strVal(j, "chain_id"), isHex(chainId, 32),
-                  let epoch = intVal(j, "created_epoch"), epoch > 0,
-                  let shaField = strVal(j, "sha256"), isHex(shaField, 64),
-                  intVal(j, "data_len") == bps,
-                  inSector >= 0, inSector + 512 <= bps else { continue }
-            let data = [UInt8](rest[rest.index(after: nl)...])
-            guard data.count == bps, sha256Hex(Data(data)) == shaField else { continue }
-            let region = Array(data[inSector..<(inSector + 512)])
-            guard classifyKind(region) == kind else { continue }
+                  strVal(j, "payload_sha256") == origTargetSha,
+                  nonTargetEqual(data, origBlock, inSector),
+                  let epoch = intVal(j, "created_epoch"),
+                  let recId = strVal(j, "record_id"),
+                  let chainId = strVal(j, "chain_id") else { continue }
             if let b = best {
-                if (epoch, recId) > (b.0, b.1) {
-                    best = (epoch, recId, chainId, origHash, "")
-                }
+                if (epoch, recId) > (b.0, b.1) { best = (epoch, recId, chainId, origHash) }
             } else {
-                best = (epoch, recId, chainId, origHash, "")
+                best = (epoch, recId, chainId, origHash)
             }
         }
         guard let b = best else { return nil }
@@ -700,7 +886,8 @@ enum DiskWriter {
                                  payloadSha: String, chainId: String,
                                  prevRecordId: String, prevSha256: String,
                                  recordId: String = DiskWriter.randomHex32(),
-                                 created: String? = nil, createdEpoch: Int? = nil) -> Data? {
+                                 created: String? = nil, createdEpoch: Int? = nil,
+                                 status: String = "prepared") -> Data? {
         let header: [String: Any] = [
             "format": backupFormat,
             "kind": kind,
@@ -723,7 +910,8 @@ enum DiskWriter {
             "record_id": recordId,
             "chain_id": chainId,
             "prev_record_id": prevRecordId,
-            "prev_sha256": prevSha256
+            "prev_sha256": prevSha256,
+            "status": status
         ]
         guard let hb = try? JSONSerialization.data(withJSONObject: header, options: [.sortedKeys]) else {
             return nil
@@ -740,15 +928,16 @@ enum DiskWriter {
                                    total: Int, bps: Int, lba: Int, inSector: Int,
                                    sectorOff: Int, layoutSha: String, postSha: String,
                                    payloadSha: String, chainId: String,
-                                   prevRecordId: String, prevSha256: String) -> (name: String, err: String) {
+                                   prevRecordId: String, prevSha256: String) -> (name: String, path: String, err: String) {
         guard let bytes = buildBackupBytes(kind: kind, data: data, dev: dev,
                                            mediaId: mediaId, mediaName: mediaName,
                                            idSource: idSource, total: total, bps: bps,
                                            lba: lba, inSector: inSector, sectorOff: sectorOff,
                                            layoutSha: layoutSha, postSha: postSha,
                                            payloadSha: payloadSha, chainId: chainId,
-                                           prevRecordId: prevRecordId, prevSha256: prevSha256) else {
-            return ("", "生成备份内容失败")
+                                           prevRecordId: prevRecordId, prevSha256: prevSha256,
+                                           status: "prepared") else {
+            return ("", "", "生成备份内容失败")
         }
         let dir = backupDir()
         let tag = dev.split(separator: "/").last.map(String.init) ?? "disk"
@@ -760,10 +949,10 @@ enum DiskWriter {
             let fd = open(cand, O_CREAT | O_EXCL | O_WRONLY, 0o600)
             if fd >= 0 { tfd = fd; tmp = cand; break }
             if errno != EEXIST {
-                return ("", "无法创建临时备份文件：\(String(cString: strerror(errno)))(\(errno))")
+                return ("", "", "无法创建临时备份文件：\(String(cString: strerror(errno)))(\(errno))")
             }
         }
-        if tfd < 0 { return ("", "无法创建不重名的临时备份文件") }
+        if tfd < 0 { return ("", "", "无法创建不重名的临时备份文件") }
         var createdFinal = ""
         do {
             var off = 0
@@ -829,12 +1018,59 @@ enum DiskWriter {
                 throw NSError(domain: "DiskWriter", code: 2,
                               userInfo: [NSLocalizedDescriptionKey: "备份文件落盘后校验不一致"])
             }
-            return (finalPath.split(separator: "/").last.map(String.init) ?? finalPath, "")
+            return (finalPath.split(separator: "/").last.map(String.init) ?? finalPath, finalPath, "")
         } catch {
             if tfd >= 0 { close(tfd) }
             if !tmp.isEmpty { unlink(tmp) }
             if !createdFinal.isEmpty { unlink(createdFinal) }
-            return ("", error.localizedDescription)
+            return ("", "", error.localizedDescription)
+        }
+    }
+
+    /// 写入/回读验证成功后，把 prepared 记录原子更新为 confirmed；失败返回原因
+    static func confirmBackup(_ path: String) -> String {
+        do {
+            let raw = try Data(contentsOf: URL(fileURLWithPath: path))
+            let magic = Data(backupMagic.utf8)
+            guard raw.count > magic.count, raw.prefix(magic.count) == magic else {
+                return "确认记录格式错误"
+            }
+            let rest = raw.dropFirst(magic.count)
+            guard let nl = rest.firstIndex(of: 0x0A) else { return "确认记录头残缺" }
+            let hdrData = rest[rest.startIndex..<nl]
+            guard let obj = try? JSONSerialization.jsonObject(with: Data(hdrData)),
+                  var j = obj as? [String: Any] else { return "确认记录头无法解析" }
+            let dataBytes = [UInt8](rest[rest.index(after: nl)...])
+            guard validateRecordJSON({ var t = j; t["status"] = "confirmed"; return t }(), dataBytes) else {
+                return "确认前记录校验失败"
+            }
+            j["status"] = "confirmed"
+            guard let hb = try? JSONSerialization.data(withJSONObject: j, options: [.sortedKeys]) else {
+                return "确认记录序列化失败"
+            }
+            var newRaw = Data(backupMagic.utf8)
+            newRaw.append(hb); newRaw.append(0x0A); newRaw.append(contentsOf: dataBytes)
+            var tmp = ""
+            var tfd: Int32 = -1
+            for attempt in 0..<10000 {
+                let cand = path + ".confirm.\(getpid()).\(attempt).tmp"
+                let fd = open(cand, O_CREAT | O_EXCL | O_WRONLY, 0o600)
+                if fd >= 0 { tfd = fd; tmp = cand; break }
+                if errno != EEXIST { return "无法创建确认临时文件" }
+            }
+            if tfd < 0 { return "无法创建确认临时文件" }
+            defer { if !tmp.isEmpty { unlink(tmp) } }
+            let n = newRaw.withUnsafeBytes { write(tfd, $0.baseAddress, newRaw.count) }
+            if n != newRaw.count { close(tfd); return "写确认记录失败" }
+            if fsync(tfd) != 0 { let e = errno; close(tfd); return "确认记录同步失败：\(String(cString: strerror(e)))" }
+            if close(tfd) != 0 { return "确认记录关闭失败" }
+            if rename(tmp, path) != 0 { return "确认记录替换失败：\(String(cString: strerror(errno)))" }
+            tmp = ""
+            let rb = try Data(contentsOf: URL(fileURLWithPath: path))
+            guard rb == newRaw else { return "确认记录落盘校验不一致" }
+            return ""
+        } catch {
+            return "确认记录异常：\(error.localizedDescription)"
         }
     }
 
@@ -867,32 +1103,31 @@ enum DiskWriter {
             errMsg = "关闭失败（\(String(cString: strerror(errno)))(\(errno))）"
         }
         if !errMsg.isEmpty { return "失败（\(errMsg)）" }
+        // 已执行写回：后续任何无法验证的情况必须明确为“已写回但无法验证”
         let rfd = open(path, O_RDONLY)
         if rfd < 0 {
-            return "失败（写入后重新打开校验被拒：\(String(cString: strerror(errno)))(\(errno))）"
+            return "已写回但无法验证（回读打开被拒：\(String(cString: strerror(errno)))(\(errno))）"
         }
         let rcheck = confirmOpenedFd(dev: dev, fd: rfd, expectedId: expectedId,
                                      expectedTotal: expectedTotal, expectedBps: expectedBps,
                                      expectedLba: expectedLba)
         if !rcheck.isEmpty {
             close(rfd)
-            return "未执行（回读句柄无法确认原设备身份/几何：\(rcheck)）"
+            return "已写回但无法验证（回读句柄无法确认原设备身份/几何：\(rcheck)）"
         }
         var back = [UInt8](repeating: 0, count: bps)
         let rn = pread(rfd, &back, bps, off_t(off))
-        let rerr = errno
         let rcloseErr = close(rfd) != 0 ? errno : 0
-        if rn != bps { return "失败（回读短读 \(rn)/\(bps) 字节）" }
+        if rn != bps { return "已写回但无法验证（回读短读 \(rn)/\(bps) 字节）" }
         if back != orig {
             if let bad = (0..<bps).first(where: { back[$0] != orig[$0] }) {
-                return "失败（回读第 \(bad) 字节不一致）"
+                return "已写回但无法验证（回读第 \(bad) 字节不一致）"
             }
-            return "失败（回读不一致）"
+            return "已写回但无法验证（回读不一致）"
         }
         if rcloseErr != 0 {
-            return "失败（关闭回读句柄失败：\(String(cString: strerror(rcloseErr)))(\(rcloseErr))）"
+            return "已写回但无法验证（关闭回读句柄失败：\(String(cString: strerror(rcloseErr)))(\(rcloseErr))）"
         }
-        _ = rerr
         return "成功（已写回原扇区并回读一致）"
     }
 
@@ -950,7 +1185,6 @@ enum DiskWriter {
         let terr = validateTarget(dev, total: g.total, bps: g.bps)
         if !terr.isEmpty { msg = terr; return done() }
 
-        // 首次取身份仅用于建立基准（有确认期望时必须以期望身份为准，不能以换盘后的新身份为基准）
         guard let initialIdent = mediaIdentity(dev), initialIdent.source == "uuid" else {
             msg = "该盘缺少可靠介质标识（UUID），仅型号+容量+块长相同无法唯一确认，已拒绝操作（未修改原盘）"
             return done()
@@ -972,7 +1206,6 @@ enum DiskWriter {
         if !lockErr.isEmpty { msg = lockErr; return done() }
         defer { releaseLock(lockFd) }
 
-        // 锁内重新复核：基准始终为确认时的 baselineId，不接受换盘后的新身份
         let terr2 = validateTarget(dev, total: g.total, bps: g.bps)
         if !terr2.isEmpty { msg = terr2; return done() }
         guard let lockedIdent = mediaIdentity(dev) else { msg = "无法读取介质标识"; return done() }
@@ -988,20 +1221,46 @@ enum DiskWriter {
                                 baselineId: baselineId)
         if !eerr2.isEmpty { identityMismatch = true; msg = eerr2; return done() }
 
-        let idleRes = checkTargetIdle(dev: dev, total: g.total, bps: g.bps, sectorOff: off)
-        idle = idleRes.idle
-        idleReason = idleRes.reason
-        if !idle && !allowDedicated {
-            msg = "无法证明目标扇区空闲：\(idleRes.reason)。继续可能覆盖文件内容或分区元数据，"
-                + "已拒绝写入（未修改原盘）。请改用专用空盘，或在确认这是已备份的专用盘后明确确认。"
-            return done()
+        // 卸载前：用只读句柄取布局/目标状态快照
+        let preFd = openDiskRead(dev)
+        if preFd < 0 {
+            msg = "无法只读打开设备检查布局/目标状态"; return done()
         }
-
-        guard let layoutSha = layoutFingerprint(dev: dev, total: g.total, bps: g.bps) else {
-            msg = "无法读取有效磁盘分区布局（MBR/GPT 矛盾、越界或残缺），已中止写入"
+        let snapPre = layoutSnapshotFd(preFd, total: g.total, bps: g.bps, sectorOff: off)
+        close(preFd)
+        guard let layPre = snapPre.lay, layPre.valid else {
+            msg = "无法读取有效磁盘分区布局（MBR/GPT 矛盾、越界、CRC/GUID 错误或残缺），已中止写入"
                 + "（未修改原盘）；写入=未执行；验证=未执行；回退=不需要"
             return done()
         }
+        let stPre = targetState(layPre, targetBlock: snapPre.target, bps: g.bps,
+                                targetOff: off, targetLen: g.bps)
+        if stPre.state == "forbidden" {
+            msg = "\(stPre.reason)。已拒绝写入（未修改原盘）；写入=未执行；验证=未执行；回退=不需要"
+            return done()
+        }
+        if stPre.state == "occupied" && !allowDedicated {
+            msg = "无法证明目标扇区空闲：\(stPre.reason)。继续可能覆盖文件内容或分区元数据，"
+                + "已拒绝写入（未修改原盘）。请改用专用空盘，或在确认这是已备份的"
+                + "专用盘后明确确认。"
+            return done()
+        }
+        let layoutSha = layPre.fingerprint
+        let origPre = snapPre.target
+
+        // 卸载前再次核对身份，防止路径复用先卸载 B
+        let preUm = confirmDevice(dev: dev, expectedId: baselineId, expectedTotal: g.total,
+                                  expectedBps: g.bps, expectedLba: lba)
+        if !preUm.isEmpty {
+            msg = "卸载前核对设备身份/几何失败：\(preUm)，已停止（未卸载未修改）"
+            return done()
+        }
+        let eerr3 = expectError(dev: dev, total: g.total, bps: g.bps, lba: lba,
+                                inSector: inSector, expectId: expectId,
+                                expectTotal: expectTotal, expectBps: expectBps,
+                                expectLba: expectLba, expectInSector: expectInSector,
+                                baselineId: baselineId)
+        if !eerr3.isEmpty { identityMismatch = true; msg = eerr3; return done() }
 
         let umErr = unmountAndCheck(dev)
         if !umErr.isEmpty {
@@ -1030,26 +1289,56 @@ enum DiskWriter {
             msg = "设备身份/几何与确认时不一致（打开后核对：\(postOpenErr)），已取消操作（未修改原盘）"
             return done()
         }
+        let eerr4 = expectError(dev: dev, total: g.total, bps: g.bps, lba: lba,
+                                inSector: inSector, expectId: expectId,
+                                expectTotal: expectTotal, expectBps: expectBps,
+                                expectLba: expectLba, expectInSector: expectInSector,
+                                baselineId: baselineId)
+        if !eerr4.isEmpty { close(fd); identityMismatch = true; msg = eerr4; return done() }
 
-        var orig = [UInt8](repeating: 0, count: g.bps)
-        let n1 = pread(fd, &orig, g.bps, off_t(off))
-        if n1 != g.bps {
+        // 卸载后：用已核实句柄复核布局、目标状态与目标块内容
+        let snapPost = layoutSnapshotFd(fd, total: g.total, bps: g.bps, sectorOff: off)
+        guard let layPost = snapPost.lay, layPost.valid else {
             close(fd)
-            msg = "读原扇区失败（\(path)，读到 \(n1)/\(g.bps) 字节），未写入；"
-                + "写入=未执行；验证=未执行；回退=不需要"
+            msg = "卸载后无法读取有效分区布局（\((snapPost.lay?.error) ?? "未知")），已中止写入（未修改原盘）"
             return done()
         }
+        let stPost = targetState(layPost, targetBlock: snapPost.target, bps: g.bps,
+                                 targetOff: off, targetLen: g.bps)
+        if stPost.state == "forbidden" {
+            close(fd)
+            msg = "卸载后布局检查：\(stPost.reason)。已中止写入（未修改原盘）"
+            return done()
+        }
+        if layPost.fingerprint != layoutSha {
+            close(fd)
+            msg = "卸载后磁盘布局与卸载前不一致，已中止写入（未修改原盘）"
+            return done()
+        }
+        if snapPost.target != origPre {
+            close(fd)
+            identityMismatch = true
+            msg = "卸载后目标扇区内容与卸载前不一致（可能换盘或外部写入），已中止写入（未修改原盘）"
+            return done()
+        }
+        if stPost.state == "occupied" && !allowDedicated {
+            close(fd)
+            msg = "无法证明目标扇区空闲：\(stPost.reason)。已拒绝写入（未修改原盘）"
+            return done()
+        }
+        idle = stPost.state == "idle"
+        idleReason = stPost.reason
 
+        let orig = snapPost.target
         let payloadRegion = Array(orig[inSector..<(inSector + 512)])
         kind = classifyKind(payloadRegion)
         var expectedPost = orig
         for i in 0..<512 { expectedPost[inSector + i] = payload[i] }
         let postSha = sha256Hex(Data(expectedPost))
         let payloadSha = sha256Hex(Data(payload))
-        let origHash = sha256Hex(Data(orig))
         let prev = findPrevRecord(mediaId: baselineId, total: g.total, bps: g.bps, lba: lba,
                                   inSector: inSector, sectorOff: off, layoutSha: layoutSha,
-                                  origHash: origHash)
+                                  origBlock: orig)
         let chainId = prev?.chainId ?? randomHex32()
         let prevId = prev?.recordId ?? ""
         let prevSha = prev?.postSha ?? ""
@@ -1121,11 +1410,10 @@ enum DiskWriter {
                     close(rfd)
                     verifyErr = "回读句柄身份无法确认：\(rcheck)"
                 } else {
-                    var back = [UInt8](repeating: 0, count: g.bps)
-                    let n3 = pread(rfd, &back, g.bps, off_t(off))
+                    let back = preadFull(rfd, g.bps, off)
                     let closeErr = close(rfd) != 0 ? errno : 0
-                    if n3 != g.bps {
-                        verifyErr = "短读（只读到 \(n3)/\(g.bps) 字节）"
+                    if back.count != g.bps {
+                        verifyErr = "短读（只读到 \(back.count)/\(g.bps) 字节）"
                     } else if let bad = (0..<g.bps).first(where: { back[$0] != buf[$0] }) {
                         verifyErr = "第 \(bad) 字节不一致（读出 0x\(String(format: "%02x", back[bad]))"
                             + "，应为 0x\(String(format: "%02x", buf[bad]))）"
@@ -1142,6 +1430,18 @@ enum DiskWriter {
                                           expectedTotal: g.total, expectedBps: g.bps,
                                           expectedLba: lba)
             msg = "回读校验失败：写入=\(writeState)；验证=\(verifyState)；回退=\(rollbackState)"
+            return done()
+        }
+
+        // 写入与整块回读一致后，才把预备记录原子确认为 confirmed
+        let confirmErr = confirmBackup(saved.path)
+        if !confirmErr.isEmpty {
+            rollbackState = rollbackBlock(dev: dev, path: path, off: off, bps: g.bps,
+                                          orig: orig, expectedId: baselineId,
+                                          expectedTotal: g.total, expectedBps: g.bps,
+                                          expectedLba: lba)
+            verifyState = "一致（整块 \(g.bps) 字节）"
+            msg = "备份记录确认失败（\(confirmErr)）；写入=\(writeState)；验证=\(verifyState)；回退=\(rollbackState)"
             return done()
         }
 

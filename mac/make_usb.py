@@ -70,6 +70,17 @@ def list_disks():
             res.append(item)
         except Exception as e:
             res.append(dict(device=n, error=str(e), eligible=False))
+    # 同一外接盘列表中重复强介质标识（克隆卷/同读卡器换卡）无法区分，全部排除
+    id_counts = {}
+    for it in res:
+        mid = it.get('media_id') or ''
+        if it.get('eligible') and mid:
+            id_counts[mid] = id_counts.get(mid, 0) + 1
+    for it in res:
+        mid = it.get('media_id') or ''
+        if it.get('eligible') and mid and id_counts.get(mid, 0) > 1:
+            it['eligible'] = False
+            it['reason'] = '介质标识与其它外接盘重复（克隆卷/换卡），无法区分，已排除'
     return res
 
 

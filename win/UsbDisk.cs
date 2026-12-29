@@ -21,12 +21,13 @@ public sealed class DiskInfo
     public string Serial { get; set; } = "";
     public bool IsSystem { get; set; }
     public bool SystemKnown { get; set; }
+    public bool DuplicateSerial { get; set; }
     public long Sectors => Size / 512;
     public long Lba => Sectors - 2;
     public bool Removable => Media.Contains("Removable", StringComparison.OrdinalIgnoreCase)
                              || Interface.Contains("USB", StringComparison.OrdinalIgnoreCase);
-    public bool Eligible => SystemKnown && !IsSystem && Removable && Size > 0 && Sectors >= 4
-                            && !string.IsNullOrEmpty(Serial);
+    public bool Eligible => SystemKnown && !IsSystem && !DuplicateSerial && Removable
+                            && Size > 0 && Sectors >= 4 && UsbDisk.IsValidSerial(Serial);
     public string Label => $"PhysicalDrive{Index} | {Model} | WMI 估算 {Size / 1e9:F1} GB / 512B 扇区 {Sectors}";
 }
 
@@ -44,14 +45,18 @@ public sealed class TargetInfo
     public long SectorOffset;
 }
 
+public enum PreflightState { Idle, Occupied, Forbidden }
+
 public static class UsbDisk
 {
     private const string Sig = "Intel Raid ISM Cfg Sig. ";
     public const int PayloadLen = 512;
-    private const string BackupMagic = "TRSBAK3\n";
+    private const string BackupMagic = "TRSBAK4\n";
     private const string BackupMagicV2 = "TRSBAK2\n";
-    private const string BackupFormat = "trs-bak-3";
+    private const string BackupMagicV3 = "TRSBAK3\n";
+    private const string BackupFormat = "trs-bak-4";
     private const string BackupFormatV2 = "trs-bak-2";
+    private const string BackupFormatV3 = "trs-bak-3";
     private const uint IOCTL_STORAGE_QUERY_PROPERTY = 0x002D1400;
 
     public static byte[] BuildPayload(string cmd)
@@ -70,13 +75,16 @@ public static class UsbDisk
         var list = new List<DiskInfo>();
         string ps = "$sys = @(); $ok = $false; "
             + "try { $all = @(Get-Partition -ErrorAction Stop); "
-            + "$sv = Get-Partition -DriveLetter ($env:SystemDrive.TrimEnd(':')) -ErrorAction Stop | Select-Object -First 1; "
-            + "if ($null -eq $sv -or $null -eq $sv.DiskNumber) { throw 'no system volume' }; "
-            + "$flagsOk = $false; foreach ($p in $all) { if ($null -ne $p.IsSystem -or $null -ne $p.IsBoot) { $flagsOk = $true } }; "
+            + "if ($all.Count -eq 0) { throw 'no partitions' }; "
+            + "$flagsOk = $true; foreach ($p in $all) { if ($null -eq $p.IsSystem -or $null -eq $p.IsBoot) { $flagsOk = $false } }; "
             + "if (-not $flagsOk) { throw 'flags missing' }; "
-            + "$boot = @($all | Where-Object { $_.IsSystem -eq $true -or $_.IsBoot -eq $true }); "
-            + "if ($boot.Count -eq 0) { throw 'no boot/system partition' }; "
-            + "$sys += [int]$sv.DiskNumber; foreach ($p in $boot) { if ($null -eq $p.DiskNumber) { throw 'bad disk number' }; $sys += [int]$p.DiskNumber }; "
+            + "$sysParts = @($all | Where-Object { $_.IsSystem -eq $true }); "
+            + "$bootParts = @($all | Where-Object { $_.IsBoot -eq $true }); "
+            + "if ($sysParts.Count -eq 0 -or $bootParts.Count -eq 0) { throw 'missing system or boot partition' }; "
+            + "$sv = Get-Partition -DriveLetter ($env:SystemDrive.TrimEnd(':')) -ErrorAction Stop | Select-Object -First 1; "
+            + "if ($null -eq $sv -or $null -eq $sv.DiskNumber -or $null -eq $sv.IsSystem -or $null -eq $sv.IsBoot) { throw 'bad system volume' }; "
+            + "$sys += [int]$sv.DiskNumber; "
+            + "foreach ($p in @($sysParts + $bootParts)) { if ($null -eq $p.DiskNumber) { throw 'bad disk number' }; $sys += [int]$p.DiskNumber }; "
             + "$ok = $true } catch { $ok = $false; $sys = @() }; "
             + "$sys = @($sys | Select-Object -Unique); "
             + "Get-CimInstance Win32_DiskDrive | Select-Object Index,Model,Size,InterfaceType,MediaType,SerialNumber,"
@@ -119,7 +127,48 @@ public static class UsbDisk
             }
         }
         catch { }
+        var counts = new Dictionary<string, int>(StringComparer.OrdinalIgnoreCase);
+        foreach (var d in list)
+        {
+            if (IsValidSerial(d.Serial))
+            {
+                var k = d.Serial.Trim();
+                counts[k] = counts.TryGetValue(k, out var c) ? c + 1 : 1;
+            }
+        }
+        foreach (var d in list)
+        {
+            if (IsValidSerial(d.Serial))
+            {
+                var k = d.Serial.Trim();
+                d.DuplicateSerial = counts.TryGetValue(k, out var c) && c > 1;
+            }
+        }
         return list;
+    }
+
+    public static bool IsValidSerial(string? serial)
+    {
+        if (serial == null) return false;
+        var t = serial.Trim();
+        if (t.Length < 4) return false;
+        var low = t.ToLowerInvariant();
+        if (low == "none" || low == "unknown" || low == "n/a" || low == "na" || low == "null"
+            || low == "nil" || low == "default" || low == "not set" || low == "notset") return false;
+        var compact = new string(t.Where(c => !char.IsWhiteSpace(c) && c != '-' && c != '_').ToArray());
+        if (compact.Length == 0) return false;
+        if (compact.All(c => c == '0') || compact.All(c => char.ToLowerInvariant(c) == 'f')) return false;
+        if (compact.All(c => c == compact[0])) return false;
+        return true;
+    }
+
+    private static bool JsonBoolStrict(JsonElement e, string name, out bool val)
+    {
+        val = false;
+        if (!e.TryGetProperty(name, out var v)) return false;
+        if (v.ValueKind == JsonValueKind.True) { val = true; return true; }
+        if (v.ValueKind == JsonValueKind.False) return true;
+        return false;
     }
 
     private static bool JsonBool(JsonElement e, string name)
@@ -139,16 +188,19 @@ public static class UsbDisk
             if (s.ValueKind == JsonValueKind.Number) size = s.GetInt64();
             else long.TryParse(s.ToString(), out size);
         }
+        bool hasSys = JsonBoolStrict(e, "IsSystem", out bool isSys);
+        bool hasKnown = JsonBoolStrict(e, "SystemKnown", out bool skVal);
+        bool systemKnown = hasSys && hasKnown && skVal;
         return new DiskInfo
         {
-            Index = e.TryGetProperty("Index", out var i) ? i.GetInt32() : 0,
-            Model = e.TryGetProperty("Model", out var m) ? (m.GetString() ?? "").Trim() : "",
+            Index = e.TryGetProperty("Index", out var i) && i.ValueKind == JsonValueKind.Number ? i.GetInt32() : 0,
+            Model = e.TryGetProperty("Model", out var m) && m.ValueKind == JsonValueKind.String ? (m.GetString() ?? "").Trim() : "",
             Size = size,
-            Interface = e.TryGetProperty("InterfaceType", out var it) ? (it.GetString() ?? "") : "",
-            Media = e.TryGetProperty("MediaType", out var mt) ? (mt.GetString() ?? "") : "",
-            Serial = e.TryGetProperty("SerialNumber", out var sn) ? (sn.GetString() ?? "").Trim() : "",
-            IsSystem = JsonBool(e, "IsSystem"),
-            SystemKnown = JsonBool(e, "SystemKnown")
+            Interface = e.TryGetProperty("InterfaceType", out var it) && it.ValueKind == JsonValueKind.String ? (it.GetString() ?? "") : "",
+            Media = e.TryGetProperty("MediaType", out var mt) && mt.ValueKind == JsonValueKind.String ? (mt.GetString() ?? "") : "",
+            Serial = e.TryGetProperty("SerialNumber", out var sn) && sn.ValueKind == JsonValueKind.String ? (sn.GetString() ?? "").Trim() : "",
+            IsSystem = isSys,
+            SystemKnown = systemKnown
         };
     }
 
@@ -330,9 +382,9 @@ public static class UsbDisk
             model = (vendor + " " + product).Trim();
             if (model.Length == 0) model = product;
             serial = ser;
-            if (serial.Length == 0)
+            if (!IsValidSerial(serial))
             {
-                err = "设备缺少序列号，无法可靠确认介质身份"; return false;
+                err = "设备序列号为空或占位值，无法可靠确认介质身份"; return false;
             }
             if (model.Length == 0) { err = "设备缺少型号，无法确定介质标识"; return false; }
             return true;
@@ -425,9 +477,14 @@ public static class UsbDisk
             return false;
         }
         if (d.Size <= 0 || d.Sectors < 4) { err = $"PhysicalDrive{index} 容量无效或过小，已拒绝操作"; return false; }
-        if (string.IsNullOrEmpty((d.Serial ?? "").Trim()))
+        if (!IsValidSerial(d.Serial))
         {
-            err = $"PhysicalDrive{index} 缺少可靠序列号，无法唯一确认介质身份，已拒绝操作";
+            err = $"PhysicalDrive{index} 缺少可靠序列号（空或占位值），无法唯一确认介质身份，已拒绝操作";
+            return false;
+        }
+        if (d.DuplicateSerial)
+        {
+            err = $"检测到多个物理磁盘使用相同序列号（'{d.Serial}'），可能克隆卷或同读卡器换卡，无法区分物理介质，已拒绝操作";
             return false;
         }
         info = d; return true;
@@ -481,12 +538,54 @@ public static class UsbDisk
     private sealed class BackupMeta
     {
         public string Format = "", Kind = "", MediaId = "", MediaName = "", IdSource = "";
-        public string Created = "", Sha256 = "", Device = "";
+        public string Created = "", Sha256 = "", Device = "", Status = "";
         public string LayoutSha256 = "", PostSha256 = "", PayloadSha256 = "";
         public string RecordId = "", ChainId = "", PrevRecordId = "", PrevSha256 = "";
         public long TotalBytes = -1, Bps = -1, Lba = -1, InSector = -1, SectorOffset = -1, DataLen = -1;
         public long CreatedEpoch = -1;
         public byte[] Data = Array.Empty<byte>();
+    }
+
+    private static Dictionary<string, object> MetaHeaderDict(BackupMeta m)
+    {
+        return new Dictionary<string, object>
+        {
+            ["format"] = m.Format,
+            ["kind"] = m.Kind,
+            ["media_id"] = m.MediaId,
+            ["media_name"] = m.MediaName,
+            ["id_source"] = m.IdSource,
+            ["total_bytes"] = m.TotalBytes,
+            ["bps"] = m.Bps,
+            ["lba"] = m.Lba,
+            ["in_sector"] = m.InSector,
+            ["sector_offset"] = m.SectorOffset,
+            ["created"] = m.Created,
+            ["created_epoch"] = m.CreatedEpoch,
+            ["sha256"] = m.Sha256,
+            ["data_len"] = m.DataLen,
+            ["device"] = m.Device,
+            ["layout_sha256"] = m.LayoutSha256,
+            ["post_sha256"] = m.PostSha256,
+            ["payload_sha256"] = m.PayloadSha256,
+            ["record_id"] = m.RecordId,
+            ["chain_id"] = m.ChainId,
+            ["prev_record_id"] = m.PrevRecordId,
+            ["prev_sha256"] = m.PrevSha256,
+            ["status"] = m.Status
+        };
+    }
+
+    private static byte[] BuildRawFromMeta(BackupMeta m)
+    {
+        var hb = JsonSerializer.SerializeToUtf8Bytes(MetaHeaderDict(m));
+        using var ms = new MemoryStream();
+        var magic = Encoding.ASCII.GetBytes(BackupMagic);
+        ms.Write(magic, 0, magic.Length);
+        ms.Write(hb, 0, hb.Length);
+        ms.WriteByte((byte)'\n');
+        ms.Write(m.Data, 0, m.Data.Length);
+        return ms.ToArray();
     }
 
     private static byte[] BuildBackupBytes(string kind, byte[] data, DiskInfo di, string mediaId,
@@ -519,7 +618,8 @@ public static class UsbDisk
             ["record_id"] = Guid.NewGuid().ToString("N"),
             ["chain_id"] = chainId,
             ["prev_record_id"] = prevRecordId,
-            ["prev_sha256"] = prevSha256
+            ["prev_sha256"] = prevSha256,
+            ["status"] = "prepared"
         };
         var hb = JsonSerializer.SerializeToUtf8Bytes(hdr);
         using var ms = new MemoryStream();
@@ -571,14 +671,21 @@ public static class UsbDisk
         var magic2 = Encoding.ASCII.GetBytes(BackupMagicV2);
         if (raw.Length > magic2.Length && raw.AsSpan(0, magic2.Length).SequenceEqual(magic2))
         {
-            err = "旧版备份格式 TRSBAK2 / trs-bak-2（上一版本生成）与当前 TRSBAK3 / trs-bak-3 不兼容："
-                + "缺少记录链与严格时间字段，已拒绝；请重新制作备份";
+            err = "旧版备份格式 TRSBAK2 / trs-bak-2（更早版本生成）与当前 TRSBAK4 / trs-bak-4 不兼容，"
+                + "已拒绝；请重新制作备份";
+            return false;
+        }
+        var magic3 = Encoding.ASCII.GetBytes(BackupMagicV3);
+        if (raw.Length > magic3.Length && raw.AsSpan(0, magic3.Length).SequenceEqual(magic3))
+        {
+            err = "旧版备份格式 TRSBAK3 / trs-bak-3（上一版本生成，缺少状态/CRC 校验）与当前 TRSBAK4 / trs-bak-4 不兼容，"
+                + "已拒绝；请重新制作备份";
             return false;
         }
         var magic = Encoding.ASCII.GetBytes(BackupMagic);
         if (raw.Length <= magic.Length || !raw.AsSpan(0, magic.Length).SequenceEqual(magic))
         {
-            err = "未识别的备份格式（缺少 TRSBAK3 头，可能是更旧版本或残缺文件）";
+            err = "未识别的备份格式（缺少 TRSBAK4 头，可能是更旧版本或残缺文件）";
             return false;
         }
         int nl = Array.IndexOf(raw, (byte)'\n', magic.Length);
@@ -605,7 +712,8 @@ public static class UsbDisk
                 || !TryGetStr(r, "record_id", out meta.RecordId)
                 || !TryGetStr(r, "chain_id", out meta.ChainId)
                 || !TryGetStr(r, "prev_record_id", out meta.PrevRecordId)
-                || !TryGetStr(r, "prev_sha256", out meta.PrevSha256))
+                || !TryGetStr(r, "prev_sha256", out meta.PrevSha256)
+                || !TryGetStr(r, "status", out meta.Status))
             {
                 err = "备份文件头字段缺失或类型错误"; return false;
             }
@@ -626,8 +734,11 @@ public static class UsbDisk
         Array.Copy(raw, dataOff, meta.Data, 0, meta.Data.Length);
         if (meta.Format == BackupFormatV2)
         {
-            err = "旧版备份格式 trs-bak-2（上一版本生成）与当前 trs-bak-3 不兼容："
-                + "缺少记录链与严格时间字段，已拒绝；请重新制作备份"; return false;
+            err = "旧版备份格式 trs-bak-2（更早版本生成）与当前 trs-bak-4 不兼容，已拒绝；请重新制作备份"; return false;
+        }
+        if (meta.Format == BackupFormatV3)
+        {
+            err = "旧版备份格式 trs-bak-3（上一版本生成，缺少状态/CRC 校验）与当前 trs-bak-4 不兼容，已拒绝；请重新制作备份"; return false;
         }
         if (meta.Format != BackupFormat) { err = $"不支持的备份格式：{meta.Format}"; return false; }
         if (meta.Kind != "original" && meta.Kind != "snapshot") { err = $"备份类型无法识别：{meta.Kind}"; return false; }
@@ -647,6 +758,11 @@ public static class UsbDisk
         { err = "备份前序记录字段不完整"; return false; }
         if (meta.Kind == "original" && meta.PrevRecordId.Length != 0)
         { err = "原始备份不应带前序记录"; return false; }
+        if (meta.Status != "prepared" && meta.Status != "confirmed")
+        { err = $"备份状态字段无效：{meta.Status}（需 prepared/confirmed）"; return false; }
+        if (meta.Kind == "snapshot" && meta.PrevRecordId.Length != 0
+            && !string.Equals(meta.Sha256, meta.PrevSha256, StringComparison.OrdinalIgnoreCase))
+        { err = "快照前序校验值与实际原块 sha256 不一致（断链）"; return false; }
         if (!ValidateCreated(meta.Created, meta.CreatedEpoch))
         { err = "备份时间字段无效（需严格 yyyy-MM-ddTHH:mm:ss 且时间戳合法）"; return false; }
         if (meta.TotalBytes <= 0) { err = "备份容量字段无效"; return false; }
@@ -678,6 +794,11 @@ public static class UsbDisk
         var kind = ClassifySectorKind(m.Data, (int)m.InSector);
         if (kind != m.Kind)
         { err = $"备份类型与内容不一致（头为 {m.Kind}，内容判定为 {kind}）"; return false; }
+        if (m.Status != "prepared" && m.Status != "confirmed")
+        { err = "备份状态无效"; return false; }
+        if (m.Kind == "snapshot" && m.PrevRecordId.Length != 0
+            && !string.Equals(m.Sha256, m.PrevSha256, StringComparison.OrdinalIgnoreCase))
+        { err = "快照前序校验值与实际原块 sha256 不一致（断链）"; return false; }
         return true;
     }
 
@@ -686,10 +807,12 @@ public static class UsbDisk
                                               long sectorOff, out string err)
     {
         err = "";
-        if (string.IsNullOrEmpty(di.Serial) || !string.IsNullOrEmpty(m.IdSource) && m.IdSource != "serial")
-        { err = "当前盘或备份介质标识不足（缺少序列号），无法唯一确认，拒绝恢复"; return false; }
+        if (!IsValidSerial(di.Serial))
+        { err = "当前盘介质标识不足（缺少有效序列号），无法唯一确认，拒绝恢复"; return false; }
         if (string.IsNullOrEmpty(curId)) { err = "无法确定当前盘的介质标识，拒绝恢复"; return false; }
         if (!ValidateBackupRecord(m, out err)) return false;
+        if (m.Status != "confirmed")
+        { err = $"备份状态为 {m.Status}（预备/未回读确认的记录），拒绝恢复"; return false; }
         if (m.IdSource != "serial") { err = "备份介质标识不足（缺少序列号），拒绝恢复"; return false; }
         if (m.MediaId != curId) { err = "备份不属于当前盘（介质标识不匹配），拒绝恢复"; return false; }
         if (m.TotalBytes != total)
@@ -728,9 +851,24 @@ public static class UsbDisk
         catch { return Array.Empty<string>(); }
     }
 
-    private static BackupMeta? FindPrevRecord(string bdir, HandleIdentity hi,
-                                              string layoutSha, string origHash)
+    private static bool NonTargetEqual(byte[] a, byte[] b, int inSector)
     {
+        if (a.Length != b.Length) return false;
+        for (int i = 0; i < a.Length; i++)
+        {
+            if (i >= inSector && i < inSector + PayloadLen) continue;
+            if (a[i] != b[i]) return false;
+        }
+        return true;
+    }
+
+    private static BackupMeta? FindPrevRecord(string bdir, HandleIdentity hi,
+                                              string layoutSha, byte[] origBlock)
+    {
+        var origHash = Sha256Hex(origBlock);
+        var origTarget = new byte[PayloadLen];
+        Array.Copy(origBlock, hi.InSector, origTarget, 0, PayloadLen);
+        var origTargetSha = Sha256Hex(origTarget);
         BackupMeta? best = null;
         foreach (var f in ScanBackupFiles(bdir))
         {
@@ -739,11 +877,14 @@ public static class UsbDisk
                 var raw = File.ReadAllBytes(f);
                 if (!TryParseBackup(raw, out var m, out _)) continue;
                 if (!ValidateBackupRecord(m, out _)) continue;
+                if (m.Status != "confirmed") continue;
                 if (m.MediaId != hi.MediaId || m.IdSource != "serial") continue;
                 if (m.TotalBytes != hi.Len || m.Bps != hi.Bps || m.Lba != hi.Lba
                     || m.InSector != hi.InSector || m.SectorOffset != hi.SectorOff) continue;
                 if (!string.Equals(m.LayoutSha256, layoutSha, StringComparison.OrdinalIgnoreCase)) continue;
                 if (!string.Equals(m.PostSha256, origHash, StringComparison.OrdinalIgnoreCase)) continue;
+                if (!string.Equals(m.PayloadSha256, origTargetSha, StringComparison.OrdinalIgnoreCase)) continue;
+                if (!NonTargetEqual(m.Data, origBlock, (int)hi.InSector)) continue;
                 if (best == null || m.CreatedEpoch > best.CreatedEpoch
                     || (m.CreatedEpoch == best.CreatedEpoch
                         && string.CompareOrdinal(m.RecordId, best.RecordId) > 0))
@@ -756,12 +897,13 @@ public static class UsbDisk
         return best;
     }
 
-    private static HashSet<string> AllowedPostStates(BackupMeta header, string bdir)
+    private static List<(BackupMeta header, byte[] data)> AllowedPostStates(BackupMeta header, string bdir)
     {
-        var allowed = new HashSet<string>(StringComparer.OrdinalIgnoreCase) { header.PostSha256 };
-        var records = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase)
+        var result = new List<(BackupMeta, byte[])>();
+        if (header.Status != "confirmed") return result;
+        var records = new Dictionary<string, (BackupMeta h, byte[] d)>(StringComparer.OrdinalIgnoreCase)
         {
-            [header.RecordId] = header.PostSha256
+            [header.RecordId] = (header, header.Data)
         };
         bool changed = true;
         while (changed)
@@ -774,6 +916,7 @@ public static class UsbDisk
                     var raw = File.ReadAllBytes(f);
                     if (!TryParseBackup(raw, out var h, out _)) continue;
                     if (!ValidateBackupRecord(h, out _)) continue;
+                    if (h.Status != "confirmed") continue;
                     if (h.Kind != "snapshot") continue;
                     if (!string.Equals(h.ChainId, header.ChainId, StringComparison.OrdinalIgnoreCase)) continue;
                     if (!string.Equals(h.MediaId, header.MediaId, StringComparison.OrdinalIgnoreCase)
@@ -783,16 +926,21 @@ public static class UsbDisk
                         || !string.Equals(h.LayoutSha256, header.LayoutSha256, StringComparison.OrdinalIgnoreCase))
                         continue;
                     if (records.ContainsKey(h.RecordId)) continue;
-                    if (!records.TryGetValue(h.PrevRecordId, out var prevPost)) continue;
-                    if (!string.Equals(prevPost, h.PrevSha256, StringComparison.OrdinalIgnoreCase)) continue;
-                    records[h.RecordId] = h.PostSha256;
-                    allowed.Add(h.PostSha256);
+                    if (!records.TryGetValue(h.PrevRecordId, out var prev)) continue;
+                    if (!string.Equals(prev.h.PostSha256, h.PrevSha256, StringComparison.OrdinalIgnoreCase)) continue;
+                    if (!string.Equals(h.Sha256, h.PrevSha256, StringComparison.OrdinalIgnoreCase)) continue;
+                    if (!NonTargetEqual(h.Data, prev.d, (int)h.InSector)) continue;
+                    var target = new byte[PayloadLen];
+                    Array.Copy(h.Data, h.InSector, target, 0, PayloadLen);
+                    if (!string.Equals(Sha256Hex(target), prev.h.PayloadSha256, StringComparison.OrdinalIgnoreCase)) continue;
+                    records[h.RecordId] = (h, h.Data);
                     changed = true;
                 }
                 catch { continue; }
             }
         }
-        return allowed;
+        foreach (var kv in records.Values) result.Add((kv.Item1, kv.Item2));
+        return result;
     }
 
     // ── 设备级共享锁（ProgramData，跨用户/HOME）──
@@ -847,6 +995,43 @@ public static class UsbDisk
     private static uint U32(byte[] b, int o) => BinaryPrimitives.ReadUInt32LittleEndian(b.AsSpan(o, 4));
     private static ulong U64(byte[] b, int o) => BinaryPrimitives.ReadUInt64LittleEndian(b.AsSpan(o, 8));
 
+    private static readonly uint[] Crc32Table = BuildCrc32Table();
+
+    private static uint[] BuildCrc32Table()
+    {
+        var t = new uint[256];
+        for (uint i = 0; i < 256; i++)
+        {
+            uint c = i;
+            for (int k = 0; k < 8; k++) c = (c & 1) != 0 ? 0xEDB88320u ^ (c >> 1) : c >> 1;
+            t[i] = c;
+        }
+        return t;
+    }
+
+    private static uint Crc32(byte[] data, int offset, int count)
+    {
+        uint c = 0xFFFFFFFFu;
+        for (int i = offset; i < offset + count; i++)
+            c = Crc32Table[(c ^ data[i]) & 0xFF] ^ (c >> 8);
+        return c ^ 0xFFFFFFFFu;
+    }
+
+    private static string CheckGptHeader(byte[]? hdr, long bs, string label)
+    {
+        if (hdr == null || hdr.Length != bs || hdr.Length < 92
+            || Encoding.ASCII.GetString(hdr, 0, 8) != "EFI PART")
+            return $"GPT {label}无效";
+        long hsize = U32(hdr, 12);
+        if (hsize < 92 || hsize > bs) return $"GPT {label}长度无效";
+        var tmp = new byte[hsize];
+        Array.Copy(hdr, tmp, (int)hsize);
+        tmp[16] = tmp[17] = tmp[18] = tmp[19] = 0;
+        if (Crc32(tmp, 0, (int)hsize) != U32(hdr, 16))
+            return $"GPT {label} CRC 校验失败";
+        return "";
+    }
+
     private static LayoutAnalysis AnalyzeLayout(byte[]? block0, Func<long, byte[]?> readBlock,
                                                 long totalBytes, long bs)
     {
@@ -855,7 +1040,6 @@ public static class UsbDisk
         if (bs < 512 || bs > 65536 || (bs & (bs - 1)) != 0) return Bad("块长无效");
         if (totalBytes <= 0 || totalBytes % bs != 0) return Bad("磁盘容量无效");
         long totalBlocks = totalBytes / bs;
-        long total512 = totalBytes / 512;
         if (block0[510] != 0x55 || block0[511] != 0xAA) return Bad("首块无有效分区表签名");
         var entries = new List<(int type, uint start, uint count, long a, long b)>();
         for (int i = 0; i < 4; i++)
@@ -869,17 +1053,15 @@ public static class UsbDisk
                 return Bad($"MBR 表项状态位无效（0x{status:X2}）");
             if (ptype == 0)
             {
-                if (start != 0 || count != 0) return Bad("MBR 空表项残留非零起始/扇区数");
+                if (start != 0 || count != 0) return Bad("MBR 空表项残留非零起始/块数");
                 continue;
             }
             if (start == 0 || count == 0)
-                return Bad($"MBR 表项残缺（类型 0x{ptype:X2}，起始 {start}，扇区数 {count}）");
-            long a = (long)start * 512;
-            long b = ((long)start + count) * 512;
-            if (a % bs != 0 || b % bs != 0)
-                return Bad($"MBR 分区未对齐逻辑块边界（{a}..{b}，块长 {bs}）");
-            if (a >= totalBytes || b > totalBytes)
-                return Bad($"MBR 分区越界（{a}..{b}，磁盘 {totalBytes} 字节）");
+                return Bad($"MBR 表项残缺（类型 0x{ptype:X2}，起始 {start}，块数 {count}）");
+            if (start >= totalBlocks || count > totalBlocks - start)
+                return Bad($"MBR 分区越界（起始块 {start}，块数 {count}，磁盘 {totalBlocks} 块）");
+            long a = (long)start * bs;
+            long b = ((long)start + count) * bs;
             entries.Add((ptype, start, count, a, b));
         }
         if (entries.Count == 0) return Bad("无有效分区表项（空/无效 MBR）");
@@ -892,28 +1074,30 @@ public static class UsbDisk
         {
             if (entries.Count != 1) return Bad("GPT 保护分区与其它 MBR 表项矛盾");
             var e0 = entries[0];
-            long expectedProt = total512 - 1;
-            if (e0.start != 1 || !(e0.count == expectedProt || e0.count == 0xFFFFFFFF || e0.count > expectedProt))
-                return Bad($"GPT 保护分区范围异常（起始 {e0.start}，扇区数 {e0.count}）");
+            long expectedProt = Math.Min(totalBlocks - 1, 0xFFFFFFFFL);
+            if (e0.start != 1 || e0.count != expectedProt)
+                return Bad($"GPT 保护分区范围异常（起始逻辑块 {e0.start}，块数 {e0.count}，应为 1/{expectedProt}）");
             var hdr = readBlock(1);
-            if (hdr == null || hdr.Length != bs || Encoding.ASCII.GetString(hdr, 0, 8) != "EFI PART")
-                return Bad("GPT 主头无效");
-            long hsize = U32(hdr, 12);
-            if (hsize < 92 || hsize > bs) return Bad("GPT 主头长度无效");
-            long myLba = (long)U64(hdr, 24), altLba = (long)U64(hdr, 32);
-            long firstUsable = (long)U64(hdr, 40), lastUsable = (long)U64(hdr, 48);
-            long partLba = (long)U64(hdr, 72);
-            long num = U32(hdr, 80), esz = U32(hdr, 84);
+            string perr = CheckGptHeader(hdr, bs, "主头");
+            if (perr.Length > 0) return Bad(perr);
+            var h = hdr!;
+            long myLba = (long)U64(h, 24), altLba = (long)U64(h, 32);
+            long firstUsable = (long)U64(h, 40), lastUsable = (long)U64(h, 48);
+            ulong partLbaU = U64(h, 72);
+            long num = U32(h, 80), esz = U32(h, 84);
             if (myLba != 1 || altLba != totalBlocks - 1) return Bad("GPT 主头 LBA 字段矛盾");
             if (num == 0 || num > 4096 || esz < 128 || esz > 1024 || (esz & (esz - 1)) != 0)
                 return Bad("GPT 分区项参数无效");
-            long entBlocks = (num * esz + bs - 1) / bs;
-            if (partLba < 2 || partLba + entBlocks > totalBlocks - 1)
+            long entBytes = num * esz;
+            long entBlocks = (entBytes + bs - 1) / bs;
+            if (partLbaU < 2 || partLbaU > (ulong)(totalBlocks - 1) || (ulong)entBlocks > (ulong)(totalBlocks - 1) - partLbaU)
                 return Bad("GPT 主分区项区域越界");
-            if (firstUsable <= partLba + entBlocks - 1 || firstUsable > lastUsable)
+            long partLba = (long)partLbaU;
+            if (firstUsable < partLba + entBlocks || firstUsable > lastUsable)
                 return Bad("GPT 可用区间字段矛盾");
             if (lastUsable > totalBlocks - 1 - entBlocks - 1)
                 return Bad("GPT 可用区间与备份分区表交叠");
+            if (IsZero(h, 56, 16)) return Bad("GPT 磁盘 GUID 为空");
             var primaryBlocks = new List<byte[]>();
             using var raw = new MemoryStream();
             for (long k = 0; k < entBlocks; k++)
@@ -924,6 +1108,8 @@ public static class UsbDisk
                 raw.Write(blk, 0, blk.Length);
             }
             var rawArr = raw.ToArray();
+            if (Crc32(rawArr, 0, (int)entBytes) != U32(h, 88))
+                return Bad("GPT 主分区项 CRC 校验失败");
             var pranges = new List<(long s, long e, string d)>();
             for (int i = 0; i < (int)num; i++)
             {
@@ -935,7 +1121,7 @@ public static class UsbDisk
                     continue;
                 }
                 ulong s = U64(rawArr, eo + 32), en = U64(rawArr, eo + 40);
-                if (s > en || (long)s < firstUsable || (long)en > lastUsable)
+                if (s > en || s > (ulong)lastUsable || en > (ulong)lastUsable || (long)s < firstUsable || en >= (ulong)totalBlocks)
                     return Bad($"GPT 分区 #{i + 1} 范围无效");
                 pranges.Add(((long)s * bs, ((long)en + 1) * bs, $"GPT 分区 #{i + 1}"));
             }
@@ -943,41 +1129,50 @@ public static class UsbDisk
                 for (int j = i + 1; j < pranges.Count; j++)
                     if (pranges[i].s < pranges[j].e && pranges[j].s < pranges[i].e)
                         return Bad("GPT 分区存在交叠");
+            long bakLba = totalBlocks - 1 - entBlocks;
             var metaRanges = new List<(long s, long e, string d)>
             {
                 (partLba * bs, (partLba + entBlocks) * bs, "主 GPT 分区项区域"),
-                ((totalBlocks - 1 - entBlocks) * bs, totalBlocks * bs, "备份 GPT 分区表/头区域")
+                (bakLba * bs, totalBlocks * bs, "备份 GPT 分区表/头区域")
             };
             foreach (var pr in pranges)
                 foreach (var mr in metaRanges)
                     if (pr.s < mr.e && mr.s < pr.e)
                         return Bad("GPT 分区与分区表元数据交叠");
             var bakHdr = readBlock(totalBlocks - 1);
-            if (bakHdr == null || bakHdr.Length != bs || Encoding.ASCII.GetString(bakHdr, 0, 8) != "EFI PART")
-                return Bad("GPT 备份头无效");
-            long bHsize = U32(bakHdr, 12);
-            long bMy = (long)U64(bakHdr, 24), bAlt = (long)U64(bakHdr, 32);
-            long bFirst = (long)U64(bakHdr, 40), bLast = (long)U64(bakHdr, 48);
-            long bPart = (long)U64(bakHdr, 72), bNum = U32(bakHdr, 80), bEsz = U32(bakHdr, 84);
-            if (bHsize < 92 || bHsize > bs || bMy != totalBlocks - 1 || bAlt != 1
-                || bPart != totalBlocks - 1 - entBlocks || bNum != num || bEsz != esz
-                || bFirst != firstUsable || bLast != lastUsable)
+            string berr = CheckGptHeader(bakHdr, bs, "备份头");
+            if (berr.Length > 0) return Bad(berr);
+            var bh = bakHdr!;
+            long bMy = (long)U64(bh, 24), bAlt = (long)U64(bh, 32);
+            long bFirst = (long)U64(bh, 40), bLast = (long)U64(bh, 48);
+            ulong bPartU = U64(bh, 72);
+            long bNum = U32(bh, 80), bEsz = U32(bh, 84);
+            if (bMy != totalBlocks - 1 || bAlt != 1 || bPartU != (ulong)bakLba
+                || bNum != num || bEsz != esz || bFirst != firstUsable || bLast != lastUsable)
                 return Bad("GPT 备份头字段与主头矛盾");
+            if (!h.AsSpan(56, 16).SequenceEqual(bh.AsSpan(56, 16)))
+                return Bad("GPT 主/备磁盘 GUID 不一致");
+            if (U32(bh, 88) != U32(h, 88))
+                return Bad("GPT 主/备分区项 CRC 不一致");
             var backupBlocks = new List<byte[]>();
             using var backupRaw = new MemoryStream();
             for (long k = 0; k < entBlocks; k++)
             {
-                var blk = readBlock(totalBlocks - 1 - entBlocks + k);
+                var blk = readBlock(bakLba + k);
                 if (blk == null || blk.Length != bs) return Bad("读 GPT 备份分区项失败");
                 backupBlocks.Add(blk);
                 backupRaw.Write(blk, 0, blk.Length);
             }
-            if (!backupRaw.ToArray().AsSpan().SequenceEqual(rawArr)) return Bad("GPT 主/备份分区项不一致");
+            var bakArr = backupRaw.ToArray();
+            if (Crc32(bakArr, 0, (int)entBytes) != U32(bh, 88))
+                return Bad("GPT 备份分区项 CRC 校验失败");
+            if (!bakArr.AsSpan().SequenceEqual(rawArr))
+                return Bad("GPT 主/备份分区项不一致");
             using var ms = new MemoryStream();
             ms.Write(block0, 0, block0.Length);
-            ms.Write(hdr, 0, hdr.Length);
+            ms.Write(h, 0, h.Length);
             foreach (var b in primaryBlocks) ms.Write(b, 0, b.Length);
-            ms.Write(bakHdr, 0, bakHdr.Length);
+            ms.Write(bh, 0, bh.Length);
             foreach (var b in backupBlocks) ms.Write(b, 0, b.Length);
             var ranges = new List<LayoutRange>();
             foreach (var pr in pranges)
@@ -1026,59 +1221,90 @@ public static class UsbDisk
         return true;
     }
 
-    private static bool CheckTargetIdleHandle(IntPtr h, long sectorOff, long bs, long len, out bool idle, out string reason)
+    private static bool EvaluateTargetStateHandle(IntPtr h, long sectorOff, long bs, long len,
+                                                  out PreflightState state, out string reason)
     {
-        idle = false; reason = "";
+        state = PreflightState.Forbidden; reason = "";
         var block0 = ReadBlockHandle(h, 0, bs);
-        if (block0 == null) { reason = "读不到首块"; return false; }
+        if (block0 == null) { reason = "读不到首块，无法检查分区布局"; return false; }
         byte[]? ReadBlock(long lba) => ReadBlockHandle(h, lba, bs);
         var lay = AnalyzeLayout(block0, ReadBlock, len, bs);
         if (!lay.Valid)
         {
+            state = PreflightState.Forbidden;
             reason = $"分区布局无效/未知（{lay.Error}），无法证明目标扇区空闲"; return true;
         }
         foreach (var r in lay.Ranges)
         {
             if (r.Start < sectorOff + bs && sectorOff < r.End)
             {
-                reason = $"目标扇区落在 {r.Desc} 内"; return false;
+                if (r.Meta)
+                {
+                    state = PreflightState.Forbidden;
+                    reason = $"不支持的布局：目标扇区落在 {r.Desc}，写入会破坏 GPT 元数据；如已有旧备份请先恢复原文或换用 MBR/非 GPT 专用盘";
+                    return true;
+                }
+                state = PreflightState.Occupied;
+                reason = $"目标扇区落在 {r.Desc} 内"; return true;
             }
         }
         var tb = ReadBlock(sectorOff / bs);
-        if (tb == null || tb.Length != bs) { reason = "读目标扇区失败，无法证明目标扇区空闲"; return false; }
-        if (!IsZero(tb, 0, tb.Length)) { reason = "目标扇区已有数据，无法证明目标扇区空闲"; return false; }
-        idle = true; reason = "目标扇区位于所有分区/分区表元数据之外且当前为空";
+        if (tb == null || tb.Length != bs)
+        {
+            state = PreflightState.Forbidden;
+            reason = "读目标扇区失败，无法证明目标扇区空闲"; return true;
+        }
+        if (!IsZero(tb, 0, tb.Length))
+        {
+            state = PreflightState.Occupied;
+            reason = "目标扇区已有数据"; return true;
+        }
+        state = PreflightState.Idle;
+        reason = "目标扇区位于所有分区/分区表元数据之外且当前为空";
         return true;
     }
 
-    public static bool TryCheckIdle(int index, out bool idle, out string reason)
+    public static bool CheckPreflight(int index, out PreflightState state, out string reason)
     {
-        idle = false; reason = "";
+        state = PreflightState.Forbidden; reason = "";
         if (!ValidateTarget(index, out _, out string terr)) { reason = terr; return false; }
         var h = CreateFileW(Dev(index), GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE, IntPtr.Zero, OPEN_EXISTING, 0, IntPtr.Zero);
         if (h == new IntPtr(-1)) { reason = "打不开磁盘：" + Win32Text(Marshal.GetLastWin32Error()); return false; }
         try
         {
-            long len = DiskLength(h);
-            if (len <= 0) { reason = "读不到磁盘大小"; return false; }
-            if (!TryQueryBytesPerSector(h, out long bs))
-            { reason = "无法读取逻辑块大小，无法证明空闲"; return false; }
-            long off = PayloadOffset(len);
-            long sectorOff = off / bs * bs;
-            return CheckTargetIdleHandle(h, sectorOff, bs, len, out idle, out reason);
+            if (!TryGetHandleIdentity(h, out var hi, out string ierr)) { reason = ierr; return false; }
+            return EvaluateTargetStateHandle(h, hi.SectorOff, hi.Bps, hi.Len, out state, out reason);
         }
         finally { CloseHandle(h); }
     }
 
+    public static bool TryCheckIdle(int index, out bool idle, out string reason)
+    {
+        idle = false; reason = "";
+        if (!CheckPreflight(index, out var state, out reason)) return false;
+        idle = state == PreflightState.Idle;
+        return true;
+    }
+
     private static string VerifyPostState(BackupMeta m, byte[] cur, int inSector, long bps,
-                                          HashSet<string> allowed)
+                                          List<(BackupMeta header, byte[] data)> records)
     {
         if (cur.Length != bps) return $"读取当前扇区长度不符（{cur.Length}/{bps} 字节）";
         if (cur.AsSpan().SequenceEqual(m.Data)) return "";
         var h = Sha256Hex(cur);
-        if (allowed.Contains(h)) return "";
-        var preview = string.Join(",", allowed.Select(x => x.Substring(0, 12)).OrderBy(x => x));
-        return $"当前盘面摘要与已验证写入记录不符（当前 {h.Substring(0, 12)}，预期之一 {preview}），拒绝恢复；可能已重新分区/被其他数据写入";
+        foreach (var rec in records)
+        {
+            if (!string.Equals(rec.header.PostSha256, h, StringComparison.OrdinalIgnoreCase)) continue;
+            if (!NonTargetEqual(cur, rec.data, inSector)) continue;
+            var target = new byte[PayloadLen];
+            Array.Copy(cur, inSector, target, 0, PayloadLen);
+            if (!string.Equals(Sha256Hex(target), rec.header.PayloadSha256, StringComparison.OrdinalIgnoreCase)) continue;
+            return "";
+        }
+        var preview = string.Join(",",
+            records.Select(x => x.header.PostSha256.Substring(0, 12)).Distinct().OrderBy(x => x));
+        return $"当前盘面摘要与已验证写入记录不符（当前 {h.Substring(0, 12)}，预期之一 {preview}），"
+            + "拒绝恢复；可能已重新分区/被其他数据写入或记录链断裂";
     }
 
     private static bool TryConfirmIdentity(int index, string expectedId, long expectedTotal,
@@ -1129,30 +1355,31 @@ public static class UsbDisk
             int cerr = closed ? 0 : Marshal.GetLastWin32Error();
             if (!wrote) return "失败（写入：" + Win32Text(werr) + "）";
             if (!closed) return "失败（关闭句柄：" + Win32Text(cerr) + "）";
+            // 已执行写回：后续任何无法验证必须报告“已写回但无法验证”
             var hv = CreateFileW(Dev(index), GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE,
                                  IntPtr.Zero, OPEN_EXISTING, 0, IntPtr.Zero);
             if (hv == new IntPtr(-1))
-                return "失败（写入后重新打开校验被拒：" + Win32Text(Marshal.GetLastWin32Error()) + "）";
+                return "已写回但无法验证（回读打开被拒：" + Win32Text(Marshal.GetLastWin32Error()) + "）";
             string readMsg = "";
             try
             {
                 if (!ConfirmHandleIdentity(hv, di, expectedId, expectedTotal, expectedBps, expectedLba, out _, out string rev))
-                    readMsg = "未执行（回读句柄无法确认原设备身份/几何：" + rev + "）";
+                    readMsg = "已写回但无法验证（回读句柄无法确认原设备身份/几何：" + rev + "）";
                 else
                 {
                     var back = new byte[bs];
                     if (!ReadAt(hv, sectorOff, bs, back, out int e2))
-                        readMsg = "失败（回读：" + Win32Text(e2) + "）";
+                        readMsg = "已写回但无法验证（回读：" + Win32Text(e2) + "）";
                     else
                     {
                         for (int i = 0; i < bs; i++)
-                            if (back[i] != orig[i]) { readMsg = $"失败（回读第 {i} 字节不一致）"; break; }
+                            if (back[i] != orig[i]) { readMsg = $"已写回但无法验证（回读第 {i} 字节不一致）"; break; }
                     }
                 }
             }
             finally
             {
-                if (!CloseHandle(hv) && readMsg.Length == 0) readMsg = "失败（关闭回读句柄失败）";
+                if (!CloseHandle(hv) && readMsg.Length == 0) readMsg = "已写回但无法验证（关闭回读句柄失败）";
             }
             if (readMsg.Length > 0) return readMsg;
             return "成功（已写回原扇区并回读一致）";
@@ -1255,6 +1482,37 @@ public static class UsbDisk
         }
     }
 
+    private static string ConfirmBackup(string path)
+    {
+        try
+        {
+            var raw = File.ReadAllBytes(path);
+            if (!TryParseBackup(raw, out var meta, out string perr)) return "确认前备份解析失败：" + perr;
+            if (meta.Status != "prepared") return "确认前备份状态不是 prepared";
+            var data = meta.Data;
+            meta.Status = "confirmed";
+            var newRaw = BuildRawFromMeta(meta);
+            string tmp = path + ".confirm." + Environment.ProcessId + "." + Guid.NewGuid().ToString("N") + ".tmp";
+            using (var fs = new FileStream(tmp, FileMode.CreateNew, FileAccess.Write, FileShare.None))
+            {
+                fs.Write(newRaw, 0, newRaw.Length);
+                fs.Flush(true);
+            }
+            var rb = File.ReadAllBytes(tmp);
+            if (!rb.AsSpan().SequenceEqual(newRaw)) throw new IOException("确认记录回读不一致");
+            File.Move(tmp, path, true);
+            var rb2 = File.ReadAllBytes(path);
+            if (!TryParseBackup(rb2, out var m2, out string perr2)) throw new IOException(perr2);
+            if (m2.Status != "confirmed" || !m2.Data.AsSpan().SequenceEqual(data))
+                throw new IOException("确认记录落盘校验不一致");
+            return "";
+        }
+        catch (Exception ex)
+        {
+            return "确认记录失败：" + ex.Message;
+        }
+    }
+
     public static OpResult Inspect(int index)
     {
         var r = new OpResult();
@@ -1338,7 +1596,7 @@ public static class UsbDisk
             lockStream = AcquireLock(hi.MediaId, out string lerr);
             if (lockStream == null) { r.Msg = lerr; return r; }
 
-            // 锁内重新核对系统盘集合与实际句柄身份（基准为确认时的 expected/首次句柄身份）
+            // 锁内重新核对系统盘集合与实际句柄身份（基准为确认时的 expected/首次句柄身份，禁止改用新目标）
             if (!ValidateTarget(index, out var di2, out string terr2) || di2 == null)
             { r.Msg = terr2; return r; }
             if (!ConfirmHandleIdentity(h, di2, expected?.MediaId ?? hi.MediaId,
@@ -1351,26 +1609,34 @@ public static class UsbDisk
             }
             hi = hi2; bs = hi.Bps; lba = hi.Lba; inSector = (int)hi.InSector; sectorOff = hi.SectorOff;
 
+            // 三种状态预检：Forbidden（布局无效/GPT 元数据/读取失败）即使确认也拒绝；
+            // Occupied（分区内或目标块已有数据）需明确确认专用盘；Idle 直接允许。
+            if (!EvaluateTargetStateHandle(h, sectorOff, bs, hi.Len, out var state, out string stateReason))
+            {
+                r.Msg = stateReason + "；已拒绝写入（未修改原盘）。"; return r;
+            }
+            if (state == PreflightState.Forbidden)
+            {
+                r.Msg = stateReason + "。已拒绝写入（未修改原盘）；写入=未执行；验证=未执行；回退=不需要。"; return r;
+            }
+            r.Idle = state == PreflightState.Idle;
+            r.IdleReason = stateReason;
+            if (state == PreflightState.Occupied && !dedicatedConfirmed)
+            {
+                r.Msg = $"无法证明目标扇区空闲：{stateReason}。继续可能覆盖文件内容或分区元数据，已拒绝写入（未修改原盘）。请改用专用空盘，或明确确认这是已备份的专用盘后重试。";
+                return r;
+            }
+            if (!LayoutFingerprintFromHandle(h, bs, hi.Len, out string layoutSha, out string lerr2))
+            {
+                r.Msg = "无法读取有效磁盘分区布局（MBR/GPT 矛盾、越界、CRC/GUID 错误或残缺），已中止写入（未修改原盘）："
+                    + lerr2 + "；写入=未执行；验证=未执行；回退=不需要。"; return r;
+            }
+
             orig = new byte[bs];
             if (!ReadAt(h, sectorOff, bs, orig, out int e0))
             {
                 r.Win32 = e0;
                 r.Msg = "读原扇区失败：" + Win32Text(e0) + "；写入=未执行；验证=未执行；回退=不需要。"; return r;
-            }
-            if (!CheckTargetIdleHandle(h, sectorOff, bs, hi.Len, out bool idle, out string idleReason))
-            {
-                r.Msg = "无法证明目标扇区空闲：" + idleReason + "，已拒绝写入（未修改原盘）。"; return r;
-            }
-            r.Idle = idle; r.IdleReason = idleReason;
-            if (!idle && !dedicatedConfirmed)
-            {
-                r.Msg = $"无法证明目标扇区空闲：{idleReason}。继续可能覆盖文件内容或分区元数据，已拒绝写入（未修改原盘）。请改用专用空盘，或明确确认这是已备份的专用盘后重试。";
-                return r;
-            }
-            if (!LayoutFingerprintFromHandle(h, bs, hi.Len, out string layoutSha, out string lerr2))
-            {
-                r.Msg = "无法读取有效磁盘分区布局（MBR/GPT 矛盾、越界或残缺），已中止写入（未修改原盘）："
-                    + lerr2 + "；写入=未执行；验证=未执行；回退=不需要。"; return r;
             }
             var kind = ClassifySectorKind(orig, inSector);
             r.Kind = kind;
@@ -1379,8 +1645,7 @@ public static class UsbDisk
             Array.Copy(payload, 0, expectedPost, inSector, PayloadLen);
             var postSha = Sha256Hex(expectedPost);
             var payloadSha = Sha256Hex(payload);
-            var origHash = Sha256Hex(orig);
-            var prev = FindPrevRecord(bdir, hi, layoutSha, origHash);
+            var prev = FindPrevRecord(bdir, hi, layoutSha, orig);
             var chainId = prev?.ChainId ?? Guid.NewGuid().ToString("N");
             var prevId = prev?.RecordId ?? "";
             var prevSha = prev?.PostSha256 ?? "";
@@ -1474,6 +1739,15 @@ public static class UsbDisk
                 r.Msg = $"回读校验失败：写入={r.WriteState}；验证={r.VerifyState}；回退={r.RollbackState}。"; return r;
             }
             r.VerifyState = $"一致（整块 {bs} 字节）";
+
+            // 写入与整块回读一致后，才把预备记录原子确认为 verified/confirmed
+            string confirmErr = ConfirmBackup(Path.Combine(bdir, bname));
+            if (confirmErr.Length > 0)
+            {
+                r.RollbackState = TryRollback(index, sectorOff, bs, orig, hi.MediaId, hi.Len, bs, lba);
+                r.Msg = $"备份记录确认失败（{confirmErr}）；写入={r.WriteState}；验证={r.VerifyState}；回退={r.RollbackState}。";
+                return r;
+            }
             r.RollbackState = "不需要";
             r.Ok = true; r.Backup = bname;
             string idleText = r.Idle ? "目标扇区位于所有分区/分区表元数据之外且当前为空"
@@ -1545,8 +1819,13 @@ public static class UsbDisk
                 r.Msg = "锁内核对设备身份失败：" + e2; return r;
             }
             hi = hi2; bs = hi.Bps; lba = hi.Lba; inSector = (int)hi.InSector; sectorOff = hi.SectorOff;
-            if (string.IsNullOrEmpty((di2.Serial ?? "").Trim()))
-            { r.Msg = "当前盘缺少可靠序列号，拒绝恢复。"; return r; }
+
+            cur = new byte[bs];
+            if (!ReadAt(h, sectorOff, bs, cur, out int e0))
+            {
+                r.Win32 = e0;
+                r.Msg = "读取当前扇区失败：" + Win32Text(e0) + "；写入=未执行；验证=未执行；回退=不需要。"; return r;
+            }
 
             if (!Directory.Exists(bdir)) { r.Msg = "没有找到该盘的原始扇区备份。"; return r; }
             string[] files;
@@ -1554,6 +1833,8 @@ public static class UsbDisk
             catch (Exception ex) { r.Msg = "读取备份目录失败：" + ex.Message; return r; }
 
             bool sawLegacy = false, sawSnapshot = false, sawMismatch = false, sawCorrupt = false;
+            bool sawPrepared = false, sawLayout = false, sawPost = false;
+            var matched = new List<(BackupMeta m, string path)>();
             foreach (var f in files)
             {
                 try
@@ -1566,6 +1847,7 @@ public static class UsbDisk
                         else sawCorrupt = true;
                         continue;
                     }
+                    if (m.Status != "confirmed") { sawPrepared = true; continue; }
                     if (m.Kind == "snapshot")
                     {
                         if (m.MediaId == hi.MediaId && m.TotalBytes == hi.Len) sawSnapshot = true;
@@ -1576,43 +1858,49 @@ public static class UsbDisk
                         sawMismatch = true;
                         continue;
                     }
-                    if (best == null || m.CreatedEpoch > best.CreatedEpoch
-                        || (m.CreatedEpoch == best.CreatedEpoch
-                            && string.CompareOrdinal(m.RecordId, best.RecordId) > 0))
+                    if (!LayoutFingerprintFromHandle(h, bs, hi.Len, out string layoutNow, out _,
+                                                     hasOverride: true, overrideBlock: sectorOff / bs,
+                                                     inSector: inSector, overrideData: m.Data)
+                        || !string.Equals(layoutNow, m.LayoutSha256, StringComparison.OrdinalIgnoreCase))
                     {
-                        best = m; bestPath = f;
+                        sawLayout = true;
+                        continue;
                     }
+                    var allowed = AllowedPostStates(m, bdir);
+                    if (VerifyPostState(m, cur, inSector, bs, allowed).Length > 0)
+                    {
+                        sawPost = true;
+                        continue;
+                    }
+                    matched.Add((m, f));
                 }
                 catch { sawCorrupt = true; continue; }
             }
-            if (best == null)
+            if (matched.Count == 0)
             {
-                if (sawSnapshot) r.Msg = "只找到写入后的快照备份（snapshot），没有原始扇区备份，拒绝恢复。";
-                else if (sawLegacy) r.Msg = "找到的备份是旧版（v2 不兼容）或未识别格式，已拒绝；请重新制作备份。";
-                else if (sawCorrupt) r.Msg = "找到的备份文件残缺、时间字段无效或校验失败，已拒绝恢复。";
+                if (sawPrepared) r.Msg = "只找到预备/未确认（prepared）备份记录，未完成回读确认，拒绝自动恢复。";
+                else if (sawSnapshot) r.Msg = "只找到写入后的快照备份（snapshot），没有原始扇区备份，拒绝恢复。";
+                else if (sawLegacy) r.Msg = "找到的备份是旧版（v2/v3 不兼容）或未识别格式，已拒绝；请重新制作备份。";
+                else if (sawLayout) r.Msg = "找到的备份但当前磁盘布局与备份记录不一致，拒绝自动恢复。";
+                else if (sawPost) r.Msg = "找到的备份但当前盘面摘要与已验证写入记录不符，拒绝自动恢复。";
+                else if (sawCorrupt) r.Msg = "找到的备份文件残缺、时间字段无效、断链或校验失败，已拒绝恢复。";
                 else if (sawMismatch) r.Msg = "找到的备份与当前盘的介质标识/容量/块长/位置不匹配，拒绝恢复。";
                 else r.Msg = "没有找到该盘的原始扇区备份。";
                 return r;
             }
+            var distinct = new Dictionary<string, BackupMeta>(StringComparer.OrdinalIgnoreCase);
+            foreach (var item in matched) distinct[item.m.Sha256] = item.m;
+            if (distinct.Count > 1)
+            {
+                r.Msg = $"找到多份均与当前盘面匹配的不同原始备份（{distinct.Count} 份），无法自动确定，请用显式备份文件明确指定。";
+                return r;
+            }
+            matched.Sort((a, b) => a.m.CreatedEpoch != b.m.CreatedEpoch
+                ? a.m.CreatedEpoch.CompareTo(b.m.CreatedEpoch)
+                : string.CompareOrdinal(a.m.RecordId, b.m.RecordId));
+            (best, bestPath) = matched[^1];
+            if (best == null) { r.Msg = "没有找到该盘的原始扇区备份。"; return r; }
 
-            if (!LayoutFingerprintFromHandle(h, bs, hi.Len, out string layoutNow, out string lerr2,
-                                             hasOverride: true, overrideBlock: sectorOff / bs,
-                                             inSector: inSector, overrideData: best.Data))
-            {
-                r.Msg = "无法读取当前磁盘布局：" + lerr2 + "，拒绝恢复；写入=未执行；验证=未执行；回退=不需要。"; return r;
-            }
-            if (!string.Equals(layoutNow, best.LayoutSha256, StringComparison.OrdinalIgnoreCase))
-            {
-                r.Msg = $"磁盘分区布局已变化或无法确认（备份 {best.LayoutSha256.Substring(0, 12)}，当前 {layoutNow.Substring(0, 12)}），拒绝恢复；写入=未执行；验证=未执行；回退=不需要。"; return r;
-            }
-
-            cur = new byte[bs];
-            if (!ReadAt(h, sectorOff, bs, cur, out int e0))
-            {
-                r.Win32 = e0;
-                r.Msg = "读取当前扇区失败：" + Win32Text(e0) + "；写入=未执行；验证=未执行；回退=不需要。"; return r;
-            }
-            // 已是原文：直接返回不写（仍整块回读验证）
             if (cur.AsSpan().SequenceEqual(best.Data))
             {
                 if (!TryConfirmIdentity(index, hi.MediaId, hi.Len, bs, lba, out var ndi, out string cid0))
@@ -1656,13 +1944,6 @@ public static class UsbDisk
                 r.Ok = true;
                 r.Msg = $"盘面已是备份原文，无需写入；整块回读一致（写入={r.WriteState}；验证={r.VerifyState}；回退={r.RollbackState}）。";
                 return r;
-            }
-
-            var allowed = AllowedPostStates(best, bdir);
-            string postErr = VerifyPostState(best, cur, inSector, bs, allowed);
-            if (postErr.Length > 0)
-            {
-                r.Msg = postErr + "；写入=未执行；验证=未执行；回退=不需要。"; return r;
             }
 
             var newBlock = (byte[])cur.Clone();
