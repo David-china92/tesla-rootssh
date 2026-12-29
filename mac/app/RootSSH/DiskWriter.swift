@@ -1114,6 +1114,78 @@ enum DiskWriter {
         }
     }
 
+    static func legacyGeometryValid(_ j: [String: Any]) -> Bool {
+        guard let total = intVal(j, "total_bytes"), let bps = intVal(j, "bps"),
+              let lba = intVal(j, "lba"), let ins = intVal(j, "in_sector"),
+              let so = intVal(j, "sector_offset"), let dl = intVal(j, "data_len") else { return false }
+        guard bps >= 512, bps <= 65536, (bps & (bps - 1)) == 0 else { return false }
+        guard total > 0, total >= bps, total >= 1024, lba >= 0, so >= 0,
+              ins >= 0, ins <= bps - 512 else { return false }
+        let off = (total / 512 - 2) * 512
+        guard off >= 0 else { return false }
+        let expSo = (off / bps) * bps
+        return so == expSo && ins == off - expSo && lba == expSo / bps && dl == bps
+    }
+
+    static func legacyHeaderValid(_ j: [String: Any], fmt: String) -> Bool {
+        guard strVal(j, "format") == fmt else { return false }
+        if j["identity_key"] != nil || j["header_sha256"] != nil { return false }
+        for k in ["media_id", "media_name", "id_source", "created", "sha256", "device"] {
+            guard strVal(j, k) != nil else { return false }
+        }
+        for k in ["total_bytes", "bps", "lba", "in_sector", "sector_offset", "data_len"] {
+            guard intVal(j, k) != nil else { return false }
+        }
+        guard let mediaId = strVal(j, "media_id"), !mediaId.isEmpty,
+              let sha = strVal(j, "sha256"), isHex(sha, 64) else { return false }
+        let has: (String) -> Bool = { j[$0] != nil }
+        let layout = ["layout_sha256", "post_sha256", "payload_sha256"]
+        let chain = ["record_id", "chain_id", "prev_record_id", "prev_sha256"]
+        let idSource = strVal(j, "id_source") ?? ""
+        if fmt == "trs-bak-2" {
+            for k in ["record_id", "chain_id", "prev_record_id", "prev_sha256",
+                      "status", "identity_key", "header_sha256"] {
+                if has(k) { return false }
+            }
+            guard let kind = strVal(j, "kind"), kind == "original" || kind == "snapshot" else { return false }
+            guard idSource == "" || idSource == "uuid" || idSource == "serial"
+                || idSource == "attributes" else { return false }
+            if has("created_epoch") {
+                guard let ce = intVal(j, "created_epoch"), ce > 0 else { return false }
+            }
+            if layout.contains(where: { has($0) }) {
+                for k in layout {
+                    guard let s = strVal(j, k), isHex(s, 64) else { return false }
+                }
+            }
+        } else if fmt == "trs-bak-3" {
+            if has("status") { return false }
+            guard idSource == "uuid" || idSource == "serial" else { return false }
+            guard let ce = intVal(j, "created_epoch"), ce > 0 else { return false }
+            for k in layout { guard let s = strVal(j, k), isHex(s, 64) else { return false } }
+            guard let kind = strVal(j, "kind"), kind == "original" || kind == "snapshot" else { return false }
+            for k in chain { guard strVal(j, k) != nil else { return false } }
+        } else if fmt == "trs-bak-4" {
+            guard idSource == "uuid" || idSource == "serial" else { return false }
+            guard let ce = intVal(j, "created_epoch"), ce > 0 else { return false }
+            for k in layout { guard let s = strVal(j, k), isHex(s, 64) else { return false } }
+            guard let kind = strVal(j, "kind"), kind == "original" || kind == "snapshot" else { return false }
+            for k in chain { guard strVal(j, k) != nil else { return false } }
+            guard let st = strVal(j, "status"), st == "prepared" || st == "confirmed" else { return false }
+        } else if fmt == "trs-bak-5" {
+            for k in ["kind", "record_id", "chain_id", "prev_record_id", "prev_sha256",
+                      "status", "identity_key", "header_sha256"] {
+                if has(k) { return false }
+            }
+            guard idSource == "uuid" || idSource == "serial" else { return false }
+            guard let ce = intVal(j, "created_epoch"), ce > 0 else { return false }
+            for k in layout { guard let s = strVal(j, k), isHex(s, 64) else { return false } }
+        } else {
+            return false
+        }
+        return legacyGeometryValid(j)
+    }
+
     static func legacyBackupValid(_ raw: Data, magic: String, fmt: String) -> Bool {
         let mb = Data(magic.utf8)
         guard raw.count >= mb.count, raw.prefix(mb.count) == mb else { return false }
@@ -1123,18 +1195,12 @@ enum DiskWriter {
         guard !hdr.isEmpty,
               let obj = try? JSONSerialization.jsonObject(with: hdr),
               let j = obj as? [String: Any] else { return false }
-        guard strVal(j, "format") == fmt,
-              let mediaId = strVal(j, "media_id"), !mediaId.isEmpty,
-              let sha = strVal(j, "sha256"), isHex(sha, 64),
-              let bps = intVal(j, "bps"), bps >= 512, bps <= 65536, (bps & (bps - 1)) == 0,
-              let dl = intVal(j, "data_len"), dl == bps,
-              let total = intVal(j, "total_bytes"), total > 0,
-              let lba = intVal(j, "lba"), lba >= 0,
-              let ins = intVal(j, "in_sector"), ins >= 0, ins + 512 <= bps,
-              let so = intVal(j, "sector_offset"), so >= 0 else { return false }
+        guard legacyHeaderValid(j, fmt: fmt) else { return false }
         let data = [UInt8](rest[rest.index(after: nl)...])
-        guard data.count == dl else { return false }
-        return sha256Hex(Data(data)) == sha.lowercased()
+        guard let dl = intVal(j, "data_len"), data.count == dl,
+              let sha = strVal(j, "sha256"),
+              sha256Hex(Data(data)) == sha.lowercased() else { return false }
+        return true
     }
 
     static func isLegacyOrBareBackup(_ raw: Data) -> Bool {
@@ -1342,6 +1408,41 @@ enum DiskWriter {
         }
     }
 
+    static func verifyRestoredPrev(_ path: String, expected: Data) -> (ok: Bool, reason: String) {
+        var stBefore = stat()
+        if stat(path, &stBefore) != 0 {
+            return (false, "还原后活动路径已消失或无法读取：\(String(cString: strerror(errno)))(\(errno))")
+        }
+        let got: Data
+        do { got = try Data(contentsOf: URL(fileURLWithPath: path)) }
+        catch { return (false, "读取还原后活动备份失败：\(error.localizedDescription)") }
+        guard got == expected else {
+            return (false, "内容与已确认旧备份不一致（可能被截断/篡改或被替换）")
+        }
+        var stAfter = stat()
+        if stat(path, &stAfter) != 0 {
+            return (false, "还原后活动路径已消失或无法读取：\(String(cString: strerror(errno)))(\(errno))")
+        }
+        if stBefore.st_dev != stAfter.st_dev || stBefore.st_ino != stAfter.st_ino {
+            return (false, "还原后活动路径在读取期间被替换")
+        }
+        return (true, "")
+    }
+
+    static func keptRollbackDesc(prevPath: String, archivedPath: String, newPath: String) -> String {
+        var kept: [String] = []
+        if !prevPath.isEmpty, FileManager.default.fileExists(atPath: prevPath) {
+            kept.append("当前活动文件 \(prevPath)")
+        }
+        if !archivedPath.isEmpty, FileManager.default.fileExists(atPath: archivedPath) {
+            kept.append("归档旧备份 \(archivedPath)")
+        }
+        if !newPath.isEmpty, FileManager.default.fileExists(atPath: newPath) {
+            kept.append("新备份 \(newPath)")
+        }
+        return kept.isEmpty ? "现有文件" : kept.joined(separator: "、")
+    }
+
     static func restoreActiveBackupAfterRollback(prevPath: String, archivedPath: String,
                                                  newPath: String,
                                                  prevData: Data? = nil) -> (ok: Bool, note: String) {
@@ -1349,53 +1450,27 @@ enum DiskWriter {
             guard let expected = prevData else {
                 return (false, "还原原活动备份失败：缺少已确认的旧备份校验内容；已保留归档旧备份 \(archivedPath) 与新备份 \(newPath)，请人工核对")
             }
-            // link 原子无覆盖创建：目标路径已存在会失败，绝不替换
-            if link(archivedPath, prevPath) != 0 {
-                let e = String(cString: strerror(errno))
-                var kept: [String] = []
-                if FileManager.default.fileExists(atPath: archivedPath) {
-                    kept.append("归档旧备份 \(archivedPath)")
-                }
-                if FileManager.default.fileExists(atPath: prevPath) {
-                    kept.append("现有文件 \(prevPath)")
-                }
-                if !newPath.isEmpty, FileManager.default.fileExists(atPath: newPath) {
-                    kept.append("新备份 \(newPath)")
-                }
-                let more = kept.isEmpty ? "现有文件" : kept.joined(separator: "、")
-                return (false, "还原原活动备份失败（无覆盖创建 \(prevPath) 失败：\(e)）；已保留 \(more)，请人工核对")
+            // 还原方向同样使用同目录原子且拒绝覆盖的移动，绝不 link 后按路径 unlink
+            if renamex_np(archivedPath, prevPath, UInt32(RENAME_EXCL)) != 0 {
+                let e = errno
+                let more = keptRollbackDesc(prevPath: prevPath, archivedPath: archivedPath, newPath: newPath)
+                let reason = e == EEXIST
+                    ? "目标活动路径已存在，拒绝覆盖 \(prevPath)"
+                    : "原子移动 \(archivedPath) -> \(prevPath) 失败：\(String(cString: strerror(e)))(\(e))"
+                return (false, "还原原活动备份失败（\(reason)）；已保留 \(more)，请人工核对")
             }
-            let got = try? Data(contentsOf: URL(fileURLWithPath: prevPath))
-            if got != expected {
-                unlink(prevPath)
-                var kept: [String] = []
-                if FileManager.default.fileExists(atPath: archivedPath) {
-                    kept.append("归档旧备份 \(archivedPath)")
-                }
-                if FileManager.default.fileExists(atPath: prevPath) {
-                    kept.append("当前文件 \(prevPath)")
-                }
-                if !newPath.isEmpty, FileManager.default.fileExists(atPath: newPath) {
-                    kept.append("新备份 \(newPath)")
-                }
-                let more = kept.isEmpty ? "现有文件" : kept.joined(separator: "、")
-                return (false, "还原原活动备份内容校验失败（内容与已确认旧备份不一致，可能被截断或篡改）；已保留 \(more)，请人工核对；不会删除本次新备份")
+            let v1 = verifyRestoredPrev(prevPath, expected: expected)
+            if !v1.ok {
+                let more = keptRollbackDesc(prevPath: prevPath, archivedPath: archivedPath, newPath: newPath)
+                return (false, "还原原活动备份内容校验失败（\(v1.reason)）；已保留 \(more)，请人工核对；不会删除本次新备份")
             }
-            if unlink(archivedPath) != 0 {
-                let e = String(cString: strerror(errno))
-                var kept: [String] = []
-                if FileManager.default.fileExists(atPath: prevPath) {
-                    kept.append("原活动备份 \(prevPath)")
-                }
-                if FileManager.default.fileExists(atPath: archivedPath) {
-                    kept.append("归档旧备份 \(archivedPath)")
-                }
-                if !newPath.isEmpty, FileManager.default.fileExists(atPath: newPath) {
-                    kept.append("新备份 \(newPath)")
-                }
-                return (false, "原活动备份已恢复但清理归档副本失败（\(e)）；已保留 \(kept.joined(separator: "、"))，请人工核对")
+            let v2 = verifyRestoredPrev(prevPath, expected: expected)
+            if !v2.ok {
+                let more = keptRollbackDesc(prevPath: prevPath, archivedPath: archivedPath, newPath: newPath)
+                return (false, "还原原活动备份复核失败（\(v2.reason)）；已保留 \(more)，请人工核对；不会删除本次新备份")
             }
         }
+        let newData: Data? = newPath.isEmpty ? nil : (try? Data(contentsOf: URL(fileURLWithPath: newPath)))
         let rem = removeBackupFile(newPath)
         if !rem.isEmpty {
             var kept: [String] = []
@@ -1408,7 +1483,21 @@ enum DiskWriter {
             let more = kept.isEmpty ? "" : "；已保留 " + kept.joined(separator: "、")
             return (false, rem + more + "，请人工核对")
         }
-        if !archivedPath.isEmpty && !prevPath.isEmpty {
+        if !archivedPath.isEmpty && !prevPath.isEmpty, let expected = prevData {
+            let v3 = verifyRestoredPrev(prevPath, expected: expected)
+            if !v3.ok {
+                var restoreNote = ""
+                if let nd = newData, !newPath.isEmpty {
+                    do {
+                        try nd.write(to: URL(fileURLWithPath: newPath))
+                        restoreNote = "；已恢复本次新备份 \(newPath)"
+                    } catch {
+                        restoreNote = "；且恢复本次新备份失败（\(error.localizedDescription)）"
+                    }
+                }
+                let more = keptRollbackDesc(prevPath: prevPath, archivedPath: archivedPath, newPath: newPath)
+                return (false, "还原原活动备份后活动路径消失或被替换（\(v3.reason)）；\(more)\(restoreNote)，请人工核对")
+            }
             return (true, "已还原并校验原活动备份：\(prevPath)")
         }
         return (true, "已删除本次新备份")

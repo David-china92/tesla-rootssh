@@ -1044,11 +1044,117 @@ _STRUCTURED_BACKUP_MARKERS = (
     b'"format"', b'trs-bak-', b'"header_sha256"', b'"identity_key"',
     b'"media_id"', b'"data_len"', b'"layout_sha256"', b'"sha256"',
 )
+_V6_ONLY_HEADER_KEYS = ('identity_key', 'header_sha256')
+_LEGACY_BASE_STR_KEYS = ('media_id', 'media_name', 'id_source', 'created', 'sha256', 'device')
+_LEGACY_BASE_INT_KEYS = ('total_bytes', 'bps', 'lba', 'in_sector', 'sector_offset', 'data_len')
+_LEGACY_LAYOUT_KEYS = ('layout_sha256', 'post_sha256', 'payload_sha256')
+_LEGACY_CHAIN_KEYS = ('record_id', 'chain_id', 'prev_record_id', 'prev_sha256')
+
+
+def _legacy_geometry_valid(header) -> bool:
+    """旧备份几何字段相互一致：与 N-2 载荷位置公式一致，且块内偏移不越界。"""
+    total = header['total_bytes']
+    bps = header['bps']
+    lba = header['lba']
+    ins = header['in_sector']
+    so = header['sector_offset']
+    dl = header['data_len']
+    if bps < 512 or bps > 65536 or (bps & (bps - 1)) != 0:
+        return False
+    if total <= 0 or total < bps or total < 1024:
+        return False
+    if lba < 0 or so < 0 or ins < 0 or ins > bps - 512:
+        return False
+    off = (total // 512 - 2) * 512
+    if off < 0:
+        return False
+    exp_so = (off // bps) * bps
+    if so != exp_so or ins != off - exp_so or lba != exp_so // bps:
+        return False
+    return dl == bps
+
+
+def _legacy_header_valid(header, fmt) -> bool:
+    """按版本校验旧备份头：必填字段齐全、值类型/版本字段不冲突、几何一致。"""
+    if not isinstance(header, dict) or header.get('format') != fmt:
+        return False
+    if any(k in header for k in _V6_ONLY_HEADER_KEYS):
+        return False
+    for k in _LEGACY_BASE_STR_KEYS:
+        if k not in header or not isinstance(header[k], str):
+            return False
+    for k in _LEGACY_BASE_INT_KEYS:
+        if k not in header or not _is_int(header[k]):
+            return False
+    if not header['media_id'] or not _is_hex64(header['sha256']):
+        return False
+    if fmt == BACKUP_FORMAT_V2:
+        # 最早的 v2 无 kind/布局字段，后续 v2 样本带 kind/布局；两者均保留必须字段检查
+        if any(k in header for k in ('record_id', 'chain_id', 'prev_record_id',
+                                     'prev_sha256', 'status', 'identity_key', 'header_sha256')):
+            return False
+        if header.get('kind') not in ('original', 'snapshot'):
+            return False
+        if header['id_source'] not in ('', 'uuid', 'serial', 'attributes'):
+            return False
+        if 'created_epoch' in header and (not _is_int(header['created_epoch'])
+                                          or header['created_epoch'] <= 0):
+            return False
+        if any(k in header for k in _LEGACY_LAYOUT_KEYS):
+            if any(not isinstance(header.get(k), str) or not _is_hex64(header.get(k))
+                   for k in _LEGACY_LAYOUT_KEYS):
+                return False
+    elif fmt == BACKUP_FORMAT_V3:
+        if any(k in header for k in ('status', 'identity_key', 'header_sha256')):
+            return False
+        if header['id_source'] not in ('uuid', 'serial'):
+            return False
+        if not _is_int(header.get('created_epoch')) or header['created_epoch'] <= 0:
+            return False
+        for k in _LEGACY_LAYOUT_KEYS:
+            if not isinstance(header.get(k), str) or not _is_hex64(header[k]):
+                return False
+        if header.get('kind') not in ('original', 'snapshot'):
+            return False
+        for k in _LEGACY_CHAIN_KEYS:
+            if not isinstance(header.get(k), str):
+                return False
+    elif fmt == BACKUP_FORMAT_V4:
+        if any(k in header for k in ('identity_key', 'header_sha256')):
+            return False
+        if header['id_source'] not in ('uuid', 'serial'):
+            return False
+        if not _is_int(header.get('created_epoch')) or header['created_epoch'] <= 0:
+            return False
+        for k in _LEGACY_LAYOUT_KEYS:
+            if not isinstance(header.get(k), str) or not _is_hex64(header[k]):
+                return False
+        if header.get('kind') not in ('original', 'snapshot'):
+            return False
+        for k in _LEGACY_CHAIN_KEYS:
+            if not isinstance(header.get(k), str):
+                return False
+        if header.get('status') not in ('prepared', 'confirmed'):
+            return False
+    elif fmt == BACKUP_FORMAT_V5:
+        if any(k in header for k in ('kind', 'record_id', 'chain_id', 'prev_record_id',
+                                     'prev_sha256', 'status', 'identity_key', 'header_sha256')):
+            return False
+        if header['id_source'] not in ('uuid', 'serial'):
+            return False
+        if not _is_int(header.get('created_epoch')) or header['created_epoch'] <= 0:
+            return False
+        for k in _LEGACY_LAYOUT_KEYS:
+            if not isinstance(header.get(k), str) or not _is_hex64(header[k]):
+                return False
+    else:
+        return False
+    return _legacy_geometry_valid(header)
 
 
 def _legacy_backup_valid(raw: bytes) -> bool:
-    """旧魔数必须与可解析头里的 format 相符且具备基本完整结构（字段/长度/摘要）。
-    魔数与头矛盾、残缺、JSON 不可解析或摘要不符均不算旧件。"""
+    """旧魔数必须与可解析头里的 format 相符、版本必填字段与几何关系完整一致、数据摘要正确。
+    魔数与头矛盾、残缺、含 v6 专属字段、字段/几何不一致或摘要不符均不算旧件。"""
     for magic, fmt in _LEGACY_MAGIC_FORMATS:
         if not raw.startswith(magic):
             continue
@@ -1060,26 +1166,10 @@ def _legacy_backup_valid(raw: bytes) -> bool:
             header = json.loads(rest[:nl].decode('utf-8'))
         except Exception:
             return False
-        if not isinstance(header, dict) or header.get('format') != fmt:
-            return False
-        if not isinstance(header.get('media_id'), str) or not header['media_id']:
-            return False
-        if not isinstance(header.get('sha256'), str) or not _is_hex64(header['sha256']):
-            return False
-        bps = header.get('bps')
-        dl = header.get('data_len')
-        total = header.get('total_bytes')
-        lba = header.get('lba')
-        ins = header.get('in_sector')
-        so = header.get('sector_offset')
-        if not all(_is_int(v) for v in (bps, dl, total, lba, ins, so)):
-            return False
-        if bps < 512 or bps > 65536 or (bps & (bps - 1)) != 0:
-            return False
-        if dl != bps or total <= 0 or lba < 0 or so < 0 or ins < 0 or ins + 512 > bps:
+        if not _legacy_header_valid(header, fmt):
             return False
         data = rest[nl + 1:]
-        if len(data) != dl:
+        if len(data) != header['data_len']:
             return False
         return _sha256_hex(data) == header['sha256'].lower()
     return False
@@ -2126,63 +2216,68 @@ def _remove_new_backup(path: str):
         return '删除本次新备份失败（%s）：%s' % (path, e)
 
 
+def _verify_restored_prev(prev_path: str, prev_bytes: bytes):
+    """复核还原后的活动路径仍指向同一文件且内容等于已确认旧备份；失败不删除任何文件。"""
+    try:
+        with open(prev_path, 'rb') as f:
+            got = f.read()
+            st_fd = os.fstat(f.fileno())
+    except Exception as e:
+        return False, '读取还原后活动备份失败：%s' % _err_text(e)
+    try:
+        st_path = os.stat(prev_path)
+    except Exception as e:
+        return False, '还原后活动路径已消失或无法读取：%s' % _err_text(e)
+    if (st_fd.st_dev, st_fd.st_ino) != (st_path.st_dev, st_path.st_ino):
+        return False, '还原后活动路径在读取期间被替换'
+    if got != prev_bytes:
+        return False, '内容与已确认旧备份不一致（可能被截断/篡改或被替换）'
+    return True, ''
+
+
+def _kept_desc(prev_path, archived_path, new_path):
+    kept = []
+    if prev_path and os.path.exists(prev_path):
+        kept.append('当前活动文件 %s' % prev_path)
+    if archived_path and os.path.exists(archived_path):
+        kept.append('归档旧备份 %s' % archived_path)
+    if new_path and os.path.exists(new_path):
+        kept.append('新备份 %s' % new_path)
+    return '、'.join(kept) if kept else '现有文件'
+
+
 def _restore_active_backup_after_rollback(prev_path: str, archived_path: str, new_path: str,
                                            prev_bytes: bytes = None):
-    """无覆盖地还原并回读比对已确认旧备份，确认完整后才删除本次新备份。"""
+    """用同目录原子无覆盖移动还原旧活动备份；读取失败/路径被替换/归属不明时不盲删，保留当前文件与新件。"""
     if archived_path and prev_path:
         if prev_bytes is None:
             return False, ('还原原活动备份失败：缺少已确认的旧备份校验内容；已保留归档旧备份 %s 与'
                            '新备份 %s，请人工核对' % (archived_path, new_path))
         try:
-            # os.link 原子创建硬链接：目标已存在会失败，绝不覆盖
-            os.link(archived_path, prev_path)
+            _rename_noreplace(archived_path, prev_path)
+        except FileExistsError:
+            return False, ('还原原活动备份失败（目标活动路径已存在，拒绝覆盖 %s）；已保留 %s，请人工核对'
+                           % (prev_path, _kept_desc(prev_path, archived_path, new_path)))
         except Exception as e:
-            kept = []
-            if os.path.exists(archived_path):
-                kept.append('归档旧备份 %s' % archived_path)
-            if os.path.exists(prev_path):
-                kept.append('现有文件 %s' % prev_path)
-            if new_path and os.path.exists(new_path):
-                kept.append('新备份 %s' % new_path)
-            return False, ('还原原活动备份失败（无覆盖创建 %s 失败：%s）；已保留 %s，请人工核对'
-                           % (prev_path, _err_text(e), '、'.join(kept) if kept else '现有文件'))
-        try:
-            with open(prev_path, 'rb') as f:
-                got = f.read()
-        except Exception as e:
-            got = None
-            read_err = _err_text(e)
-        else:
-            read_err = ''
-        if got != prev_bytes:
-            # 还原出的文件不是已确认旧备份：移除本次刚创建的链接，保留归档与说明
-            try:
-                if os.path.exists(prev_path):
-                    os.unlink(prev_path)
-            except Exception:
-                pass
-            kept = []
-            if os.path.exists(archived_path):
-                kept.append('归档旧备份 %s' % archived_path)
-            if os.path.exists(prev_path):
-                kept.append('当前文件 %s' % prev_path)
-            if new_path and os.path.exists(new_path):
-                kept.append('新备份 %s' % new_path)
-            detail = read_err or '内容与已确认旧备份不一致（可能被截断或篡改）'
+            return False, ('还原原活动备份失败（原子移动 %s -> %s 失败：%s）；已保留 %s，请人工核对'
+                           % (archived_path, prev_path, _err_text(e),
+                              _kept_desc(prev_path, archived_path, new_path)))
+        ok, why = _verify_restored_prev(prev_path, prev_bytes)
+        if not ok:
             return False, ('还原原活动备份内容校验失败（%s）；已保留 %s，请人工核对；'
-                           '不会删除本次新备份' % (detail, '、'.join(kept) if kept else '现有文件'))
+                           '不会删除本次新备份' % (why, _kept_desc(prev_path, archived_path, new_path)))
+        # 删除本次新备份前再次复核活动路径仍在且未被换件
+        ok2, why2 = _verify_restored_prev(prev_path, prev_bytes)
+        if not ok2:
+            return False, ('还原原活动备份复核失败（%s）；已保留 %s，请人工核对；'
+                           '不会删除本次新备份' % (why2, _kept_desc(prev_path, archived_path, new_path)))
+    new_data = None
+    if new_path:
         try:
-            os.unlink(archived_path)
-        except Exception as e:
-            kept = []
-            if os.path.exists(prev_path):
-                kept.append('原活动备份 %s' % prev_path)
-            if os.path.exists(archived_path):
-                kept.append('归档旧备份 %s' % archived_path)
-            if new_path and os.path.exists(new_path):
-                kept.append('新备份 %s' % new_path)
-            return False, ('原活动备份已恢复但清理归档副本失败（%s）；已保留 %s，请人工核对'
-                           % (_err_text(e), '、'.join(kept)))
+            with open(new_path, 'rb') as nf:
+                new_data = nf.read()
+        except Exception:
+            new_data = None
     rem = _remove_new_backup(new_path)
     if rem:
         kept = []
@@ -2192,6 +2287,21 @@ def _restore_active_backup_after_rollback(prev_path: str, archived_path: str, ne
             kept.append('新备份 %s' % new_path)
         return False, rem + ('；已保留 ' + '、'.join(kept) if kept else '') + '，请人工核对'
     if archived_path and prev_path:
+        # 删除新件后若活动路径又被外部移除/替换：尽量原样恢复本次新备份并报告失败，绝不谎报成功
+        ok3, why3 = _verify_restored_prev(prev_path, prev_bytes)
+        if not ok3:
+            restore_note = ''
+            if new_path and new_data is not None:
+                try:
+                    with open(new_path, 'wb') as nf:
+                        nf.write(new_data)
+                        nf.flush()
+                        os.fsync(nf.fileno())
+                    restore_note = '；已恢复本次新备份 %s' % new_path
+                except Exception as re:
+                    restore_note = '；且恢复本次新备份失败（%s）' % _err_text(re)
+            return False, ('还原原活动备份后活动路径消失或被替换（%s）；%s%s，请人工核对'
+                           % (why3, _kept_desc(prev_path, archived_path, new_path), restore_note))
         return True, '已还原并校验原活动备份：%s' % prev_path
     return True, '已删除本次新备份'
 

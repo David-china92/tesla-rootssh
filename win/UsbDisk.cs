@@ -955,6 +955,93 @@ public static class UsbDisk
         return raw.Length >= magic.Length && raw.AsSpan(0, magic.Length).SequenceEqual(magic);
     }
 
+    private static bool LegacyGeometryValid(JsonElement r)
+    {
+        if (!TryGetLong(r, "total_bytes", out var total) || !TryGetLong(r, "bps", out var bps)
+            || !TryGetLong(r, "lba", out var lba) || !TryGetLong(r, "in_sector", out var ins)
+            || !TryGetLong(r, "sector_offset", out var so) || !TryGetLong(r, "data_len", out var dl))
+            return false;
+        if (bps < 512 || bps > 65536 || (bps & (bps - 1)) != 0) return false;
+        if (total <= 0 || total < bps || total < 1024 || lba < 0 || so < 0 || ins < 0
+            || ins > bps - PayloadLen) return false;
+        long off = (total / 512 - 2) * 512;
+        if (off < 0) return false;
+        long expSo = (off / bps) * bps;
+        return so == expSo && ins == off - expSo && lba == expSo / bps && dl == bps;
+    }
+
+    private static bool LegacyHeaderValid(JsonElement r, string fmt)
+    {
+        if (!TryGetStr(r, "format", out var f) || f != fmt) return false;
+        if (r.TryGetProperty("identity_key", out _) || r.TryGetProperty("header_sha256", out _))
+            return false;
+        foreach (var k in new[] { "media_id", "media_name", "id_source", "created", "sha256", "device" })
+            if (!TryGetStr(r, k, out _)) return false;
+        foreach (var k in new[] { "total_bytes", "bps", "lba", "in_sector", "sector_offset", "data_len" })
+            if (!TryGetLong(r, k, out _)) return false;
+        if (!TryGetStr(r, "media_id", out var mid) || mid.Length == 0) return false;
+        if (!TryGetStr(r, "sha256", out var sha) || !IsHex(sha, 64)) return false;
+        if (!TryGetStr(r, "id_source", out var idSource)) return false;
+        bool HasProp(string k) => r.TryGetProperty(k, out _);
+        var layout = new[] { "layout_sha256", "post_sha256", "payload_sha256" };
+        var chain = new[] { "record_id", "chain_id", "prev_record_id", "prev_sha256" };
+        if (fmt == BackupFormatV2)
+        {
+            foreach (var k in new[] { "record_id", "chain_id", "prev_record_id", "prev_sha256",
+                                      "status", "identity_key", "header_sha256" })
+                if (HasProp(k)) return false;
+            if (!TryGetStr(r, "kind", out var kind) || (kind != "original" && kind != "snapshot"))
+                return false;
+            if (!(idSource == "" || idSource == "uuid" || idSource == "serial"
+                  || idSource == "attributes")) return false;
+            if (HasProp("created_epoch")
+                && (!TryGetLong(r, "created_epoch", out var ce) || ce <= 0)) return false;
+            if (layout.Any(k => HasProp(k)))
+            {
+                foreach (var k in layout)
+                    if (!TryGetStr(r, k, out var s) || !IsHex(s, 64)) return false;
+            }
+        }
+        else if (fmt == BackupFormatV3)
+        {
+            if (HasProp("status")) return false;
+            if (!(idSource == "uuid" || idSource == "serial")) return false;
+            if (!TryGetLong(r, "created_epoch", out var ce) || ce <= 0) return false;
+            foreach (var k in layout)
+                if (!TryGetStr(r, k, out var s) || !IsHex(s, 64)) return false;
+            if (!TryGetStr(r, "kind", out var kind) || (kind != "original" && kind != "snapshot"))
+                return false;
+            foreach (var k in chain) if (!TryGetStr(r, k, out _)) return false;
+        }
+        else if (fmt == BackupFormatV4)
+        {
+            if (!(idSource == "uuid" || idSource == "serial")) return false;
+            if (!TryGetLong(r, "created_epoch", out var ce) || ce <= 0) return false;
+            foreach (var k in layout)
+                if (!TryGetStr(r, k, out var s) || !IsHex(s, 64)) return false;
+            if (!TryGetStr(r, "kind", out var kind) || (kind != "original" && kind != "snapshot"))
+                return false;
+            foreach (var k in chain) if (!TryGetStr(r, k, out _)) return false;
+            if (!TryGetStr(r, "status", out var st) || (st != "prepared" && st != "confirmed"))
+                return false;
+        }
+        else if (fmt == BackupFormatV5)
+        {
+            foreach (var k in new[] { "kind", "record_id", "chain_id", "prev_record_id",
+                                      "prev_sha256", "status", "identity_key", "header_sha256" })
+                if (HasProp(k)) return false;
+            if (!(idSource == "uuid" || idSource == "serial")) return false;
+            if (!TryGetLong(r, "created_epoch", out var ce) || ce <= 0) return false;
+            foreach (var k in layout)
+                if (!TryGetStr(r, k, out var s) || !IsHex(s, 64)) return false;
+        }
+        else
+        {
+            return false;
+        }
+        return LegacyGeometryValid(r);
+    }
+
     private static bool LegacyBackupValid(byte[] raw, string magic, string fmt)
     {
         if (!HasMagic(raw, magic)) return false;
@@ -968,20 +1055,11 @@ public static class UsbDisk
             using var doc = JsonDocument.Parse(json);
             var r = doc.RootElement;
             if (r.ValueKind != JsonValueKind.Object) return false;
-            if (!TryGetStr(r, "format", out var f) || f != fmt) return false;
-            if (!TryGetStr(r, "media_id", out var mid) || mid.Length == 0) return false;
-            if (!TryGetStr(r, "sha256", out var sha) || !IsHex(sha, 64)) return false;
-            if (!TryGetLong(r, "bps", out var bps) || bps < 512 || bps > 65536
-                || (bps & (bps - 1)) != 0) return false;
-            if (!TryGetLong(r, "data_len", out var dl) || dl != bps) return false;
-            if (!TryGetLong(r, "total_bytes", out var total) || total <= 0) return false;
-            if (!TryGetLong(r, "lba", out var lba) || lba < 0) return false;
-            if (!TryGetLong(r, "in_sector", out var ins) || ins < 0 || ins + PayloadLen > bps)
-                return false;
-            if (!TryGetLong(r, "sector_offset", out var so) || so < 0) return false;
+            if (!LegacyHeaderValid(r, fmt)) return false;
             int dataOff = nl + 1;
             int dlen = raw.Length - dataOff;
-            if (dlen != dl) return false;
+            if (!TryGetLong(r, "data_len", out var dl) || dlen != dl) return false;
+            if (!TryGetStr(r, "sha256", out var sha)) return false;
             var data = new byte[dlen];
             Array.Copy(raw, dataOff, data, 0, dlen);
             return string.Equals(sha, Sha256Hex(data), StringComparison.OrdinalIgnoreCase);
@@ -1192,6 +1270,37 @@ public static class UsbDisk
         catch (Exception ex) { return $"删除本次新备份失败（{path}）：{ex.Message}"; }
     }
 
+    private static bool VerifyRestoredPrev(string path, byte[] expected, out string reason)
+    {
+        reason = "";
+        try
+        {
+            if (!File.Exists(path)) { reason = "还原后活动路径已消失或无法读取"; return false; }
+            byte[] got = File.ReadAllBytes(path);
+            if (!got.AsSpan().SequenceEqual(expected))
+            {
+                reason = "内容与已确认旧备份不一致（可能被截断/篡改或被替换）";
+                return false;
+            }
+            if (!File.Exists(path)) { reason = "读取期间还原后活动路径已消失"; return false; }
+            return true;
+        }
+        catch (Exception ex)
+        {
+            reason = "读取还原后活动备份失败：" + ex.Message;
+            return false;
+        }
+    }
+
+    private static string KeptRollbackDesc(string prevPath, string archivedPath, string newPath)
+    {
+        var kept = new List<string>();
+        if (prevPath.Length > 0 && File.Exists(prevPath)) kept.Add("当前活动文件 " + prevPath);
+        if (archivedPath.Length > 0 && File.Exists(archivedPath)) kept.Add("归档旧备份 " + archivedPath);
+        if (newPath.Length > 0 && File.Exists(newPath)) kept.Add("新备份 " + newPath);
+        return kept.Count == 0 ? "现有文件" : string.Join("、", kept);
+    }
+
     private static (bool ok, string note) RestoreActiveBackupAfterRollback(string prevPath,
                                                                            string archivedPath,
                                                                            string newPath,
@@ -1205,42 +1314,37 @@ public static class UsbDisk
             }
             if (File.Exists(prevPath))
             {
-                return (false, $"还原原活动备份失败：目标路径已存在（{prevPath}）；已保留归档旧备份 {archivedPath} 与新备份 {newPath}，请人工核对");
+                string more0 = KeptRollbackDesc(prevPath, archivedPath, newPath);
+                return (false, $"还原原活动备份失败（目标活动路径已存在，拒绝覆盖 {prevPath}）；已保留 {more0}，请人工核对");
             }
             try
             {
-                // File.Move 默认不覆盖已存在目标；失败即保留两处文件
+                // File.Move 默认不覆盖已存在目标；失败即保留两处文件，不按旧路径盲删
                 File.Move(archivedPath, prevPath);
                 if (!File.Exists(prevPath) || File.Exists(archivedPath))
                     throw new IOException("还原后文件状态不一致");
-                byte[] got;
-                try { got = File.ReadAllBytes(prevPath); }
-                catch (Exception re)
-                {
-                    throw new IOException("读取还原旧备份失败：" + re.Message);
-                }
-                if (!got.AsSpan().SequenceEqual(prevBytes))
-                {
-                    string restoreBack = "";
-                    try { File.Move(prevPath, archivedPath); }
-                    catch (Exception ex) { restoreBack = $"；且恢复归档路径失败（{prevPath} 仍存在：{ex.Message}）"; }
-                    string kept0 = string.Join("、", new List<string> {
-                        File.Exists(archivedPath) ? "归档旧备份 " + archivedPath : "",
-                        File.Exists(prevPath) ? "当前文件 " + prevPath : "",
-                        newPath.Length > 0 && File.Exists(newPath) ? "新备份 " + newPath : ""
-                    }.Where(x => x.Length > 0));
-                    return (false, $"还原原活动备份内容校验失败（内容与已确认旧备份不一致，可能被截断或篡改）{restoreBack}；已保留 {kept0}，请人工核对；不会删除本次新备份");
-                }
             }
             catch (Exception ex)
             {
-                var kept = new List<string>();
-                if (File.Exists(archivedPath)) kept.Add("归档旧备份 " + archivedPath);
-                if (File.Exists(prevPath)) kept.Add("当前文件 " + prevPath);
-                if (newPath.Length > 0 && File.Exists(newPath)) kept.Add("新备份 " + newPath);
-                string more = kept.Count == 0 ? "现有文件" : string.Join("、", kept);
-                return (false, $"还原原活动备份失败（{archivedPath} -> {prevPath}）：{ex.Message}；已保留 {more}，请人工核对");
+                string more = KeptRollbackDesc(prevPath, archivedPath, newPath);
+                return (false, $"还原原活动备份失败（原子移动 {archivedPath} -> {prevPath} 失败：{ex.Message}）；已保留 {more}，请人工核对");
             }
+            if (!VerifyRestoredPrev(prevPath, prevBytes, out string why1))
+            {
+                string more = KeptRollbackDesc(prevPath, archivedPath, newPath);
+                return (false, $"还原原活动备份内容校验失败（{why1}）；已保留 {more}，请人工核对；不会删除本次新备份");
+            }
+            if (!VerifyRestoredPrev(prevPath, prevBytes, out string why2))
+            {
+                string more = KeptRollbackDesc(prevPath, archivedPath, newPath);
+                return (false, $"还原原活动备份复核失败（{why2}）；已保留 {more}，请人工核对；不会删除本次新备份");
+            }
+        }
+        byte[]? newBytes = null;
+        if (newPath.Length > 0)
+        {
+            try { newBytes = File.ReadAllBytes(newPath); }
+            catch { newBytes = null; }
         }
         string rem = DeleteBackupFile(newPath);
         if (rem.Length > 0)
@@ -1251,8 +1355,28 @@ public static class UsbDisk
             string more = kept.Count == 0 ? "" : "；已保留 " + string.Join("、", kept);
             return (false, rem + more + "，请人工核对");
         }
-        if (archivedPath.Length > 0 && prevPath.Length > 0)
+        if (archivedPath.Length > 0 && prevPath.Length > 0 && prevBytes != null)
+        {
+            if (!VerifyRestoredPrev(prevPath, prevBytes, out string why3))
+            {
+                string restoreNote = "";
+                if (newBytes != null && newPath.Length > 0)
+                {
+                    try
+                    {
+                        File.WriteAllBytes(newPath, newBytes);
+                        restoreNote = "；已恢复本次新备份 " + newPath;
+                    }
+                    catch (Exception re)
+                    {
+                        restoreNote = "；且恢复本次新备份失败（" + re.Message + "）";
+                    }
+                }
+                string more = KeptRollbackDesc(prevPath, archivedPath, newPath);
+                return (false, $"还原原活动备份后活动路径消失或被替换（{why3}）；{more}{restoreNote}，请人工核对");
+            }
             return (true, "已还原并校验原活动备份：" + prevPath);
+        }
         return (true, "已删除本次新备份");
     }
 
