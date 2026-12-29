@@ -199,7 +199,6 @@ internal static class PageHome
                 $"将向 PhysicalDrive{target.Index}（{target.Model}，{target.DiskLength / 1e9:F1} GB，LBA {target.Lba}，逻辑块 {target.BytesPerSector} 字节，块内偏移 {target.InSector} 字节）写入触发载荷。\n\n{idleText}\n\n仅支持带可靠且不重复序列号、非 GPT（有效 MBR）布局的专用空盘（弱身份/占位/GPT 元数据布局已由预检阻止）。本工具不保证保留盘上原有文件；请仅使用专用空盘。\n确认继续写入？",
                 "确认写入专用 U 盘", MessageBoxButtons.YesNo, MessageBoxIcon.Warning, MessageBoxDefaultButton.Button2);
             if (confirm != DialogResult.Yes) { Log("已取消写入。"); return; }
-            bool overwriteBackup = false;
             var bstate = UsbDisk.CheckExistingBackup(target.Index, null, out string breason);
             if (bstate == UsbDisk.BackupCheckState.DirError
                 || bstate == UsbDisk.BackupCheckState.Uncertain
@@ -210,44 +209,57 @@ internal static class PageHome
                                 MessageBoxButtons.OK, MessageBoxIcon.Warning);
                 return;
             }
-            if (bstate == UsbDisk.BackupCheckState.NeedsConfirm
-                || bstate == UsbDisk.BackupCheckState.LayoutChanged)
-            {
-                string extra = bstate == UsbDisk.BackupCheckState.LayoutChanged
-                    ? "当前磁盘布局与旧备份布局不一致，请特别核对是否仍是同一用途的专用盘。\n\n" : "";
-                var ow = MessageBox.Show(
-                    extra + "该盘已有原始备份。请先恢复或确认用途；继续写入将把当前盘面（本次操作前状态）保存为新的唯一原始备份，并把旧原始备份归档为 .old（不参与自动恢复；若前次尚未恢复，之后自动恢复只会回到上次制作后的盘面）。\n\n确认覆盖原始备份？",
-                    "该盘已有原始备份", MessageBoxButtons.YesNo, MessageBoxIcon.Warning,
-                    MessageBoxDefaultButton.Button2);
-                if (ow != DialogResult.Yes) { Log("已取消写入（该盘已有原始备份，未修改原盘）。"); return; }
-                overwriteBackup = true;
-            }
             SetBusy(true);
             try
             {
                 ServiceMgr.Start(out var sm); Log(sm);
                 Log($"正在写 PhysicalDrive{target.Index}（LBA {target.Lba}，块内偏移 {target.InSector} 字节），只写末 512 字节…");
                 var cmd = BuildTrigger(ip);
-                var r = UsbDisk.Write(target.Index, cmd, dedicatedConfirmed: true,
-                                      overwriteBackup: overwriteBackup, expected: target);
-                Log(r.Msg);
-                if (!r.Ok && r.NeedsOverwriteConfirmation && !overwriteBackup)
+                bool overwriteBackup = false;
+                string? overwriteCandidate = null, overwriteState = null;
+                int confirmCount = 0;
+                UsbDisk.OpResult r;
+                while (true)
                 {
+                    r = UsbDisk.Write(target.Index, cmd, dedicatedConfirmed: true,
+                                      overwriteBackup: overwriteBackup,
+                                      overwriteCandidate: overwriteCandidate,
+                                      overwriteState: overwriteState, expected: target);
+                    Log(r.Msg);
+                    if (r.Ok || !r.NeedsOverwriteConfirmation) break;
+                    if (confirmCount >= 8)
+                    {
+                        Log("⚠️ 备份候选或磁盘状态在确认过程中反复变化，已停止写入（未修改原盘），请人工核对。");
+                        r = new UsbDisk.OpResult { Msg = "备份候选/状态反复变化", IdentityMismatch = false };
+                        break;
+                    }
+                    if (string.IsNullOrEmpty(r.BackupCandidate))
+                    {
+                        Log("⚠️ 备份冲突结果缺少候选标识，已停止写入（未修改原盘），请人工核对。");
+                        r = new UsbDisk.OpResult { Msg = "备份冲突结果缺少候选标识", IdentityMismatch = false };
+                        break;
+                    }
+                    string extra = r.BackupState == "LayoutChanged"
+                        ? "当前磁盘布局与已有备份时不一致，请特别核对是否仍是同一用途的专用盘。\n\n"
+                        : (r.BackupState == "LegacyV5"
+                            ? "发现旧版 v5 原始备份，将在确认后迁移为 v6 并归档原旧件。\n\n"
+                            : (confirmCount > 0
+                                ? "确认后备份候选或磁盘状态已发生变化，请重新核对。\n\n" : ""));
                     var ow2 = MessageBox.Show(
-                        r.Msg + "\n\n继续写入将把当前盘面（本次操作前状态）保存为新的唯一原始备份，并把旧原始备份归档为 .old（不参与自动恢复；若前次尚未恢复，之后自动恢复只会回到上次制作后的盘面）。\n\n确认覆盖原始备份？",
+                        extra + r.Msg + "\n\n继续写入将把当前盘面（本次操作前状态）保存为新的唯一原始备份，并把旧原始备份归档为 .old（不参与自动恢复；若前次尚未恢复，之后自动恢复只会回到上次制作后的盘面）。\n\n确认覆盖原始备份？",
                         "该盘已有原始备份", MessageBoxButtons.YesNo, MessageBoxIcon.Warning,
                         MessageBoxDefaultButton.Button2);
-                    if (ow2 == DialogResult.Yes)
-                    {
-                        overwriteBackup = true;
-                        r = UsbDisk.Write(target.Index, cmd, dedicatedConfirmed: true,
-                                          overwriteBackup: true, expected: target);
-                        Log(r.Msg);
-                    }
-                    else
+                    if (ow2 != DialogResult.Yes)
                     {
                         Log("已取消写入（该盘已有原始备份，未修改原盘）。");
+                        r = new UsbDisk.OpResult { Msg = "用户取消覆盖原始备份", IdentityMismatch = false };
+                        break;
                     }
+                    overwriteBackup = true;
+                    overwriteCandidate = r.BackupCandidate;
+                    overwriteState = r.BackupState;
+                    confirmCount++;
+                    Log($"③ 已确认覆盖候选（{overwriteState}），正在重试写入…");
                 }
                 if (r.IdentityMismatch)
                 {
@@ -287,7 +299,7 @@ internal static class PageHome
                 return;
             }
             var confirm = MessageBox.Show(
-                $"将把备份的原扇区写回 PhysicalDrive{target.Index}（{target.Model}，{target.DiskLength / 1e9:F1} GB，LBA {target.Lba}，块内偏移 {target.InSector} 字节）。\n\n只接受可靠序列号强身份且与当前盘序列号、容量、块长、位置、布局和摘要匹配的 v5 原始扇区备份（旧版 v2/v3/v4、残缺、身份不足/不符及 GPT 元数据布局一律拒绝）；找不到或多份匹配时停止自动选择并提示人工核对，绝不按时间/随机数/内容特征猜测；恢复前核对布局与盘面状态，只替换目标区并整块回读验证；已是原文直接返回不写。\n\n恢复写入仍可能覆盖该盘当前内容，请确认这是要恢复的专用盘。\n确认继续恢复？",
+                $"将把备份的原扇区写回 PhysicalDrive{target.Index}（{target.Model}，{target.DiskLength / 1e9:F1} GB，LBA {target.Lba}，块内偏移 {target.InSector} 字节）。\n\n只接受可靠序列号强身份且与当前盘序列号、容量、块长、位置、布局和摘要匹配的 v6 原始扇区备份（旧版 v2/v3/v4/v5、残缺、身份不足/不符及 GPT 元数据布局一律拒绝）；找不到或多份匹配时停止自动选择并提示人工核对，绝不按时间/随机数/内容特征猜测；恢复前核对布局与盘面状态，只替换目标区并整块回读验证；已是原文直接返回不写。\n\n恢复写入仍可能覆盖该盘当前内容，请确认这是要恢复的专用盘。\n确认继续恢复？",
                 "确认恢复 U 盘原扇区", MessageBoxButtons.YesNo, MessageBoxIcon.Warning, MessageBoxDefaultButton.Button2);
             if (confirm != DialogResult.Yes) { Log("已取消恢复。"); return; }
             SetBusy(true);

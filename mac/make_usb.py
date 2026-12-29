@@ -6,24 +6,27 @@
 目标区间空闲时默认拒绝，仅确认使用已备份的专用盘（--force-dedicated）才继续。
 只支持有效 MBR/非 GPT 布局；目标落在 GPT 元数据区域的新写入与恢复均被禁止。
 写入前把原扇区按带合法 UUID 介质标识/容量/块长/位置/布局/写后/载荷/严格时间戳的
-v5（TRSBAK5 / trs-bak-5）唯一原始备份格式原子写入并回读校验，成功后才修改原盘；
+v6（TRSBAK6 / trs-bak-6，含身份稳定标识与头部完整性）唯一原始备份格式原子写入并回读校验，成功后才修改原盘；
 改盘失败用这份唯一原始备份回退；没有快照链或两阶段状态机。
 同一磁盘已有有效原始备份时默认拒绝并提示「该盘已有原始备份，请先恢复或确认用途」；
-仅显式 --overwrite-backup（或界面明确确认）才允许覆盖，旧原件归档为 .old（不参与自动恢复）。
+覆盖需先取得当时状态/候选，再以 --overwrite-backup --overwrite-candidate TOKEN --overwrite-state STATE 绑定确认；旧原件归档为 .old（不参与自动恢复）。旧版 v5 HOME 备份会被发现并在可核实时迁移为 v6。
 目标盘必须带可靠且不重复的合法 UUID；弱身份/占位/重复盘不列出、拒绝操作并在刷新清空选择。
 自动恢复只在能唯一确定一份可信原始备份时进行；0 份/多份/不确定一律拒绝并提示人工核对；
-显式 --bak 同样要求强身份与摘要校验；旧版 v2/v3/v4、残缺及 GPT 元数据布局备份一律拒绝。
+显式 --bak 同样要求强身份与摘要校验；旧版 v2/v3/v4 拒绝，旧 v5 按迁移流程处理；残缺及 GPT 元数据布局备份一律拒绝。
 
 子命令（供 SwiftUI app 调用）：
   --info                 输出 JSON 数组（可用盘/排除原因），成功退出码 0
   --preflight DEV        无提权预检（不提升权限，仅基于 diskutil 信息）：仅明确支持的
                          非 GPT MBR 布局返回 ok=true；未知/GPT/异常结果 forbidden=true 退出码 1；
-                         并返回 has_backup 供界面确认是否覆盖原始备份。实际写入仍严格读盘校验
+                         返回 backup_state/has_backup/backup_candidate；普通用户无权限读共享备份目录时
+                         返回 needs_elevated_check，由实际提权写入复核并绑定候选/状态确认。实际写入仍严格读盘校验
   --inspect DEV          输出单个 JSON 对象（ok=true/false）；失败退出码 1
   --diag DEV             输出单个 JSON 对象（ok=true/false）；失败退出码 1
   --restore DEV --yes [--bak F]  恢复唯一/显式原始备份；先核对期望再在设备锁内选择/校验备份，
                          必须 --yes；失败输出 ok=false JSON 且退出码 1
-  --device DEV --ips "..." --yes [--force-dedicated] [--overwrite-backup]  写入；失败 JSON ok=false
+  --device DEV --ips "..." --yes [--force-dedicated]  写入；覆盖需绑定确认：
+                         --overwrite-backup --overwrite-candidate TOKEN --overwrite-state STATE
+                         失败 JSON ok=false（需确认时返回 backup_state/backup_candidate）
   --image/--size-mb/--hex  旧造整盘镜像路径（测试/离线，不触碰真实设备）
 """
 import argparse
@@ -50,6 +53,7 @@ def list_disks():
     if nodes is None:
         return [dict(device='', error='无法枚举外接物理盘（diskutil 失败），无法核实可用盘', eligible=False)]
     res = []
+    keys = []
     for n in nodes:
         try:
             info = usbdisk.disk_info(n)
@@ -67,26 +71,28 @@ def list_disks():
                         total_bytes=int(info['total_bytes']),
                         media_id=info.get('media_id') or '',
                         id_source=info.get('id_source') or '',
-                        uuid_key=usbdisk._norm_uuid(info.get('uuid')),
                         eligible=(reason == ''))
             if reason:
                 item['reason'] = reason
             res.append(item)
+            keys.append(usbdisk._norm_uuid(info.get('uuid')) if reason == '' else '')
         except Exception as e:
             res.append(dict(device=n, error=str(e), eligible=False,
                             reason='无法读取设备信息：%s' % e))
+            keys.append('')
     # 与 validate_target 一致：任一外接盘无法核实 UUID 时，其它盘也不能证明唯一
-    peer_unknown = any((not it.get('uuid_key')) for it in res)
+    peer_unknown = any(not k for k in keys)
     id_counts = {}
-    for it in res:
-        key = it.get('uuid_key') or ''
-        if key:
-            id_counts[key] = id_counts.get(key, 0) + 1
-    for it in res:
+    for k in keys:
+        if k:
+            id_counts[k] = id_counts.get(k, 0) + 1
+    for it, key in zip(res, keys):
         if not it.get('eligible'):
             continue
-        key = it.get('uuid_key') or ''
-        if id_counts.get(key, 0) > 1:
+        if not key:
+            it['eligible'] = False
+            it['reason'] = '无法核实可靠 UUID，已排除'
+        elif id_counts.get(key, 0) > 1:
             it['eligible'] = False
             it['reason'] = '规范化 UUID 与其它外接盘重复（%s，克隆卷/换卡），无法区分，已排除' % key[:8]
         elif peer_unknown:
@@ -127,34 +133,45 @@ def preflight(dev):
     except Exception as e:
         return dict(ok=False, forbidden=True, state='forbidden',
                     reason='预检失败（%s）；请人工核对（未修改原盘）' % e,
-                    has_backup=False, backup_state='error', backup_reason=str(e),
-                    needs_overwrite_confirmation=False)
+                    has_backup=False, backup_state='error', backup_candidate='',
+                    backup_reason=str(e), needs_overwrite_confirmation=False)
     try:
-        usage = usbdisk.backup_usage(info, None)
+        usage = usbdisk.backup_usage(info, None, migrate=False, deferred_ok=True)
     except Exception as e:
         return dict(ok=False, forbidden=True, state='forbidden',
                     reason='备份目录无法核实（%s）；请人工核对（未修改原盘）' % e,
-                    has_backup=False, backup_state='dir_error', backup_reason=str(e),
-                    needs_overwrite_confirmation=False)
+                    has_backup=False, backup_state='dir_error', backup_candidate='',
+                    backup_reason=str(e), needs_overwrite_confirmation=False)
     bstate = usage['state']
     breason = usage['reason']
+    if bstate == 'needs_elevated_check':
+        # 普通用户预检不读取仅属主可读的共享备份目录；由实际提权写入身份复核并提示
+        return dict(ok=True, forbidden=False, state='confirm',
+                    has_backup=False, backup_state='needs_elevated_check',
+                    backup_candidate='', backup_reason=breason,
+                    needs_overwrite_confirmation=False,
+                    reason='备份目录仅属主可读，普通预检无法列出；实际写入时将以管理员身份复核，'
+                           '如已有原始备份会再次明确确认（预检不提升权限）')
     if bstate in ('dir_error', 'uncertain', 'ambiguous'):
         return dict(ok=False, forbidden=True, state='forbidden',
                     reason='备份目录/候选无法核实：%s；请人工核对（未修改原盘）' % breason,
                     has_backup=(bstate == 'ambiguous'),
-                    backup_state=bstate, backup_reason=breason,
+                    backup_state=bstate, backup_candidate='', backup_reason=breason,
                     needs_overwrite_confirmation=False)
-    has_backup = bstate in ('needs_confirm', 'layout_changed')
+    has_backup = bstate in ('needs_confirm', 'layout_changed', 'legacy_v5')
+    backup_candidate = usage.get('candidate') or ''
     content = str(info.get('content') or '').strip()
     norm = content.lower()
     if norm not in ('fdisk_partition_scheme', 'mbr_partition_scheme'):
         return dict(ok=False, forbidden=True, state='forbidden',
                     reason='不支持的布局（Content=%r）：仅支持非 GPT 的有效 MBR 布局；'
                            '预检不提升权限，不替代写入时的原始盘面严格校验' % content,
-                    has_backup=has_backup, backup_state=bstate, backup_reason=breason,
+                    has_backup=has_backup, backup_state=bstate,
+                    backup_candidate=backup_candidate, backup_reason=breason,
                     needs_overwrite_confirmation=False)
     return dict(ok=True, forbidden=False, state='confirm',
-                has_backup=has_backup, backup_state=bstate, backup_reason=breason,
+                has_backup=has_backup, backup_state=bstate,
+                backup_candidate=backup_candidate, backup_reason=breason,
                 needs_overwrite_confirmation=has_backup,
                 reason='目标盘为非 GPT MBR 布局；预检不提升权限，实际写入仍会严格核对分区/CRC/GUID/空闲并需确认专用盘')
 
@@ -180,8 +197,9 @@ def restore(dev, bak=None, confirmed=False, expect=None):
         return dict(ok=False, msg=str(e), identity_mismatch=True)
     except usbdisk.BackupConflict as e:
         return dict(ok=False, msg=str(e), identity_mismatch=False,
-                    needs_overwrite_confirmation=e.state in ('needs_confirm', 'layout_changed'),
-                    backup_state=e.state)
+                    needs_overwrite_confirmation=e.state in (
+                        'needs_confirm', 'layout_changed', 'legacy_v5'),
+                    backup_state=e.state, backup_candidate=e.candidate)
     except usbdisk.BackupStateError as e:
         return dict(ok=False, msg=str(e), identity_mismatch=False,
                     needs_overwrite_confirmation=False, backup_state=e.state)
@@ -216,7 +234,8 @@ def _write_diag_log(dev, exc):
         return ''
 
 
-def make_tail(dev, ips, yes, allow_dedicated=False, expect=None, overwrite_backup=False):
+def make_tail(dev, ips, yes, allow_dedicated=False, expect=None, overwrite_backup=False,
+              overwrite_candidate=None, overwrite_state=None):
     if not yes:
         return dict(ok=False, msg='需要 --yes 确认', identity_mismatch=False)
     if not ips:
@@ -224,7 +243,9 @@ def make_tail(dev, ips, yes, allow_dedicated=False, expect=None, overwrite_backu
     try:
         r = usbdisk.write_tail(dev, trigger_cmd(ips).encode(),
                                allow_dedicated=allow_dedicated, expect=expect,
-                               overwrite_backup=overwrite_backup)
+                               overwrite_backup=overwrite_backup,
+                               overwrite_candidate=overwrite_candidate,
+                               overwrite_state=overwrite_state)
         return dict(ok=True, lba=r['lba'], backup=r['backup'],
                     model=r['info']['model'], sectors=r['info']['sectors'],
                     unmounted=r.get('unmounted') or [],
@@ -236,8 +257,9 @@ def make_tail(dev, ips, yes, allow_dedicated=False, expect=None, overwrite_backu
         return dict(ok=False, msg=str(e), identity_mismatch=True)
     except usbdisk.BackupConflict as e:
         return dict(ok=False, msg=str(e), identity_mismatch=False,
-                    needs_overwrite_confirmation=e.state in ('needs_confirm', 'layout_changed'),
-                    backup_state=e.state)
+                    needs_overwrite_confirmation=e.state in (
+                        'needs_confirm', 'layout_changed', 'legacy_v5'),
+                    backup_state=e.state, backup_candidate=e.candidate)
     except usbdisk.BackupStateError as e:
         return dict(ok=False, msg=str(e), identity_mismatch=False,
                     needs_overwrite_confirmation=False, backup_state=e.state)
@@ -262,6 +284,8 @@ def main():
     ap.add_argument('--yes', action='store_true')
     ap.add_argument('--force-dedicated', action='store_true')
     ap.add_argument('--overwrite-backup', action='store_true')
+    ap.add_argument('--overwrite-candidate')
+    ap.add_argument('--overwrite-state')
     ap.add_argument('--image', metavar='IMG')
     ap.add_argument('--size-mb', type=int, default=64)
     ap.add_argument('--hex', action='store_true')
@@ -304,7 +328,8 @@ def main():
         sys.exit(0 if res.get('ok') else 1)
     if a.device:
         ips = a.ips.split() if a.ips else pc_ips()
-        res = make_tail(a.device, ips, a.yes, a.force_dedicated, expect, a.overwrite_backup)
+        res = make_tail(a.device, ips, a.yes, a.force_dedicated, expect, a.overwrite_backup,
+                        a.overwrite_candidate, a.overwrite_state)
         print(json.dumps(res, ensure_ascii=False))
         sys.exit(0 if res.get('ok') else 1)
 

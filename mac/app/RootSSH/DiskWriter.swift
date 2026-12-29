@@ -5,16 +5,18 @@ import Darwin
 
 // MARK: - 原生写盘（不经 python 子进程）
 //
-// 备份格式 v5（TRSBAK5 / trs-bak-5，仅唯一原始备份，无快照链/状态机）与 usbdisk.py / UsbDisk.cs 对齐：
-// 强 UUID 介质标识、容量、块长、位置、布局/写后/载荷摘要与严格时间。
+// 备份格式 v6（TRSBAK6 / trs-bak-6，仅唯一原始备份，无快照链/状态机；旧 v5 仅发现迁移）与 usbdisk.py / UsbDisk.cs 对齐：
+// 强 UUID 稳定标识、头部完整性、容量、块长、位置、布局/写后/载荷摘要与严格时间。
 // 只有持久化并校验通过才改原盘；写盘/校验/回退对实际打开句柄核对身份与几何；
 // 无法确认或弱身份时禁止回写并报告“回退未执行”。不保证保留盘上原有文件。
 
 enum DiskWriter {
 
     static let sig = Array("Intel Raid ISM Cfg Sig. ".utf8)
-    static let backupMagic = "TRSBAK5\n"
-    static let backupFormat = "trs-bak-5"
+    static let backupMagic = "TRSBAK6\n"
+    static let backupMagicV5 = "TRSBAK5\n"
+    static let backupFormat = "trs-bak-6"
+    static let backupFormatV5 = "trs-bak-5"
     static let lockDir = "/tmp/tesla-rootssh-locks"
 
     // DKIOCGETBLOCKSIZE  = _IOR('d', 24, uint32_t)
@@ -236,28 +238,57 @@ enum DiskWriter {
     }
 
     static func backupDir(create: Bool = false) -> String {
+        // 仅测试注入；实际使用系统级路径且仅属主可读写（0700 目录 / 0600 文件）
         let d = ProcessInfo.processInfo.environment["TESLA_ROOTSSH_BACKUP_DIR"]
             ?? "/Library/Application Support/TeslaRootSSH/backups"
         if create {
-            try? FileManager.default.createDirectory(atPath: d, withIntermediateDirectories: true)
-            for x in [(d as NSString).deletingLastPathComponent, d] {
-                try? FileManager.default.setAttributes([.posixPermissions: 0o755], ofItemAtPath: x)
-            }
+            _ = ensureBackupDir()
         }
         return d
     }
 
     static func ensureBackupDir() -> (dir: String, err: String) {
         let d = backupDir(create: false)
+        let fm = FileManager.default
         do {
-            try FileManager.default.createDirectory(atPath: d, withIntermediateDirectories: true)
-            for x in [(d as NSString).deletingLastPathComponent, d] {
-                try? FileManager.default.setAttributes([.posixPermissions: 0o755], ofItemAtPath: x)
+            try fm.createDirectory(atPath: d, withIntermediateDirectories: true)
+            if chmod(d, 0o700) != 0 {
+                return (d, "无法设置备份目录仅属主权限（\(String(cString: strerror(errno)))(\(errno))）：\(d)")
+            }
+            let attrs = try fm.attributesOfItem(atPath: d)
+            let perm = (attrs[.posixPermissions] as? NSNumber)?.intValue ?? 0
+            if (perm & 0o077) != 0 {
+                return (d, "备份目录权限不是仅属主可读写：\(d)")
             }
             return (d, "")
         } catch {
             return (d, "无法创建/访问备份目录（\(d)）：\(error.localizedDescription)")
         }
+    }
+
+    static func legacyBackupDirs() -> [String] {
+        var dirs: [String] = []
+        if let env = ProcessInfo.processInfo.environment["TESLA_ROOTSSH_LEGACY_BACKUP_DIRS"], !env.isEmpty {
+            dirs.append(contentsOf: env.split(separator: ":").map(String.init))
+        }
+        dirs.append(NSHomeDirectory() + "/Library/Application Support/TeslaRootSSH/backups")
+        if geteuid() == 0 {
+            if let users = try? FileManager.default.contentsOfDirectory(atPath: "/Users") {
+                for u in users {
+                    dirs.append("/Users/\(u)/Library/Application Support/TeslaRootSSH/backups")
+                }
+            }
+        }
+        let cur = URL(fileURLWithPath: backupDir(create: false)).standardizedFileURL.path
+        var seen = Set<String>([cur])
+        var out: [String] = []
+        for d in dirs {
+            let p = URL(fileURLWithPath: d).standardizedFileURL.path
+            if seen.contains(p) { continue }
+            seen.insert(p)
+            out.append(d)
+        }
+        return out
     }
 
     static func stamp() -> String {
@@ -842,14 +873,89 @@ enum DiskWriter {
         return f.string(from: d) == created
     }
 
+    static let headerKeys = [
+        "bps", "created", "created_epoch", "data_len", "device", "format",
+        "id_source", "identity_key", "in_sector", "lba", "layout_sha256",
+        "media_id", "media_name", "payload_sha256", "post_sha256",
+        "sector_offset", "sha256", "total_bytes"
+    ]
+
+    static func headerIntegrity(_ j: [String: Any]) -> String? {
+        var out = "trs-bak-header-v1\n"
+        for k in headerKeys {
+            let sv: String
+            if let s = strVal(j, k) { sv = s }
+            else if let iv = intVal(j, k) { sv = String(iv) }
+            else { return nil }
+            let b = Array(sv.utf8)
+            out += "\(k):\(b.count):\(sv)\n"
+        }
+        return sha256Hex(Data(out.utf8))
+    }
+
+    static func backupCandidateToken(_ j: [String: Any]) -> String {
+        let keys = ["media_id", "media_name", "total_bytes", "bps", "lba", "in_sector",
+                    "sector_offset", "created", "created_epoch", "device", "layout_sha256",
+                    "post_sha256", "payload_sha256", "sha256"]
+        var out = "trs-bak-candidate-v1\n"
+        for k in keys {
+            let sv: String
+            if let s = strVal(j, k) { sv = s }
+            else if let iv = intVal(j, k) { sv = String(iv) }
+            else { sv = "" }
+            let b = Array(sv.utf8)
+            out += "\(k):\(b.count):\(sv)\n"
+        }
+        return sha256Hex(Data(out.utf8))
+    }
+
+    static func stateConfirmed(_ expected: String?, _ actual: String) -> Bool {
+        guard let e = expected, !e.isEmpty else { return false }
+        if e == actual { return true }
+        return e == "legacy_v5" && actual == "needs_confirm"
+    }
+
     static func validateRecordJSON(_ j: [String: Any], _ data: [UInt8]) -> Bool {
+        let strKeys = ["format", "identity_key", "media_id", "media_name", "id_source", "created",
+                       "sha256", "device", "layout_sha256", "post_sha256", "payload_sha256",
+                       "header_sha256"]
+        for k in strKeys { if strVal(j, k) == nil { return false } }
+        let intKeys = ["total_bytes", "bps", "lba", "in_sector", "sector_offset",
+                       "data_len", "created_epoch"]
+        for k in intKeys { if intVal(j, k) == nil { return false } }
+        guard strVal(j, "format") == backupFormat,
+              let idKey = strVal(j, "identity_key"), !idKey.isEmpty, idKey.utf8.count <= 256,
+              strVal(j, "id_source") == "uuid",
+              let mediaId = strVal(j, "media_id"), isHex(mediaId, 64),
+              let sha = strVal(j, "sha256"), isHex(sha, 64),
+              let layout = strVal(j, "layout_sha256"), isHex(layout, 64),
+              let post = strVal(j, "post_sha256"), isHex(post, 64),
+              let payload = strVal(j, "payload_sha256"), isHex(payload, 64),
+              let hsha = strVal(j, "header_sha256"), isHex(hsha, 64),
+              let created = strVal(j, "created"),
+              let epoch = intVal(j, "created_epoch"),
+              let total = intVal(j, "total_bytes"), total > 0,
+              let bps = intVal(j, "bps"), bps >= 512, bps <= 65536, (bps & (bps - 1)) == 0,
+              let lba = intVal(j, "lba"), lba >= 0,
+              let inS = intVal(j, "in_sector"), inS >= 0, inS + 512 <= bps,
+              let so = intVal(j, "sector_offset"), so >= 0,
+              let dataLen = intVal(j, "data_len"), dataLen == bps, dataLen == data.count
+        else { return false }
+        if headerIntegrity(j) != hsha { return false }
+        if !isStrictCreated(created, epoch) { return false }
+        if sha256Hex(Data(data)) != sha { return false }
+        _ = (layout, post, payload)
+        return true
+    }
+
+    static func validateLegacyV5JSON(_ j: [String: Any], _ data: [UInt8]) -> Bool {
         let strKeys = ["format", "media_id", "media_name", "id_source", "created",
                        "sha256", "device", "layout_sha256", "post_sha256", "payload_sha256"]
         for k in strKeys { if strVal(j, k) == nil { return false } }
         let intKeys = ["total_bytes", "bps", "lba", "in_sector", "sector_offset",
                        "data_len", "created_epoch"]
         for k in intKeys { if intVal(j, k) == nil { return false } }
-        guard strVal(j, "format") == backupFormat,
+        guard strVal(j, "format") == backupFormatV5,
               strVal(j, "id_source") == "uuid",
               let mediaId = strVal(j, "media_id"), isHex(mediaId, 64),
               let sha = strVal(j, "sha256"), isHex(sha, 64),
@@ -871,14 +977,30 @@ enum DiskWriter {
         return true
     }
 
+    static func parseLegacyV5Raw(_ raw: Data) -> ([String: Any], [UInt8])? {
+        let magic = Data(backupMagicV5.utf8)
+        guard raw.count > magic.count, raw.prefix(magic.count) == magic else { return nil }
+        let rest = raw.dropFirst(magic.count)
+        guard let nl = rest.firstIndex(of: 0x0A) else { return nil }
+        let hdrData = rest[rest.startIndex..<nl]
+        guard let obj = try? JSONSerialization.jsonObject(with: Data(hdrData)),
+              let j = obj as? [String: Any] else { return nil }
+        let data = [UInt8](rest[rest.index(after: nl)...])
+        guard validateLegacyV5JSON(j, data) else { return nil }
+        return (j, data)
+    }
+
     static func buildBackupBytes(data: [UInt8], dev: String,
+                                 identityKey: String,
                                  mediaId: String, mediaName: String, idSource: String,
                                  total: Int, bps: Int, lba: Int, inSector: Int,
                                  sectorOff: Int, layoutSha: String, postSha: String,
                                  payloadSha: String,
                                  created: String? = nil, createdEpoch: Int? = nil) -> Data? {
-        let header: [String: Any] = [
+        guard !identityKey.isEmpty else { return nil }
+        var header: [String: Any] = [
             "format": backupFormat,
+            "identity_key": identityKey,
             "media_id": mediaId,
             "media_name": mediaName,
             "id_source": idSource,
@@ -896,7 +1018,10 @@ enum DiskWriter {
             "post_sha256": postSha,
             "payload_sha256": payloadSha
         ]
-        guard let hb = try? JSONSerialization.data(withJSONObject: header, options: [.sortedKeys]) else {
+        guard let hs = headerIntegrity(header) else { return nil }
+        header["header_sha256"] = hs
+        guard validateRecordJSON(header, data),
+              let hb = try? JSONSerialization.data(withJSONObject: header, options: [.sortedKeys]) else {
             return nil
         }
         var out = Data(backupMagic.utf8)
@@ -910,192 +1035,44 @@ enum DiskWriter {
         let state: String
         let reason: String
         let paths: [String]
-    }
-
-    /// 先完整扫描、按介质与几何分类：无法读取/解析的候选不能证明属于其他盘，必须阻止自动操作。
-    static func scanBackupUsage(mediaId: String, total: Int, bps: Int, lba: Int,
-                                inSector: Int, sectorOff: Int, layoutSha: String?) -> BackupUsage {
-        let dir = backupDir(create: false)
-        let fm = FileManager.default
-        var isDir: ObjCBool = false
-        if !fm.fileExists(atPath: dir, isDirectory: &isDir) {
-            return BackupUsage(state: "none", reason: "", paths: [])
-        }
-        if !isDir.boolValue {
-            return BackupUsage(state: "dir_error", reason: "备份路径不是目录：\(dir)，请人工核对", paths: [])
-        }
-        let names: [String]
-        do { names = try fm.contentsOfDirectory(atPath: dir) }
-        catch {
-            return BackupUsage(state: "dir_error",
-                               reason: "无法枚举备份目录（\(dir)）：\(error.localizedDescription)，请人工核对",
-                               paths: [])
-        }
-        var uncertain: [String] = []
-        var candidates: [(path: String, layout: String)] = []
-        let magic = Data(backupMagic.utf8)
-        for name in names.sorted() where name.hasSuffix(".bak") {
-            let path = dir + "/" + name
-            let raw: Data
-            do { raw = try Data(contentsOf: URL(fileURLWithPath: path)) }
-            catch {
-                uncertain.append("\(name)：无法读取备份文件（\(error.localizedDescription)）")
-                continue
-            }
-            guard raw.count > magic.count, raw.prefix(magic.count) == magic else {
-                uncertain.append("\(name)：未识别的备份格式或残缺文件")
-                continue
-            }
-            let rest = raw.dropFirst(magic.count)
-            guard let nl = rest.firstIndex(of: 0x0A) else {
-                uncertain.append("\(name)：备份文件头残缺"); continue
-            }
-            let hdrData = rest[rest.startIndex..<nl]
-            guard let obj = try? JSONSerialization.jsonObject(with: Data(hdrData)),
-                  let j = obj as? [String: Any] else {
-                uncertain.append("\(name)：备份文件头无法解析"); continue
-            }
-            let data = [UInt8](rest[rest.index(after: nl)...])
-            guard validateRecordJSON(j, data) else {
-                uncertain.append("\(name)：备份头字段或校验失败"); continue
-            }
-            guard strVal(j, "id_source") == "uuid" else {
-                uncertain.append("\(name)：备份介质标识来源与当前盘不一致，无法判断是否属于本盘")
-                continue
-            }
-            guard let mid = strVal(j, "media_id"), mid == mediaId else {
-                continue // 明确为其他盘的有效备份
-            }
-            guard intVal(j, "total_bytes") == total, intVal(j, "bps") == bps,
-                  intVal(j, "lba") == lba, intVal(j, "in_sector") == inSector,
-                  intVal(j, "sector_offset") == sectorOff else {
-                uncertain.append("\(name)：同一介质标识的备份几何/位置与当前盘不一致")
-                continue
-            }
-            candidates.append((path, strVal(j, "layout_sha256") ?? ""))
-        }
-        if !uncertain.isEmpty {
-            let detail = uncertain.prefix(5).joined(separator: "；")
-            return BackupUsage(state: "uncertain",
-                               reason: "备份目录存在无法核实或损坏的候选（\(detail)），请人工核对",
-                               paths: [])
-        }
-        if candidates.isEmpty { return BackupUsage(state: "none", reason: "", paths: []) }
-        if candidates.count > 1 {
-            return BackupUsage(state: "ambiguous",
-                               reason: "该盘存在多份原始备份（\(candidates.count) 份），无法确定覆盖哪一份，请先人工核对（未修改原盘）",
-                               paths: [])
-        }
-        if let ls = layoutSha, candidates[0].layout != ls {
-            return BackupUsage(state: "layout_changed",
-                               reason: "该盘已有原始备份，但当前磁盘布局与备份时不一致，需要人工核对；覆盖原始备份需显式 --overwrite-backup / 界面明确确认（未修改原盘）",
-                               paths: [candidates[0].path])
-        }
-        return BackupUsage(state: "needs_confirm",
-                           reason: "该盘已有原始备份，请先恢复或确认用途；覆盖原始备份需显式 --overwrite-backup / 界面明确确认（未修改原盘）",
-                           paths: [candidates[0].path])
-    }
-
-    static func archiveBackupOld(_ path: String) -> (path: String, err: String) {
-        var cand = path + ".old"
-        var n = 1
-        while FileManager.default.fileExists(atPath: cand) {
-            cand = path + ".old.\(n)"
-            n += 1
-        }
-        do {
-            try FileManager.default.moveItem(atPath: path, toPath: cand)
-            return (cand, "")
-        } catch {
-            return ("", error.localizedDescription)
+        let candidate: String
+        let isLegacy: Bool
+        init(state: String, reason: String, paths: [String] = [], candidate: String = "",
+             isLegacy: Bool = false) {
+            self.state = state; self.reason = reason
+            self.paths = paths; self.candidate = candidate; self.isLegacy = isLegacy
         }
     }
 
-    static func removeBackupFile(_ path: String) -> String {
-        if path.isEmpty { return "" }
-        do {
-            if FileManager.default.fileExists(atPath: path) {
-                try FileManager.default.removeItem(atPath: path)
-            }
-            return ""
-        } catch {
-            return "删除本次新备份失败（\(path)）：\(error.localizedDescription)"
-        }
+    static func isFileNotFound(_ error: Error) -> Bool {
+        let ns = error as NSError
+        if ns.domain == NSCocoaErrorDomain && (ns.code == 4 || ns.code == 260) { return true }
+        if ns.domain == NSPOSIXErrorDomain && ns.code == Int(ENOENT) { return true }
+        return false
     }
 
-    static func restoreActiveBackupAfterRollback(prevPath: String, archivedPath: String,
-                                                 newPath: String) -> (ok: Bool, note: String) {
-        var errs: [String] = []
-        let rem = removeBackupFile(newPath)
-        if !rem.isEmpty { errs.append(rem) }
-        var restored = ""
-        if !archivedPath.isEmpty && !prevPath.isEmpty {
-            do {
-                if FileManager.default.fileExists(atPath: prevPath) {
-                    errs.append("原活动备份路径已被占用：\(prevPath)")
-                } else {
-                    try FileManager.default.moveItem(atPath: archivedPath, toPath: prevPath)
-                    restored = prevPath
-                }
-            } catch {
-                errs.append("还原原活动备份失败（\(archivedPath) -> \(prevPath)）：\(error.localizedDescription)")
-            }
+    static func classifyV6Header(_ j: [String: Any], identityKey: String, mediaName: String,
+                                 total: Int, bps: Int, lba: Int, inSector: Int,
+                                 sectorOff: Int) -> (cls: String, reason: String) {
+        guard strVal(j, "id_source") == "uuid" else {
+            return ("uncertain", "备份介质标识来源与当前盘不一致，无法判断是否属于本盘")
         }
-        if !errs.isEmpty {
-            var kept: [String] = []
-            if !newPath.isEmpty, FileManager.default.fileExists(atPath: newPath) {
-                kept.append("新备份 \(newPath)")
-            }
-            if !archivedPath.isEmpty, FileManager.default.fileExists(atPath: archivedPath) {
-                kept.append("归档旧备份 \(archivedPath)")
-            }
-            let more = kept.isEmpty ? "" : "；已保留 " + kept.joined(separator: "、")
-            return (false, errs.joined(separator: "；") + more + "，请人工核对")
+        guard let hk = strVal(j, "identity_key"), !hk.isEmpty else {
+            return ("uncertain", "备份缺少规范化稳定标识，无法判断是否属于本盘")
         }
-        if !restored.isEmpty { return (true, "已还原原活动备份：\(restored)") }
-        return (true, "已删除本次新备份")
+        if hk != identityKey { return ("other", "") }
+        guard strVal(j, "media_name") == mediaName else {
+            return ("uncertain", "同一稳定标识的备份介质名称与当前盘不一致，请人工核对")
+        }
+        guard intVal(j, "total_bytes") == total, intVal(j, "bps") == bps,
+              intVal(j, "lba") == lba, intVal(j, "in_sector") == inSector,
+              intVal(j, "sector_offset") == sectorOff else {
+            return ("uncertain", "同一稳定标识的备份几何/位置与当前盘不一致，请人工核对")
+        }
+        return ("same", "")
     }
 
-    static func finalizeRollbackState(_ rb: String, prevPath: String,
-                                      archivedPath: String, newPath: String) -> String {
-        if rb.hasPrefix("成功") {
-            let r = restoreActiveBackupAfterRollback(prevPath: prevPath,
-                                                     archivedPath: archivedPath, newPath: newPath)
-            return rb + "；" + r.note
-        }
-        var kept: [String] = []
-        if !newPath.isEmpty, FileManager.default.fileExists(atPath: newPath) {
-            kept.append("新备份 \(newPath)")
-        }
-        if !archivedPath.isEmpty, FileManager.default.fileExists(atPath: archivedPath) {
-            kept.append("归档旧备份 \(archivedPath)")
-        }
-        if archivedPath.isEmpty && !prevPath.isEmpty,
-           FileManager.default.fileExists(atPath: prevPath) {
-            kept.append("原活动备份 \(prevPath)")
-        }
-        let more = kept.isEmpty ? "" : "已保留 " + kept.joined(separator: "、") + "，"
-        return rb + "；盘面状态未知，\(more)请人工核对"
-    }
-
-    static func saveBackupVerified(data: [UInt8], dev: String,
-                                   mediaId: String, mediaName: String, idSource: String,
-                                   total: Int, bps: Int, lba: Int, inSector: Int,
-                                   sectorOff: Int, layoutSha: String, postSha: String,
-                                   payloadSha: String) -> (name: String, path: String, err: String) {
-        guard let bytes = buildBackupBytes(data: data, dev: dev, mediaId: mediaId,
-                                           mediaName: mediaName, idSource: idSource,
-                                           total: total, bps: bps, lba: lba,
-                                           inSector: inSector, sectorOff: sectorOff,
-                                           layoutSha: layoutSha, postSha: postSha,
-                                           payloadSha: payloadSha) else {
-            return ("", "", "生成备份内容失败")
-        }
-        let ensured = ensureBackupDir()
-        if !ensured.err.isEmpty { return ("", "", ensured.err) }
-        let dir = ensured.dir
-        let tag = dev.split(separator: "/").last.map(String.init) ?? "disk"
-        let base = "\(tag)_LBA\(lba)_\(stamp())"
+    static func publishBackupRaw(_ bytes: Data, base: String, dir: String) -> (name: String, path: String, err: String) {
         var tmp = ""
         var tfd: Int32 = -1
         for attempt in 0..<10000 {
@@ -1109,7 +1086,15 @@ enum DiskWriter {
         if tfd < 0 { return ("", "", "无法创建不重名的临时备份文件") }
         var createdFinal = ""
         do {
-            chmod(tmp, 0o644)
+            if chmod(tmp, 0o600) != 0 {
+                throw NSError(domain: "DiskWriter", code: 20,
+                              userInfo: [NSLocalizedDescriptionKey: "无法将备份临时文件设为仅属主可读写"])
+            }
+            var st = stat()
+            if stat(tmp, &st) != 0 || (st.st_mode & 0o077) != 0 {
+                throw NSError(domain: "DiskWriter", code: 21,
+                              userInfo: [NSLocalizedDescriptionKey: "备份临时文件权限校验失败"])
+            }
             var off = 0
             try bytes.withUnsafeBytes { (raw: UnsafeRawBufferPointer) in
                 guard let basePtr = raw.bindMemory(to: UInt8.self).baseAddress else {
@@ -1168,7 +1153,15 @@ enum DiskWriter {
             createdFinal = finalPath
             unlink(tmp)
             tmp = ""
-            chmod(finalPath, 0o644)
+            if chmod(finalPath, 0o600) != 0 {
+                throw NSError(domain: "DiskWriter", code: 22,
+                              userInfo: [NSLocalizedDescriptionKey: "无法设置备份文件仅属主权限"])
+            }
+            var fst = stat()
+            if stat(finalPath, &fst) != 0 || (fst.st_mode & 0o077) != 0 {
+                throw NSError(domain: "DiskWriter", code: 23,
+                              userInfo: [NSLocalizedDescriptionKey: "备份文件权限校验失败"])
+            }
             let rb2 = try Data(contentsOf: URL(fileURLWithPath: finalPath))
             guard rb2 == bytes else {
                 throw NSError(domain: "DiskWriter", code: 2,
@@ -1183,42 +1176,380 @@ enum DiskWriter {
         }
     }
 
-    /// 安全回退：先核对布局与当前整块；仅当当前盘面仍是本次写后块时才整块回写原文
+    static func migrateLegacyFile(identityKey: String, legacyPath: String) -> (path: String, layout: String, err: String) {
+        do {
+            let raw = try Data(contentsOf: URL(fileURLWithPath: legacyPath))
+            guard let (jh, data) = parseLegacyV5Raw(raw) else {
+                return ("", "", "旧版 v5 备份格式/内容校验失败")
+            }
+            var h: [String: Any] = [
+                "format": backupFormat,
+                "identity_key": identityKey,
+                "media_id": strVal(jh, "media_id") ?? "",
+                "media_name": strVal(jh, "media_name") ?? "",
+                "id_source": strVal(jh, "id_source") ?? "",
+                "total_bytes": intVal(jh, "total_bytes") ?? -1,
+                "bps": intVal(jh, "bps") ?? -1,
+                "lba": intVal(jh, "lba") ?? -1,
+                "in_sector": intVal(jh, "in_sector") ?? -1,
+                "sector_offset": intVal(jh, "sector_offset") ?? -1,
+                "created": strVal(jh, "created") ?? "",
+                "created_epoch": intVal(jh, "created_epoch") ?? -1,
+                "sha256": strVal(jh, "sha256") ?? "",
+                "data_len": intVal(jh, "data_len") ?? -1,
+                "device": strVal(jh, "device") ?? "",
+                "layout_sha256": strVal(jh, "layout_sha256") ?? "",
+                "post_sha256": strVal(jh, "post_sha256") ?? "",
+                "payload_sha256": strVal(jh, "payload_sha256") ?? ""
+            ]
+            guard let hs = headerIntegrity(h) else { return ("", "", "无法计算迁移头部完整性") }
+            h["header_sha256"] = hs
+            guard validateRecordJSON(h, data),
+                  let hb = try? JSONSerialization.data(withJSONObject: h, options: [.sortedKeys]) else {
+                return ("", "", "迁移后的 v6 头部校验失败")
+            }
+            var rawNew = Data(backupMagic.utf8)
+            rawNew.append(hb); rawNew.append(0x0A); rawNew.append(contentsOf: data)
+            let ensured = ensureBackupDir()
+            if !ensured.err.isEmpty { return ("", "", ensured.err) }
+            let base = "migrated_" + (legacyPath as NSString).lastPathComponent.replacingOccurrences(of: ".bak", with: "")
+            let pub = publishBackupRaw(rawNew, base: base, dir: ensured.dir)
+            if !pub.err.isEmpty { return ("", "", pub.err) }
+            let oldArch = legacyPath + ".v5.old"
+            if FileManager.default.fileExists(atPath: oldArch) {
+                try? FileManager.default.removeItem(atPath: oldArch + ".old")
+            }
+            do {
+                if chmod(legacyPath, 0o600) != 0 {
+                    throw NSError(domain: "DiskWriter", code: 24,
+                                  userInfo: [NSLocalizedDescriptionKey: "无法限制旧版 v5 备份权限为仅属主可读写"])
+                }
+                var st = stat()
+                if stat(legacyPath, &st) != 0 || (st.st_mode & 0o077) != 0 {
+                    throw NSError(domain: "DiskWriter", code: 25,
+                                  userInfo: [NSLocalizedDescriptionKey: "旧版 v5 备份权限校验失败"])
+                }
+                try FileManager.default.moveItem(atPath: legacyPath, toPath: oldArch)
+            } catch {
+                _ = removeBackupFile(pub.path)
+                return ("", "", "迁移旧版 v5 备份后归档旧文件失败：" + error.localizedDescription)
+            }
+            return (pub.path, strVal(h, "layout_sha256") ?? "", "")
+        } catch {
+            return ("", "", error.localizedDescription)
+        }
+    }
+
+    /// 先完整扫描、按规范化稳定标识分类：头部完整性失败/无法读取的候选必须阻止自动操作；
+    /// 旧 HOME 目录的 v5 备份仅在当前盘可核实时迁移，否则提示人工核对。
+    static func scanBackupUsage(mediaId: String, identityKey: String, mediaName: String,
+                                total: Int, bps: Int, lba: Int, inSector: Int,
+                                sectorOff: Int, layoutSha: String?,
+                                migrate: Bool = false) -> BackupUsage {
+        var dirs: [(String, Bool)] = [(backupDir(create: false), false)]
+        for d in legacyBackupDirs() { dirs.append((d, true)) }
+        let fm = FileManager.default
+        var uncertain: [String] = []
+        var same: [(path: String, layout: String, token: String)] = []
+        var legacySame: [(path: String, layout: String, token: String)] = []
+        let magic = Data(backupMagic.utf8)
+        let magicV5 = Data(backupMagicV5.utf8)
+        for (dir, isLegacyDir) in dirs {
+            let names: [String]
+            do { names = try fm.contentsOfDirectory(atPath: dir) }
+            catch {
+                if isFileNotFound(error) { continue }
+                return BackupUsage(state: "dir_error",
+                                   reason: "无法枚举备份目录（\(dir)）：\(error.localizedDescription)，请人工核对",
+                                   paths: [])
+            }
+            for name in names.sorted() where name.hasSuffix(".bak") {
+                let path = dir + "/" + name
+                let raw: Data
+                do { raw = try Data(contentsOf: URL(fileURLWithPath: path)) }
+                catch {
+                    uncertain.append("\(name)：无法读取备份文件（\(error.localizedDescription)）")
+                    continue
+                }
+                if raw.count > magic.count && raw.prefix(magic.count) == magic {
+                    if isLegacyDir {
+                        uncertain.append("\(name)：旧目录中存在当前格式备份，请人工核对/迁移")
+                        continue
+                    }
+                    let rest = raw.dropFirst(magic.count)
+                    guard let nl = rest.firstIndex(of: 0x0A) else {
+                        uncertain.append("\(name)：备份文件头残缺"); continue
+                    }
+                    let hdrData = rest[rest.startIndex..<nl]
+                    guard let obj = try? JSONSerialization.jsonObject(with: Data(hdrData)),
+                          let j = obj as? [String: Any] else {
+                        uncertain.append("\(name)：备份文件头无法解析"); continue
+                    }
+                    let data = [UInt8](rest[rest.index(after: nl)...])
+                    guard validateRecordJSON(j, data) else {
+                        uncertain.append("\(name)：备份头完整性/字段/摘要校验失败"); continue
+                    }
+                    let c = classifyV6Header(j, identityKey: identityKey, mediaName: mediaName,
+                                             total: total, bps: bps, lba: lba,
+                                             inSector: inSector, sectorOff: sectorOff)
+                    if c.cls == "same" {
+                        same.append((path, strVal(j, "layout_sha256") ?? "",
+                                     backupCandidateToken(j)))
+                    } else if c.cls == "uncertain" {
+                        uncertain.append("\(name)：\(c.reason)")
+                    }
+                } else if raw.count > magicV5.count && raw.prefix(magicV5.count) == magicV5 {
+                    guard let (j, _) = parseLegacyV5Raw(raw) else {
+                        uncertain.append("\(name)：旧版 v5 备份格式/内容校验失败"); continue
+                    }
+                    let oldMatch = strVal(j, "media_id") == mediaId
+                        && strVal(j, "media_name") == mediaName
+                        && intVal(j, "total_bytes") == total && intVal(j, "bps") == bps
+                        && intVal(j, "lba") == lba && intVal(j, "in_sector") == inSector
+                        && intVal(j, "sector_offset") == sectorOff
+                    if oldMatch {
+                        legacySame.append((path, strVal(j, "layout_sha256") ?? "",
+                                           backupCandidateToken(j)))
+                    } else {
+                        uncertain.append("\(name)：旧版 v5 备份缺少稳定标识且组合标识/名称/几何与当前盘不一致，"
+                                         + "无法排除同盘，请人工核对/迁移")
+                    }
+                } else {
+                    uncertain.append("\(name)：未识别的备份格式或残缺文件")
+                }
+            }
+        }
+        if !uncertain.isEmpty {
+            let detail = uncertain.prefix(5).joined(separator: "；")
+            return BackupUsage(state: "uncertain",
+                               reason: "备份目录存在无法核实或损坏的候选（\(detail)），请人工核对",
+                               paths: [])
+        }
+        let totalCand = same.count + legacySame.count
+        if totalCand == 0 { return BackupUsage(state: "none", reason: "", paths: []) }
+        if totalCand > 1 {
+            return BackupUsage(state: "ambiguous",
+                               reason: "该盘存在多份原始备份（共 \(totalCand) 份，其中旧版 v5 \(legacySame.count) 份），"
+                                   + "无法确定覆盖哪一份，请先人工核对（未修改原盘）",
+                               paths: [])
+        }
+        if legacySame.count == 1 {
+            let lp = legacySame[0].path
+            let llayout = legacySame[0].layout
+            let ltok = legacySame[0].token
+            if migrate {
+                let mig = migrateLegacyFile(identityKey: identityKey, legacyPath: lp)
+                if !mig.err.isEmpty {
+                    return BackupUsage(state: "dir_error",
+                                       reason: "迁移旧版 v5 备份失败（\(mig.err)）；无法确认已有原始备份，请人工核对",
+                                       paths: [])
+                }
+                if let ls = layoutSha, mig.layout != ls {
+                    return BackupUsage(state: "layout_changed",
+                                       reason: "旧版 v5 备份已迁移为 v6，但当前磁盘布局与备份时不一致，"
+                                           + "需要人工核对；覆盖需明确确认（未修改原盘）",
+                                       paths: [mig.path], candidate: ltok, isLegacy: true)
+                }
+                return BackupUsage(state: "needs_confirm",
+                                   reason: "该盘已有原始备份（已从旧版 v5 迁移），请先恢复或确认用途；"
+                                       + "覆盖原始备份需显式 --overwrite-backup / 界面明确确认（未修改原盘）",
+                                   paths: [mig.path], candidate: ltok)
+            }
+            if let ls = layoutSha, llayout != ls {
+                return BackupUsage(state: "layout_changed",
+                                   reason: "发现旧版 v5 原始备份且当前磁盘布局与备份时不一致，需要人工核对；"
+                                       + "覆盖将迁移旧备份并归档 .old（未修改原盘）",
+                                   paths: [lp], candidate: ltok)
+            }
+            return BackupUsage(state: "legacy_v5",
+                               reason: "发现旧版 v5 原始备份，需要迁移/人工核对；覆盖将迁移旧备份并归档 .old，"
+                                   + "请确认用途或先恢复（未修改原盘）",
+                               paths: [lp], candidate: ltok)
+        }
+        let only = same[0]
+        if let ls = layoutSha, only.layout != ls {
+            return BackupUsage(state: "layout_changed",
+                               reason: "该盘已有原始备份，但当前磁盘布局与备份时不一致，需要人工核对；"
+                                   + "覆盖原始备份需显式 --overwrite-backup / 界面明确确认（未修改原盘）",
+                               paths: [only.path], candidate: only.token)
+        }
+        return BackupUsage(state: "needs_confirm",
+                           reason: "该盘已有原始备份，请先恢复或确认用途；覆盖原始备份需显式 --overwrite-backup / 界面明确确认（未修改原盘）",
+                           paths: [only.path], candidate: only.token)
+    }
+
+    static func archiveBackupOld(_ path: String) -> (path: String, err: String) {
+        var cand = path + ".old"
+        var n = 1
+        while FileManager.default.fileExists(atPath: cand) {
+            cand = path + ".old.\(n)"
+            n += 1
+        }
+        if chmod(path, 0o600) != 0 {
+            return ("", "无法限制待归档备份权限为仅属主可读写：\(String(cString: strerror(errno)))(\(errno))")
+        }
+        var st = stat()
+        if stat(path, &st) != 0 || (st.st_mode & 0o077) != 0 {
+            return ("", "待归档备份权限校验失败")
+        }
+        do {
+            try FileManager.default.moveItem(atPath: path, toPath: cand)
+            return (cand, "")
+        } catch {
+            return ("", error.localizedDescription)
+        }
+    }
+
+    static func removeBackupFile(_ path: String) -> String {
+        if path.isEmpty { return "" }
+        do {
+            if FileManager.default.fileExists(atPath: path) {
+                try FileManager.default.removeItem(atPath: path)
+            }
+            return ""
+        } catch {
+            return "删除本次新备份失败（\(path)）：\(error.localizedDescription)"
+        }
+    }
+
+    static func restoreActiveBackupAfterRollback(prevPath: String, archivedPath: String,
+                                                 newPath: String) -> (ok: Bool, note: String) {
+        if !archivedPath.isEmpty && !prevPath.isEmpty {
+            if FileManager.default.fileExists(atPath: prevPath) {
+                return (false, "还原原活动备份失败：目标路径已存在（\(prevPath)）；已保留归档旧备份 \(archivedPath) 与新备份 \(newPath)，请人工核对")
+            }
+            do {
+                try FileManager.default.moveItem(atPath: archivedPath, toPath: prevPath)
+                if !FileManager.default.fileExists(atPath: prevPath)
+                    || FileManager.default.fileExists(atPath: archivedPath) {
+                    throw NSError(domain: "DiskWriter", code: 30,
+                                  userInfo: [NSLocalizedDescriptionKey: "还原后文件状态不一致"])
+                }
+            } catch {
+                var note = ""
+                if FileManager.default.fileExists(atPath: prevPath)
+                    && !FileManager.default.fileExists(atPath: archivedPath) {
+                    do { try FileManager.default.moveItem(atPath: prevPath, toPath: archivedPath) }
+                    catch { note = "；且回退归档路径失败（\(prevPath) 仍存在）" }
+                }
+                var kept: [String] = []
+                if FileManager.default.fileExists(atPath: archivedPath) {
+                    kept.append("归档旧备份 \(archivedPath)")
+                }
+                if FileManager.default.fileExists(atPath: prevPath) {
+                    kept.append("当前文件 \(prevPath)")
+                }
+                if !newPath.isEmpty, FileManager.default.fileExists(atPath: newPath) {
+                    kept.append("新备份 \(newPath)")
+                }
+                let more = kept.isEmpty ? "现有文件" : kept.joined(separator: "、")
+                return (false, "还原原活动备份失败（\(archivedPath) -> \(prevPath)）：\(error.localizedDescription)\(note)；已保留 \(more)，请人工核对")
+            }
+        }
+        let rem = removeBackupFile(newPath)
+        if !rem.isEmpty {
+            var kept: [String] = []
+            if !prevPath.isEmpty, FileManager.default.fileExists(atPath: prevPath) {
+                kept.append("原活动备份 \(prevPath)")
+            }
+            if !newPath.isEmpty, FileManager.default.fileExists(atPath: newPath) {
+                kept.append("新备份 \(newPath)")
+            }
+            let more = kept.isEmpty ? "" : "；已保留 " + kept.joined(separator: "、")
+            return (false, rem + more + "，请人工核对")
+        }
+        if !archivedPath.isEmpty && !prevPath.isEmpty {
+            return (true, "已还原原活动备份：\(prevPath)")
+        }
+        return (true, "已删除本次新备份")
+    }
+
+    static func finalizeRollbackState(_ code: String, _ msg: String, prevPath: String,
+                                      archivedPath: String, newPath: String) -> String {
+        if code == "ok" {
+            let r = restoreActiveBackupAfterRollback(prevPath: prevPath,
+                                                     archivedPath: archivedPath, newPath: newPath)
+            if r.ok { return msg + "；" + r.note }
+            return msg + "；备份还原异常：" + r.note
+        }
+        var kept: [String] = []
+        if !newPath.isEmpty, FileManager.default.fileExists(atPath: newPath) {
+            kept.append("新备份 \(newPath)")
+        }
+        if !archivedPath.isEmpty, FileManager.default.fileExists(atPath: archivedPath) {
+            kept.append("归档旧备份 \(archivedPath)")
+        }
+        if archivedPath.isEmpty && !prevPath.isEmpty,
+           FileManager.default.fileExists(atPath: prevPath) {
+            kept.append("原活动备份 \(prevPath)")
+        }
+        let label: String
+        switch code {
+        case "not_run": label = "回退未执行（盘面状态未知）"
+        case "unverified": label = "已写回但无法验证（盘面状态未知）"
+        case "failed": label = "回退写入失败（盘面状态未知）"
+        default: label = "回退状态未知"
+        }
+        let more = kept.isEmpty ? "" : "，已保留 " + kept.joined(separator: "、")
+        return msg + "；" + label + more + "，请人工核对"
+    }
+
+    static func saveBackupVerified(data: [UInt8], dev: String, identityKey: String,
+                                   mediaId: String, mediaName: String, idSource: String,
+                                   total: Int, bps: Int, lba: Int, inSector: Int,
+                                   sectorOff: Int, layoutSha: String, postSha: String,
+                                   payloadSha: String) -> (name: String, path: String, err: String) {
+        guard let bytes = buildBackupBytes(data: data, dev: dev, identityKey: identityKey,
+                                           mediaId: mediaId, mediaName: mediaName,
+                                           idSource: idSource, total: total, bps: bps,
+                                           lba: lba, inSector: inSector, sectorOff: sectorOff,
+                                           layoutSha: layoutSha, postSha: postSha,
+                                           payloadSha: payloadSha) else {
+            return ("", "", "生成备份内容失败")
+        }
+        let ensured = ensureBackupDir()
+        if !ensured.err.isEmpty { return ("", "", ensured.err) }
+        let tag = dev.split(separator: "/").last.map(String.init) ?? "disk"
+        let base = "\(tag)_LBA\(lba)_\(stamp())"
+        return publishBackupRaw(bytes, base: base, dir: ensured.dir)
+    }
+
+    /// 安全回退：返回结构化状态（ok/unverified/not_run/failed）与说明；不再依赖中文成功前缀。
     static func rollbackBlock(dev: String, path: String, off: Int, bps: Int, orig: [UInt8],
                               expectedPost: [UInt8], layoutSha: String,
                               expectedId: String, expectedTotal: Int, expectedBps: Int,
-                              expectedLba: Int) -> String {
+                              expectedLba: Int) -> (code: String, msg: String) {
         let pre = confirmDevice(dev: dev, expectedId: expectedId, expectedTotal: expectedTotal,
                                 expectedBps: expectedBps, expectedLba: expectedLba)
-        if !pre.isEmpty { return "未执行（无法确认原设备身份/几何：\(pre)）" }
+        if !pre.isEmpty { return ("not_run", "未执行（无法确认原设备身份/几何：\(pre)）") }
         let fd = open(path, O_RDWR)
         if fd < 0 {
-            return "失败（打开设备被拒：\(String(cString: strerror(errno)))(\(errno))）"
+            return ("failed", "失败（打开设备被拒：\(String(cString: strerror(errno)))(\(errno))）")
         }
         let post = confirmOpenedFd(dev: dev, fd: fd, expectedId: expectedId,
                                    expectedTotal: expectedTotal, expectedBps: expectedBps,
                                    expectedLba: expectedLba)
         if !post.isEmpty {
             close(fd)
-            return "未执行（打开后无法确认原设备身份/几何：\(post)）"
+            return ("not_run", "未执行（打开后无法确认原设备身份/几何：\(post)）")
         }
         guard let lay = layoutAnalysisFd(fd, total: expectedTotal, bps: expectedBps),
               lay.valid, lay.fingerprint == layoutSha else {
             close(fd)
-            return "未执行（回退前磁盘布局与本次操作前不一致或无法确认，禁止自动整块回写）"
+            return ("not_run", "未执行（回退前磁盘布局与本次操作前不一致或无法确认，禁止自动整块回写）")
         }
         let cur = preadFull(fd, bps, off)
         if cur.count != bps {
             close(fd)
-            return "未执行（回退前读取目标块失败，无法确认改动属于本次操作）"
+            return ("not_run", "未执行（回退前读取目标块失败，无法确认改动属于本次操作）")
         }
         if cur == orig {
             close(fd)
-            return "成功（当前盘面已是原文，无需写回）"
+            return ("ok", "成功（当前盘面已是原文，无需写回）")
         }
         if cur != expectedPost {
             close(fd)
-            return "未执行（当前盘面内容与本次操作结果不一致，可能已被外部修改，无法确认改动属于本次操作，禁止自动整块回写）"
+            return ("not_run", "未执行（当前盘面内容与本次操作结果不一致，可能已被外部修改，无法确认改动属于本次操作，禁止自动整块回写）")
         }
         var errMsg = ""
         let n = pwrite(fd, orig, bps, off_t(off))
@@ -1230,31 +1561,33 @@ enum DiskWriter {
         if close(fd) != 0 && errMsg.isEmpty {
             errMsg = "关闭失败（\(String(cString: strerror(errno)))(\(errno))）"
         }
-        if !errMsg.isEmpty { return "失败（\(errMsg)）" }
+        if !errMsg.isEmpty { return ("failed", "失败（\(errMsg)）") }
         let rfd = open(path, O_RDONLY)
         if rfd < 0 {
-            return "已写回但无法验证（回读打开被拒：\(String(cString: strerror(errno)))(\(errno))）"
+            return ("unverified", "已写回但无法验证（回读打开被拒：\(String(cString: strerror(errno)))(\(errno))）")
         }
         let rcheck = confirmOpenedFd(dev: dev, fd: rfd, expectedId: expectedId,
                                      expectedTotal: expectedTotal, expectedBps: expectedBps,
                                      expectedLba: expectedLba)
         if !rcheck.isEmpty {
             close(rfd)
-            return "已写回但无法验证（回读句柄无法确认原设备身份/几何：\(rcheck)）"
+            return ("unverified", "已写回但无法验证（回读句柄无法确认原设备身份/几何：\(rcheck)）")
         }
         let back = preadFull(rfd, bps, off)
         let rcloseErr = close(rfd) != 0 ? errno : 0
-        if back.count != bps { return "已写回但无法验证（回读短读 \(back.count)/\(bps) 字节）" }
+        if back.count != bps {
+            return ("unverified", "已写回但无法验证（回读短读 \(back.count)/\(bps) 字节）")
+        }
         if back != orig {
             if let bad = (0..<bps).first(where: { back[$0] != orig[$0] }) {
-                return "已写回但无法验证（回读第 \(bad) 字节不一致）"
+                return ("unverified", "已写回但无法验证（回读第 \(bad) 字节不一致）")
             }
-            return "已写回但无法验证（回读不一致）"
+            return ("unverified", "已写回但无法验证（回读不一致）")
         }
         if rcloseErr != 0 {
-            return "已写回但无法验证（关闭回读句柄失败：\(String(cString: strerror(rcloseErr)))(\(rcloseErr))）"
+            return ("unverified", "已写回但无法验证（关闭回读句柄失败：\(String(cString: strerror(rcloseErr)))(\(rcloseErr))）")
         }
-        return "成功（已写回原扇区并回读一致）"
+        return ("ok", "成功（已写回原扇区并回读一致）")
     }
 
     static func expectError(dev: String, total: Int, bps: Int, lba: Int, inSector: Int,
@@ -1277,6 +1610,7 @@ enum DiskWriter {
 
     static func runJSON(dev: String, cmd: String, allowDedicated: Bool,
                         overwriteBackup: Bool = false,
+                        overwriteCandidate: String? = nil, overwriteState: String? = nil,
                         expectId: String? = nil, expectTotal: Int? = nil,
                         expectBps: Int? = nil, expectLba: Int? = nil,
                         expectInSector: Int? = nil) -> String {
@@ -1284,7 +1618,7 @@ enum DiskWriter {
         var writeState = "未执行", verifyState = "未执行", rollbackState = "不需要"
         var idle = false, idleReason = ""
         var identityMismatch = false, inSectorV = 0, bpsV = 0
-        var needsOverwrite = false, backupState = "", archivedBackup = ""
+        var needsOverwrite = false, backupState = "", archivedBackup = "", backupCandidate = ""
 
         func done() -> String {
             return "{\"ok\": \(ok), \"msg\": \"\(esc(msg))\", \"lba\": \(lba), "
@@ -1295,6 +1629,7 @@ enum DiskWriter {
                  + "\"identity_mismatch\": \(identityMismatch), "
                  + "\"needs_overwrite_confirmation\": \(needsOverwrite), "
                  + "\"backup_state\": \"\(esc(backupState))\", "
+                 + "\"backup_candidate\": \"\(esc(backupCandidate))\", "
                  + "\"archived_backup\": \"\(esc(archivedBackup))\", "
                  + "\"idle\": \(idle), \"idle_reason\": \"\(esc(idleReason))\", "
                  + "\"euid\": \(geteuid()), \"exe\": \"\(esc(Bundle.main.executablePath ?? ""))\"}"
@@ -1344,6 +1679,10 @@ enum DiskWriter {
             identityMismatch = true
             msg = "设备身份与确认时不一致（锁内复核介质标识已变化：\(dev)），已取消操作（未修改原盘）"
             return done()
+        }
+        let identityKey = normUUID(lockedIdent.uuid)
+        if identityKey.isEmpty {
+            msg = "无法规范化该盘 UUID，已拒绝操作（未修改原盘）"; return done()
         }
         let eerr2 = expectError(dev: dev, total: g.total, bps: g.bps, lba: lba,
                                 inSector: inSector, expectId: expectId,
@@ -1471,26 +1810,62 @@ enum DiskWriter {
         for i in 0..<512 { expectedPost[inSector + i] = payload[i] }
         let postSha = sha256Hex(Data(expectedPost))
         let payloadSha = sha256Hex(Data(payload))
-        let usage = scanBackupUsage(mediaId: baselineId, total: g.total, bps: g.bps,
+        let usage = scanBackupUsage(mediaId: baselineId, identityKey: identityKey,
+                                    mediaName: lockedIdent.name,
+                                    total: g.total, bps: g.bps,
                                     lba: lba, inSector: inSector, sectorOff: off,
-                                    layoutSha: layoutSha)
+                                    layoutSha: layoutSha, migrate: false)
         backupState = usage.state
+        backupCandidate = usage.candidate
         if ["dir_error", "uncertain", "ambiguous"].contains(usage.state) {
             close(fd)
             msg = usage.reason + "（未修改原盘）；写入=未执行；验证=未执行；回退=不需要"
             return done()
         }
         var existingBackupPath = ""
-        if usage.state == "needs_confirm" || usage.state == "layout_changed" {
+        if ["needs_confirm", "layout_changed", "legacy_v5"].contains(usage.state) {
             if !overwriteBackup {
                 close(fd)
                 needsOverwrite = true
                 msg = usage.reason
                 return done()
             }
-            existingBackupPath = usage.paths.first ?? ""
+            let tokenOk = !(overwriteCandidate ?? "").isEmpty
+                && usage.candidate.lowercased() == (overwriteCandidate ?? "").lowercased()
+            if !tokenOk || !stateConfirmed(overwriteState, usage.state) {
+                close(fd)
+                needsOverwrite = true
+                let prefix = (overwriteCandidate?.isEmpty == false)
+                    ? "确认绑定的备份候选或磁盘状态已发生变化，需要重新核对；" : ""
+                msg = prefix + usage.reason
+                return done()
+            }
+            if usage.isLegacy {
+                let migUsage = scanBackupUsage(mediaId: baselineId, identityKey: identityKey,
+                                               mediaName: lockedIdent.name,
+                                               total: g.total, bps: g.bps,
+                                               lba: lba, inSector: inSector, sectorOff: off,
+                                               layoutSha: layoutSha, migrate: true)
+                backupState = migUsage.state
+                backupCandidate = migUsage.candidate
+                if ["dir_error", "uncertain", "ambiguous"].contains(migUsage.state) {
+                    close(fd)
+                    msg = migUsage.reason + "（未修改原盘）"
+                    return done()
+                }
+                if migUsage.candidate.lowercased() != usage.candidate.lowercased()
+                    || !stateConfirmed(overwriteState, migUsage.state) {
+                    close(fd)
+                    needsOverwrite = true
+                    msg = "旧版 v5 迁移后备份候选或状态发生变化，需要重新核对；" + migUsage.reason
+                    return done()
+                }
+                existingBackupPath = migUsage.paths.first ?? ""
+            } else {
+                existingBackupPath = usage.paths.first ?? ""
+            }
         }
-        let saved = saveBackupVerified(data: orig, dev: dev,
+        let saved = saveBackupVerified(data: orig, dev: dev, identityKey: identityKey,
                                        mediaId: baselineId, mediaName: lockedIdent.name,
                                        idSource: "uuid", total: g.total, bps: g.bps,
                                        lba: lba, inSector: inSector, sectorOff: off,
@@ -1552,7 +1927,7 @@ enum DiskWriter {
                                     expectedId: baselineId,
                                     expectedTotal: g.total, expectedBps: g.bps,
                                     expectedLba: lba)
-            rollbackState = finalizeRollbackState(rb0, prevPath: existingBackupPath,
+            rollbackState = finalizeRollbackState(rb0.code, rb0.msg, prevPath: existingBackupPath,
                                                   archivedPath: archivedPath, newPath: saved.path)
             msg = "写入失败：写入=\(writeState)；验证=未执行；回退=\(rollbackState)"
             return done()
@@ -1566,7 +1941,7 @@ enum DiskWriter {
                                     expectedId: baselineId,
                                     expectedTotal: g.total, expectedBps: g.bps,
                                     expectedLba: lba)
-            rollbackState = finalizeRollbackState(rb0, prevPath: existingBackupPath,
+            rollbackState = finalizeRollbackState(rb0.code, rb0.msg, prevPath: existingBackupPath,
                                                   archivedPath: archivedPath, newPath: saved.path)
             msg = "写入同步失败：写入=\(writeState)；验证=未执行；回退=\(rollbackState)"
             return done()
@@ -1579,7 +1954,7 @@ enum DiskWriter {
                                     expectedId: baselineId,
                                     expectedTotal: g.total, expectedBps: g.bps,
                                     expectedLba: lba)
-            rollbackState = finalizeRollbackState(rb0, prevPath: existingBackupPath,
+            rollbackState = finalizeRollbackState(rb0.code, rb0.msg, prevPath: existingBackupPath,
                                                   archivedPath: archivedPath, newPath: saved.path)
             msg = "写入关闭失败：写入=\(writeState)；验证=未执行；回退=\(rollbackState)"
             return done()
@@ -1622,7 +1997,7 @@ enum DiskWriter {
                                     expectedId: baselineId,
                                     expectedTotal: g.total, expectedBps: g.bps,
                                     expectedLba: lba)
-            rollbackState = finalizeRollbackState(rb0, prevPath: existingBackupPath,
+            rollbackState = finalizeRollbackState(rb0.code, rb0.msg, prevPath: existingBackupPath,
                                                   archivedPath: archivedPath, newPath: saved.path)
             msg = "回读校验失败：写入=\(writeState)；验证=\(verifyState)；回退=\(rollbackState)"
             return done()

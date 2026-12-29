@@ -210,25 +210,29 @@ final class Backend: ObservableObject {
 
     /// 确认前无提权预检（不提升权限，仅基于 diskutil 信息与备份目录，不读原始盘面/不校验 CRC 与空闲）：
     /// 只对明确支持的非 GPT MBR 布局允许进入确认；退出码非 0、JSON 缺字段/类型不对或未知结果一律阻止。
-    nonisolated static func preflight(_ dev: String) -> (blocked: Bool, reason: String, hasBackup: Bool) {
+    nonisolated static func preflight(_ dev: String)
+        -> (blocked: Bool, reason: String, hasBackup: Bool, backupState: String, candidate: String) {
         let cmd = "cd \(q(Paths.scriptsDir)) && \(Paths.python) "
             + "\(q(Paths.scriptsDir + "/make_usb.py")) --preflight \(q(dev))"
         let (rc, o) = run(cmd, env: ["PYTHONPATH": Paths.vendor])
         let p = ResultParser.parse(o)
         guard let j = p.json else {
-            return (true, "预检失败/结果未知（退出码 \(rc)）：" + String(o.suffix(200)), false)
+            return (true, "预检失败/结果未知（退出码 \(rc)）：" + String(o.suffix(200)), false, "", "")
         }
         guard let okV = ResultParser.strictBool(j, "ok"),
               let forbiddenV = ResultParser.strictBool(j, "forbidden") else {
-            return (true, "预检结果缺少严格布尔字段 ok/forbidden，已阻止：" + String(o.suffix(200)), false)
+            return (true, "预检结果缺少严格布尔字段 ok/forbidden，已阻止：" + String(o.suffix(200)), false, "", "")
         }
         let hasBackup = ResultParser.strictBool(j, "needs_overwrite_confirmation")
             ?? ResultParser.strictBool(j, "has_backup") ?? false
+        let backupState = ResultParser.strictString(j, "backup_state") ?? ""
+        let candidate = ResultParser.strictString(j, "backup_candidate") ?? ""
         let reason = ResultParser.strictString(j, "reason") ?? ""
         if rc != 0 || forbiddenV || !okV {
-            return (true, reason.isEmpty ? "预检未通过（退出码 \(rc)，禁止的布局或目标盘不可用）" : reason, hasBackup)
+            return (true, reason.isEmpty ? "预检未通过（退出码 \(rc)，禁止的布局或目标盘不可用）" : reason,
+                    hasBackup, backupState, candidate)
         }
-        return (false, reason, hasBackup)
+        return (false, reason, hasBackup, backupState, candidate)
     }
 
     /// 写入/恢复前的明确确认（默认按钮为取消，必须主动点继续）
@@ -370,16 +374,12 @@ extension Backend {
             okTitle: "继续写入") {
             usbMsg = "已取消写入。"; return
         }
+        // 已有备份的覆盖确认不在这里基于预检布尔值做：由实际提权写入身份按候选/布局状态返回，
+        // UI 再绑定具体候选与状态进行确认与重试，避免把旧确认用到已更换的备份上。
         var overwriteBackup = false
-        if pre.hasBackup {
-            if !confirmDedicated(
-                title: "该盘已有原始备份",
-                text: "该盘已有原始备份。请先恢复或确认用途；继续写入将把当前盘面（本次操作前状态）保存为新的唯一原始备份，并把旧原始备份归档为 .old（不参与自动恢复；若前次尚未恢复，之后自动恢复只会回到上次制作后的盘面）。确认覆盖原始备份？",
-                okTitle: "确认覆盖原始备份") {
-                usbMsg = "已取消写入（该盘已有原始备份，未修改原盘）。"; return
-            }
-            overwriteBackup = true
-        }
+        var overwriteCandidate = ""
+        var overwriteState = ""
+        var confirmCount = 0
         busy = true
         defer { busy = false }
         usbMsg = "① 准备后台服务…"
@@ -388,9 +388,10 @@ extension Backend {
         // 用 App 自身二进制写盘（不是 python）：TCC 的授权归属是真正执行 open() 的进程，
         // 走 python 时归属 python3.13，用户在「完全磁盘访问」里给 RootSSH.app 勾选不生效。
         let exe = Bundle.main.executablePath ?? Paths.scriptsDir + "/../MacOS/RootSSH"
-        var retriedBackupConflict = false
         while true {
-            let owArg = overwriteBackup ? " --overwrite-backup" : ""
+            let owArg = overwriteBackup
+                ? " --overwrite-backup --overwrite-candidate \(Backend.q(overwriteCandidate)) --overwrite-state \(Backend.q(overwriteState))"
+                : ""
             let inner = "\(Backend.q(exe)) --write-tail \(Backend.q(target.device)) \(Backend.q(ip)) --allow-dedicated\(owArg) \(expectArgs(target))"
             let wrapped = inner + "; echo __EXIT=$?"
             let osa = "do shell script \(Backend.osaq(wrapped)) with administrator privileges"
@@ -417,16 +418,37 @@ extension Backend {
                 return
             }
             if !okV {
-                // 实际操作身份发现已有原始备份（跨主目录/预检之后新增等）：明确确认后重试一次
-                if !retriedBackupConflict && !overwriteBackup
-                    && Backend.jsonBool(res.json, "needs_overwrite_confirmation") == true {
+                // 实际写入身份发现已有备份、布局变化或确认后候选/状态变化：显示当时状态并要求再次确认
+                if Backend.jsonBool(res.json, "needs_overwrite_confirmation") == true {
+                    if confirmCount >= 8 {
+                        usbMsg = "❌ 备份候选或磁盘状态在确认过程中反复变化，已停止写入（未修改原盘），请人工核对。"
+                        return
+                    }
+                    let st = Backend.jsonString(res.json, "backup_state") ?? ""
+                    let tok = Backend.jsonString(res.json, "backup_candidate") ?? ""
+                    if tok.isEmpty {
+                        usbMsg = "❌ 备份冲突结果缺少候选标识，已停止写入（未修改原盘），请人工核对。"
+                        return
+                    }
+                    let extra: String
+                    if st == "layout_changed" {
+                        extra = "当前磁盘布局与已有备份时不一致，请特别核对是否仍是同一用途的专用盘；旧备份布局与当前不符。\n\n"
+                    } else if st == "legacy_v5" {
+                        extra = "发现旧版 v5 原始备份，将在确认后迁移为 v6 并归档旧文件。\n\n"
+                    } else if confirmCount > 0 {
+                        extra = "确认后备份候选或磁盘状态已发生变化，请重新核对。\n\n"
+                    } else {
+                        extra = ""
+                    }
                     if confirmDedicated(
                         title: "该盘已有原始备份",
-                        text: "实际操作身份在备份目录发现该盘已有原始备份。\n\n继续写入将把当前盘面（本次操作前状态）保存为新的唯一原始备份，并把旧原始备份归档为 .old（不参与自动恢复；若前次尚未恢复，之后自动恢复只会回到上次制作后的盘面）。\n\n\(res.msg)\n\n确认覆盖原始备份？",
+                        text: extra + "继续写入将把当前盘面（本次操作前状态）保存为新的唯一原始备份，并把旧原始备份归档为 .old（不参与自动恢复；若前次尚未恢复，之后自动恢复只会回到上次制作后的盘面）。\n\n\(res.msg)\n\n确认覆盖原始备份？",
                         okTitle: "确认覆盖原始备份") {
                         overwriteBackup = true
-                        retriedBackupConflict = true
-                        usbMsg = "③ 确认覆盖后重试写入…"
+                        overwriteCandidate = tok
+                        overwriteState = st
+                        confirmCount += 1
+                        usbMsg = "③ 已确认覆盖候选（\(st)），正在重试写入…"
                         continue
                     }
                     usbMsg = "已取消写入（该盘已有原始备份，未修改原盘）。"
@@ -1947,7 +1969,7 @@ struct ModelManagerView: View {
 struct RootSSHApp: App {
     init() {
         // 隐藏子命令：以 RootSSH.app 自身身份写盘（TCC 归属才会是本 App）。
-        // 用法：RootSSH --write-tail /dev/rdiskN "IP1 IP2" [--allow-dedicated] [--overwrite-backup] [--expect-id ... --expect-total ... --expect-bps ... --expect-lba ... --expect-in-sector ...]
+        // 用法：RootSSH --write-tail /dev/rdiskN "IP1 IP2" [--allow-dedicated] [--overwrite-backup --overwrite-candidate TOKEN --overwrite-state STATE] [--expect-id ...]
         let a = CommandLine.arguments
         if a.count >= 3, a[1] == "--write-tail" {
             let ips = a.count >= 4 ? a[3] : ""
@@ -1960,6 +1982,8 @@ struct RootSSHApp: App {
             let out = DiskWriter.runJSON(dev: a[2], cmd: RootSSHApp.triggerCmd(ips),
                                          allowDedicated: allowDedicated,
                                          overwriteBackup: overwriteBackup,
+                                         overwriteCandidate: opt("--overwrite-candidate"),
+                                         overwriteState: opt("--overwrite-state"),
                                          expectId: opt("--expect-id"),
                                          expectTotal: opt("--expect-total").flatMap(Int.init),
                                          expectBps: opt("--expect-bps").flatMap(Int.init),

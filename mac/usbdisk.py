@@ -25,7 +25,7 @@
 真实设备只接受整盘设备名（/dev/rdiskN 或 /dev/diskN），分区名一律拒绝。
 """
 
-import argparse, datetime, hashlib, json, os, re, struct, sys, tempfile, time, zlib
+import argparse, datetime, glob, hashlib, json, os, re, struct, sys, tempfile, time, zlib
 
 SIG = b"Intel Raid ISM Cfg Sig. "
 assert len(SIG) == 24
@@ -546,10 +546,11 @@ class IdentityMismatch(IOError):
 
 
 class BackupConflict(IOError):
-    """已有原始备份需要覆盖确认；state 区分 needs_confirm / layout_changed。"""
-    def __init__(self, msg, state='needs_confirm'):
+    """已有原始备份需要覆盖确认；state 为当时状态、candidate 绑定具体候选。"""
+    def __init__(self, msg, state='needs_confirm', candidate=''):
         super().__init__(msg)
         self.state = state
+        self.candidate = candidate
 
 
 class BackupStateError(IOError):
@@ -586,23 +587,29 @@ def _check_expect(dev: str, info: dict, expect: dict = None):
                                % ('、'.join(diffs), dev))
 
 
-BACKUP_DIR = '/Library/Application Support/TeslaRootSSH/backups'
+BACKUP_DIR = os.environ.get('TESLA_ROOTSSH_BACKUP_DIR') or '/Library/Application Support/TeslaRootSSH/backups'
+
+
+class BackupAccessError(IOError):
+    """备份目录不可读/不可列出（用于普通用户预检与提权操作区分）。"""
 
 
 def backup_root(create: bool = True) -> str:
-    """备份目录统一为系统级共享路径，普通用户预检与提权实际操作读取同一位置。
-    仅实际写入备份时创建目录；预检只读扫描，不因创建权限不足而误报无备份。"""
-    d = BACKUP_DIR
+    """备份目录统一为系统级路径；仅属主可读写（目录 0700、备份文件 0600）。
+    TESLA_ROOTSSH_BACKUP_DIR 仅用于测试注入；预检只读且不创建目录。"""
+    d = os.environ.get('TESLA_ROOTSSH_BACKUP_DIR') or BACKUP_DIR
     if create:
         try:
             os.makedirs(d, exist_ok=True)
-            for x in (os.path.dirname(d), d):
-                try:
-                    os.chmod(x, 0o755)
-                except OSError:
-                    pass
+            if not os.path.isdir(d):
+                raise IOError('备份路径不是目录：%s' % d)
+            os.chmod(d, 0o700)
+            if (os.stat(d).st_mode & 0o077) != 0:
+                raise IOError('无法限制备份目录权限为仅属主可读写：%s' % d)
         except OSError as e:
-            raise IOError('无法创建备份目录（%s）：%s' % (d, e))
+            raise IOError('无法创建/设置备份目录（%s）：%s' % (d, e))
+        except Exception:
+            raise
     return d
 
 
@@ -614,17 +621,25 @@ def _payload_offset(total_bytes: int, bps: int):
     return sector_off, off - sector_off, sector_off // bps
 
 
-# ─────────────────── 备份格式 v5（仅原始备份，无快照链/状态机）───────────────────
+# ─────────────────── 备份格式 v6（单原件 + 头部完整性/稳定标识；旧 v5 仅发现迁移）───────────────────
 LOCK_DIR = '/tmp/tesla-rootssh-locks'
-BACKUP_MAGIC = b"TRSBAK5\n"
+BACKUP_MAGIC = b"TRSBAK6\n"
 BACKUP_MAGIC_V2 = b"TRSBAK2\n"
 BACKUP_MAGIC_V3 = b"TRSBAK3\n"
 BACKUP_MAGIC_V4 = b"TRSBAK4\n"
-BACKUP_FORMAT = "trs-bak-5"
+BACKUP_MAGIC_V5 = b"TRSBAK5\n"
+BACKUP_FORMAT = "trs-bak-6"
 BACKUP_FORMAT_V2 = "trs-bak-2"
 BACKUP_FORMAT_V3 = "trs-bak-3"
 BACKUP_FORMAT_V4 = "trs-bak-4"
+BACKUP_FORMAT_V5 = "trs-bak-5"
 _HEX32 = set('0123456789abcdef')
+_HEADER_KEYS = (
+    'bps', 'created', 'created_epoch', 'data_len', 'device', 'format',
+    'id_source', 'identity_key', 'in_sector', 'lba', 'layout_sha256',
+    'media_id', 'media_name', 'payload_sha256', 'post_sha256',
+    'sector_offset', 'sha256', 'total_bytes',
+)
 
 
 def _is_int(v) -> bool:
@@ -663,26 +678,106 @@ def _validate_created(created, epoch):
 
 def _old_format_error(fmt):
     if fmt == BACKUP_FORMAT_V2:
-        return ('旧版备份格式 trs-bak-2（更早版本生成）与当前 trs-bak-5 不兼容，'
-                '已拒绝；请重新制作备份')
+        return ('旧版备份格式 trs-bak-2（更早版本生成）与当前 trs-bak-6 不兼容，'
+                '已拒绝；请重新制作或迁移备份')
     if fmt == BACKUP_FORMAT_V3:
-        return ('旧版备份格式 trs-bak-3（含记录链/状态字段）与当前 trs-bak-5 不兼容，'
-                '已拒绝；请重新制作备份')
+        return ('旧版备份格式 trs-bak-3（含记录链/状态字段）与当前 trs-bak-6 不兼容，'
+                '已拒绝；请重新制作或迁移备份')
     if fmt == BACKUP_FORMAT_V4:
-        return ('旧版备份格式 trs-bak-4（含快照链/两阶段状态字段）与当前 trs-bak-5 不兼容，'
-                '已拒绝；请重新制作备份')
+        return ('旧版备份格式 trs-bak-4（含快照链/两阶段状态字段）与当前 trs-bak-6 不兼容，'
+                '已拒绝；请重新制作或迁移备份')
+    if fmt == BACKUP_FORMAT_V5:
+        return ('旧版单原件备份格式 trs-bak-5（缺少头部完整性与稳定标识字段）与当前 '
+                'trs-bak-6 不兼容，已拒绝；请按旧 v5 迁移办法人工核对/迁移')
     return ''
 
 
+def _err_text(e):
+    return getattr(e, 'strerror', None) or str(e) or e.__class__.__name__
+
+
+def _header_integrity(header) -> str:
+    """跨语言一致：长度前缀 UTF-8 编码的固定字段顺序摘要，覆盖 media_id/稳定标识等全部头部元数据。"""
+    out = "trs-bak-header-v1\n"
+    for k in _HEADER_KEYS:
+        if k not in header:
+            raise ValueError('备份头完整性字段缺失：%s' % k)
+        v = header[k]
+        if isinstance(v, bool) or not isinstance(v, (str, int)):
+            raise ValueError('备份头完整性字段类型错误：%s' % k)
+        sv = str(v)
+        b = sv.encode('utf-8')
+        out += '%s:%d:%s\n' % (k, len(b), sv)
+    return _sha256_hex(out.encode('utf-8'))
+
+
+def _backup_candidate_token(header) -> str:
+    """确认绑定的候选标识：覆盖决定候选身份的元数据（旧 v5 迁移后保持不变）。"""
+    keys = ('media_id', 'media_name', 'total_bytes', 'bps', 'lba', 'in_sector',
+            'sector_offset', 'created', 'created_epoch', 'device', 'layout_sha256',
+            'post_sha256', 'payload_sha256', 'sha256')
+    out = "trs-bak-candidate-v1\n"
+    for k in keys:
+        v = header.get(k, '')
+        if v is None:
+            v = ''
+        sv = str(v)
+        b = sv.encode('utf-8')
+        out += '%s:%d:%s\n' % (k, len(b), sv)
+    return _sha256_hex(out.encode('utf-8'))
+
+
+def _state_confirmed(expected_state, actual_state) -> bool:
+    if not expected_state:
+        return False
+    if expected_state == actual_state:
+        return True
+    return expected_state == 'legacy_v5' and actual_state == 'needs_confirm'
+
+
+def _validate_legacy_v5_header(header) -> dict:
+    """旧版 v5 头字段校验（仅用于发现/迁移，不是当前有效备份）。"""
+    if not isinstance(header, dict) or header.get('format') != BACKUP_FORMAT_V5:
+        raise ValueError('不是旧版 v5 备份文件')
+    str_fields = ('format', 'media_id', 'media_name', 'id_source', 'created',
+                  'sha256', 'device', 'layout_sha256', 'post_sha256', 'payload_sha256')
+    for k in str_fields:
+        if k not in header or not isinstance(header[k], str):
+            raise ValueError('旧版 v5 备份头字段 %s 缺失或类型错误' % k)
+    int_fields = ('total_bytes', 'bps', 'lba', 'in_sector', 'sector_offset',
+                  'data_len', 'created_epoch')
+    for k in int_fields:
+        if k not in header or not _is_int(header[k]):
+            raise ValueError('旧版 v5 备份头字段 %s 缺失或类型错误' % k)
+    if header['id_source'] != 'uuid':
+        raise ValueError('旧版 v5 备份介质标识来源无法识别')
+    if not _is_hex64(header['media_id']):
+        raise ValueError('旧版 v5 备份介质标识格式错误')
+    for k in ('sha256', 'layout_sha256', 'post_sha256', 'payload_sha256'):
+        if not _is_hex64(header[k]):
+            raise ValueError('旧版 v5 备份校验值字段 %s 格式错误' % k)
+    _validate_created(header['created'], header['created_epoch'])
+    if header['total_bytes'] <= 0 or header['data_len'] != header['bps']:
+        raise ValueError('旧版 v5 备份容量/长度字段无效')
+    bps = header['bps']
+    if bps < 512 or bps > 65536 or (bps & (bps - 1)) != 0:
+        raise ValueError('旧版 v5 备份块长字段无效')
+    if header['lba'] < 0 or header['sector_offset'] < 0 or header['in_sector'] < 0 \
+            or header['in_sector'] + 512 > bps:
+        raise ValueError('旧版 v5 备份位置字段无效')
+    return header
+
+
 def _validate_header_types(header) -> dict:
-    """严格校验 v5 原始备份头字段类型、值域；任何异常抛 ValueError。"""
+    """严格校验 v6 原始备份头字段类型、值域与头部完整性；任何异常抛 ValueError。"""
     if not isinstance(header, dict):
         raise ValueError('备份文件头格式错误')
     old = _old_format_error(header.get('format'))
     if old:
         raise ValueError(old)
-    str_fields = ('format', 'media_id', 'media_name', 'id_source', 'created',
-                  'sha256', 'device', 'layout_sha256', 'post_sha256', 'payload_sha256')
+    str_fields = ('format', 'identity_key', 'media_id', 'media_name', 'id_source', 'created',
+                  'sha256', 'device', 'layout_sha256', 'post_sha256', 'payload_sha256',
+                  'header_sha256')
     for k in str_fields:
         if k not in header or not isinstance(header[k], str):
             raise ValueError('备份文件头字段 %s 缺失或类型错误' % k)
@@ -693,14 +788,18 @@ def _validate_header_types(header) -> dict:
             raise ValueError('备份文件头字段 %s 缺失或类型错误' % k)
     if header['format'] != BACKUP_FORMAT:
         raise ValueError('不支持的备份格式：%r' % (header['format'],))
+    if not header['identity_key'] or len(header['identity_key']) > 256:
+        raise ValueError('备份稳定标识字段无效')
     if header['id_source'] not in ('uuid', 'serial'):
         raise ValueError('备份介质标识来源无法识别（id_source=%r），已拒绝'
                          % (header['id_source'],))
     if not _is_hex64(header['media_id']):
         raise ValueError('备份介质标识格式错误')
-    for k in ('sha256', 'layout_sha256', 'post_sha256', 'payload_sha256'):
+    for k in ('sha256', 'layout_sha256', 'post_sha256', 'payload_sha256', 'header_sha256'):
         if not _is_hex64(header[k]):
             raise ValueError('备份校验值字段 %s 格式错误' % k)
+    if header['header_sha256'] != _header_integrity(header):
+        raise ValueError('备份头完整性校验失败（头部元数据被修改或损坏）')
     _validate_created(header['created'], header['created_epoch'])
     if header['total_bytes'] <= 0:
         raise ValueError('备份容量字段无效')
@@ -724,11 +823,15 @@ def build_backup_bytes(data, info, lba, in_sector, sector_offset, device,
         raise ValueError('无法确定介质标识（缺少型号/UUID/容量），已中止')
     if (info.get('id_source') or identity_strength(info)) != 'uuid':
         raise ValueError('介质标识不足（缺少 UUID），无法生成可靠备份')
+    identity_key = _norm_uuid(info.get('uuid'))
+    if not identity_key:
+        raise ValueError('该盘缺少可规范化的可靠 UUID，无法生成带稳定标识的备份')
     data = bytes(data)
     if created is None or created_epoch is None:
         created, created_epoch = _now_fields()
     header = {
         'format': BACKUP_FORMAT,
+        'identity_key': identity_key,
         'media_id': media_id,
         'media_name': str(info.get('media_name') or info.get('model') or ''),
         'id_source': str(info.get('id_source') or identity_strength(info)),
@@ -746,6 +849,7 @@ def build_backup_bytes(data, info, lba, in_sector, sector_offset, device,
         'post_sha256': str(post_sha256),
         'payload_sha256': str(payload_sha256),
     }
+    header['header_sha256'] = _header_integrity(header)
     _validate_header_types(header)
     return (BACKUP_MAGIC
             + json.dumps(header, ensure_ascii=False, sort_keys=True).encode('utf-8')
@@ -753,17 +857,18 @@ def build_backup_bytes(data, info, lba, in_sector, sector_offset, device,
 
 
 def parse_backup(raw: bytes):
-    """严格解析 v5 原始备份；旧版 v2/v3/v4 明确拒绝并说明版本差异。"""
+    """严格解析 v6 原始备份；旧版 v2/v3/v4/v5 明确拒绝并说明版本差异。"""
     if not isinstance(raw, (bytes, bytearray)):
         raise ValueError('备份内容类型错误')
     raw = bytes(raw)
     for magic, fmt in ((BACKUP_MAGIC_V2, BACKUP_FORMAT_V2),
                        (BACKUP_MAGIC_V3, BACKUP_FORMAT_V3),
-                       (BACKUP_MAGIC_V4, BACKUP_FORMAT_V4)):
+                       (BACKUP_MAGIC_V4, BACKUP_FORMAT_V4),
+                       (BACKUP_MAGIC_V5, BACKUP_FORMAT_V5)):
         if raw.startswith(magic):
             raise ValueError(_old_format_error(fmt))
     if not raw.startswith(BACKUP_MAGIC):
-        raise ValueError('未识别的备份格式（缺少 TRSBAK5 头，可能是更旧版本或残缺文件）')
+        raise ValueError('未识别的备份格式（缺少 TRSBAK6 头，可能是更旧版本或残缺文件）')
     rest = raw[len(BACKUP_MAGIC):]
     nl = rest.find(b'\n')
     if nl <= 0:
@@ -784,6 +889,30 @@ def parse_backup(raw: bytes):
     return header, data
 
 
+def parse_legacy_v5_backup(raw: bytes):
+    """解析上一版 v5 单原件备份（仅用于发现/迁移；不能作为当前有效备份直接使用）。"""
+    if not isinstance(raw, (bytes, bytearray)):
+        raise ValueError('备份内容类型错误')
+    raw = bytes(raw)
+    if not raw.startswith(BACKUP_MAGIC_V5):
+        raise ValueError('不是旧版 v5 备份（缺少 TRSBAK5 头）')
+    rest = raw[len(BACKUP_MAGIC_V5):]
+    nl = rest.find(b'\n')
+    if nl <= 0:
+        raise ValueError('旧版 v5 备份文件头残缺')
+    try:
+        header = json.loads(rest[:nl].decode('utf-8'))
+    except Exception as e:
+        raise ValueError('旧版 v5 备份文件头无法解析：%s' % e)
+    _validate_legacy_v5_header(header)
+    data = rest[nl + 1:]
+    if header['data_len'] != len(data) or not data:
+        raise ValueError('旧版 v5 备份数据长度不符')
+    if header['sha256'] != _sha256_hex(data):
+        raise ValueError('旧版 v5 备份校验值不符（文件损坏）')
+    return header, data
+
+
 def _validate_backup_record(header, data):
     """复验 header/data 的类型、摘要与长度（恢复入口必须通过）。"""
     _validate_header_types(header)
@@ -797,21 +926,25 @@ def _validate_backup_record(header, data):
     return data
 
 
+def _current_media_name(info):
+    return str(info.get('media_name') or info.get('model') or '')
+
+
 def validate_backup_for_disk(header, data, info, lba, in_sector, sector_offset):
     cur_source = info.get('id_source') or identity_strength(info)
-    cur_id = info.get('media_id') or media_identity(info)
-    if not cur_id:
-        raise ValueError('无法确定当前盘的介质标识，拒绝恢复')
+    cur_key = _norm_uuid(info.get('uuid'))
+    if not cur_key:
+        raise ValueError('无法确定当前盘的可靠规范化 UUID，拒绝恢复')
     if cur_source != 'uuid':
         raise ValueError('当前盘介质标识不足（缺少 UUID，仅型号+容量+块长相同），'
                          '无法唯一确认属于当前盘，拒绝恢复')
     data = _validate_backup_record(header, data)
     if header.get('id_source') != 'uuid':
         raise ValueError('备份介质标识不足（缺少 UUID），拒绝恢复')
-    if not header.get('media_id'):
-        raise ValueError('备份缺少介质标识，无法确认属于当前盘，拒绝恢复')
-    if header['media_id'] != cur_id:
-        raise ValueError('备份不属于当前盘（介质标识不匹配），拒绝恢复')
+    if header.get('identity_key') != cur_key:
+        raise ValueError('备份不属于当前盘（规范化稳定 UUID 不匹配），拒绝恢复')
+    if header.get('media_name') != _current_media_name(info):
+        raise ValueError('备份介质名称与当前盘不一致，拒绝恢复')
     if header['total_bytes'] != int(info['total_bytes']):
         raise ValueError('备份容量与当前盘不符（备份 %d，当前 %d 字节），拒绝恢复'
                          % (header['total_bytes'], int(info['total_bytes'])))
@@ -826,7 +959,6 @@ def validate_backup_for_disk(header, data, info, lba, in_sector, sector_offset):
         raise ValueError('备份位置与当前盘几何不符（备份 LBA %d，当前 LBA %d），拒绝恢复'
                          % (header['lba'], lba))
     return True
-
 
 class _DiskLock:
     """设备级共享锁（/tmp 下按介质标识加 flock），跨用户/HOME 生效，覆盖复核/变更/验证/回退。"""
@@ -879,7 +1011,7 @@ class _DiskLock:
 
 
 def _scan_backup_files(root: str = None):
-    """枚举 *.bak（.old* 不匹配）。目录不可枚举/不是目录时抛错，绝不能当空目录。"""
+    """枚举 *.bak（.old* 不匹配）。明确不存在返回空；不可列出/权限错误抛错。"""
     if root is None:
         root = backup_root(create=False)
     try:
@@ -887,7 +1019,7 @@ def _scan_backup_files(root: str = None):
     except FileNotFoundError:
         return []
     except OSError as e:
-        raise IOError('无法枚举备份目录（%s）：%s' % (root, e))
+        raise BackupAccessError('无法枚举备份目录（%s）：%s' % (root, _err_text(e)))
     return [os.path.join(root, n) for n in sorted(names) if n.endswith('.bak')]
 
 
@@ -898,17 +1030,45 @@ def _non_target_equal(a: bytes, b: bytes, in_sector: int) -> bool:
             and a[in_sector + 512:] == b[in_sector + 512:])
 
 
+def _legacy_backup_dirs():
+    """上一版 v5 的 HOME 备份目录（仅用于发现与迁移）。"""
+    dirs = []
+    env = os.environ.get('TESLA_ROOTSSH_LEGACY_BACKUP_DIRS', '')
+    if env:
+        dirs.extend([p for p in env.split(os.pathsep) if p])
+    dirs.append(os.path.expanduser('~/Library/Application Support/TeslaRootSSH/backups'))
+    try:
+        if hasattr(os, 'geteuid') and os.geteuid() == 0:
+            dirs.extend(glob.glob('/Users/*/Library/Application Support/TeslaRootSSH/backups'))
+    except OSError:
+        pass
+    cur = os.path.realpath(backup_root(create=False))
+    out = []
+    seen = {cur}
+    for d in dirs:
+        rp = os.path.realpath(d)
+        if rp in seen:
+            continue
+        seen.add(rp)
+        out.append(d)
+    return out
+
+
 def _classify_backup_record(info, header, data):
-    """按介质与几何判定备份是否属于当前盘：'same' / 'other' / 'uncertain'。"""
-    cur_source = info.get('id_source') or identity_strength(info)
-    cur_id = info.get('media_id') or media_identity(info)
-    if cur_source != 'uuid' or not cur_id:
-        return 'uncertain', '当前盘缺少可靠 UUID 介质标识'
+    """v6：先按规范化稳定标识判归属，再分别核对几何与名称；无法排除同盘返回 uncertain。"""
+    cur_key = _norm_uuid(info.get('uuid'))
+    if (info.get('id_source') or identity_strength(info)) != 'uuid' or not cur_key:
+        return 'uncertain', '当前盘缺少可靠规范化 UUID'
     if header.get('id_source') != 'uuid':
         return 'uncertain', ('备份介质标识来源（%s）与当前盘不一致，无法判断是否属于本盘'
                              % header.get('id_source'))
-    if header.get('media_id') != cur_id:
+    hkey = header.get('identity_key')
+    if not isinstance(hkey, str) or not hkey:
+        return 'uncertain', '备份缺少规范化稳定标识，无法判断是否属于本盘'
+    if hkey != cur_key:
         return 'other', ''
+    if header.get('media_name') != _current_media_name(info):
+        return 'uncertain', '同一稳定标识的备份介质名称与当前盘不一致，请人工核对'
     bps = int(info['bps'] or 512)
     sector_off, in_sector, lba = _payload_offset(int(info['total_bytes']), bps)
     if (header.get('total_bytes') != int(info['total_bytes'])
@@ -916,109 +1076,98 @@ def _classify_backup_record(info, header, data):
             or header.get('lba') != lba
             or header.get('in_sector') != in_sector
             or header.get('sector_offset') != sector_off):
-        return 'uncertain', '同一介质标识的备份几何/位置与当前盘不一致'
+        return 'uncertain', '同一稳定标识的备份几何/位置与当前盘不一致，请人工核对'
     return 'same', ''
 
 
+def _classify_legacy_v5(info, header):
+    """旧版 v5 无稳定标识，只能按旧组合 media_id + 几何识别；无法匹配时不能当其他盘。"""
+    cur_key = _norm_uuid(info.get('uuid'))
+    if (info.get('id_source') or identity_strength(info)) != 'uuid' or not cur_key:
+        return 'uncertain', '当前盘缺少可靠规范化 UUID'
+    if header.get('id_source') != 'uuid':
+        return 'uncertain', '旧版 v5 备份介质标识来源无法核实'
+    cur_id = info.get('media_id') or media_identity(info)
+    if header.get('media_id') != cur_id:
+        return 'uncertain', ('旧版 v5 备份缺少稳定标识且组合介质标识与当前盘不一致，'
+                             '无法排除同盘，请人工核对/迁移')
+    bps = int(info['bps'] or 512)
+    sector_off, in_sector, lba = _payload_offset(int(info['total_bytes']), bps)
+    if (header.get('media_name') != _current_media_name(info)
+            or header.get('total_bytes') != int(info['total_bytes'])
+            or header.get('bps') != bps
+            or header.get('lba') != lba
+            or header.get('in_sector') != in_sector
+            or header.get('sector_offset') != sector_off):
+        return 'uncertain', '旧版 v5 备份名称/几何与当前盘不一致，无法排除同盘，请人工核对/迁移'
+    return 'legacy_same', ''
+
+
 def _scan_backup_records(info):
-    """先完整扫描并分类：目录错误、无法核实/损坏候选、同盘候选、确定为其他盘的文件。
-    无法读取或解析的文件不能证明属于其他盘，必须作为 uncertain 阻止自动操作。"""
-    res = dict(scan_error='', files=[], same=[], uncertain=[], other=0)
-    try:
-        files = _scan_backup_files()
-    except Exception as e:
-        res['scan_error'] = str(e)
-        return res
-    res['files'] = files
-    for path in files:
+    """完整扫描当前共享目录与旧 HOME 目录；不完整/无法核实候选一律 uncertain。"""
+    res = dict(scan_error='', scan_denied=False, files=[], same=[], legacy_same=[],
+               uncertain=[], other=0)
+    dirs = [(backup_root(create=False), False)]
+    for d in _legacy_backup_dirs():
+        dirs.append((d, True))
+    for root, is_legacy_dir in dirs:
         try:
-            with open(path, 'rb') as f:
-                raw = f.read()
+            files = _scan_backup_files(root)
         except Exception as e:
-            res['uncertain'].append((path, '无法读取备份文件：%s' % (e.strerror or e)))
-            continue
-        try:
-            header, data = parse_backup(raw)
-            _validate_backup_record(header, data)
-        except Exception as e:
-            res['uncertain'].append((path, str(e)))
-            continue
-        cls, reason = _classify_backup_record(info, header, bytes(data))
-        if cls == 'same':
-            res['same'].append((path, header, bytes(data)))
-        elif cls == 'uncertain':
-            res['uncertain'].append((path, reason))
-        else:
-            res['other'] += 1
+            if isinstance(e, (PermissionError, BackupAccessError)):
+                # 区分权限受限与其他错误；PermissionError 由 os.listdir 直接抛出
+                res['scan_denied'] = True
+            res['scan_error'] = str(e)
+            return res
+        res['files'].extend(files)
+        for path in files:
+            try:
+                with open(path, 'rb') as f:
+                    raw = f.read()
+            except Exception as e:
+                res['uncertain'].append((path, '无法读取备份文件：%s' % _err_text(e)))
+                continue
+            if raw.startswith(BACKUP_MAGIC):
+                if is_legacy_dir:
+                    res['uncertain'].append((path, '旧目录中存在当前格式备份，请人工核对/迁移'))
+                    continue
+                try:
+                    header, data = parse_backup(raw)
+                    _validate_backup_record(header, data)
+                except Exception as e:
+                    res['uncertain'].append((path, str(e)))
+                    continue
+                cls, reason = _classify_backup_record(info, header, bytes(data))
+                if cls == 'same':
+                    res['same'].append((path, header, bytes(data)))
+                elif cls == 'uncertain':
+                    res['uncertain'].append((path, reason))
+                else:
+                    res['other'] += 1
+            else:
+                try:
+                    header, data = parse_legacy_v5_backup(raw)
+                except Exception as e:
+                    res['uncertain'].append((path, str(e)))
+                    continue
+                cls, reason = _classify_legacy_v5(info, header)
+                if cls == 'legacy_same':
+                    res['legacy_same'].append((path, header, bytes(data)))
+                elif cls == 'uncertain':
+                    res['uncertain'].append((path, reason))
     return res
 
 
-def backup_usage(info: dict, layout_sha: str = None):
-    """写前/预检使用的备份占用状态：
-    none / needs_confirm / layout_changed / ambiguous / uncertain / dir_error。"""
-    scan = _scan_backup_records(info)
-    if scan['scan_error']:
-        return dict(state='dir_error',
-                    reason=scan['scan_error'] + '；无法确认是否已有原始备份，请人工核对',
-                    backups=[])
-    if scan['uncertain']:
-        detail = '；'.join('%s：%s' % (os.path.basename(p), r) for p, r in scan['uncertain'][:5])
-        return dict(state='uncertain',
-                    reason='备份目录存在无法核实或损坏的候选（%s），请人工核对' % detail,
-                    backups=[])
-    same = scan['same']
-    if not same:
-        return dict(state='none', reason='', backups=[])
-    if len(same) > 1:
-        return dict(state='ambiguous',
-                    reason='该盘存在多份原始备份（%d 份），无法确定覆盖哪一份，请先人工核对'
-                           % len(same),
-                    backups=same)
-    path, header, data = same[0]
-    if layout_sha is not None and header.get('layout_sha256') != layout_sha:
-        return dict(state='layout_changed',
-                    reason='该盘已有原始备份，但当前磁盘布局与备份时不一致，需要人工核对；'
-                           '覆盖原始备份需显式 --overwrite-backup / 界面明确确认（未修改原盘）',
-                    backups=same)
-    return dict(state='needs_confirm',
-                reason='该盘已有原始备份，请先恢复或确认用途；覆盖原始备份需显式 '
-                       '--overwrite-backup / 界面明确确认（未修改原盘）',
-                backups=same)
-
-
-def has_existing_backup(info: dict) -> bool:
-    """兼容查询：存在同盘原始备份或需要人工核对的候选/扫描错误。"""
-    st = backup_usage(info)
-    return st['state'] != 'none'
-
-
-def _archive_backup_old(path: str) -> str:
-    candidate = path + '.old'
-    n = 1
-    while os.path.exists(candidate):
-        candidate = path + '.old.%d' % n
-        n += 1
-    os.rename(path, candidate)
-    return candidate
-
-
-def save_backup(data, info, lba, in_sector, sector_offset, device,
-                layout_sha256, post_sha256, payload_sha256):
-    """把唯一原始备份原子写入并完整回读校验；失败不修改原盘。"""
-    raw = build_backup_bytes(data, info, lba, in_sector, sector_offset, device,
-                             layout_sha256, post_sha256, payload_sha256)
-    try:
-        root = backup_root()
-    except Exception as e:
-        raise IOError('备份原扇区失败，已中止写入（未修改原盘）：%s' % e)
-    tag = os.path.basename(info['node'])
-    base = '%s_LBA%d_%s' % (tag, lba, time.strftime('%Y%m%d_%H%M%S'))
+def _publish_backup_blob(root: str, base: str, raw: bytes):
+    """原子发布 0600 私有备份文件并完整回读校验；失败不留 tmp/最终文件。"""
     tmp = None
     final_path = None
     created_final = False
     try:
         fd, tmp = tempfile.mkstemp(dir=root, prefix=base + '.', suffix='.tmp')
-        os.chmod(tmp, 0o644)
+        os.chmod(tmp, 0o600)
+        if (os.stat(tmp).st_mode & 0o077) != 0:
+            raise IOError('无法将备份临时文件限制为仅属主可读写')
         with os.fdopen(fd, 'wb') as f:
             f.write(raw)
             f.flush()
@@ -1027,9 +1176,7 @@ def save_backup(data, info, lba, in_sector, sector_offset, device,
             back = f.read()
         if back != raw:
             raise IOError('备份文件回读内容不一致')
-        header, bdata = parse_backup(back)
-        if bdata != bytes(data):
-            raise IOError('备份文件回读校验不一致')
+        parse_backup(back)
         n = 0
         while True:
             name = base + ('' if n == 0 else '_%d' % n) + '.bak'
@@ -1049,8 +1196,10 @@ def save_backup(data, info, lba, in_sector, sector_offset, device,
             back2 = f.read()
         if back2 != raw:
             raise IOError('备份文件落盘后校验不一致')
-        return os.path.basename(final_path), final_path, header
-    except Exception as e:
+        if (os.stat(final_path).st_mode & 0o077) != 0:
+            raise IOError('备份文件权限不是仅属主可读写')
+        return final_path
+    except Exception:
         if tmp and os.path.exists(tmp):
             try:
                 os.remove(tmp)
@@ -1061,20 +1210,178 @@ def save_backup(data, info, lba, in_sector, sector_offset, device,
                 os.remove(final_path)
             except Exception:
                 pass
-        raise IOError('备份原扇区失败，已中止写入（未修改原盘）：%s' % e)
+        raise
+
+
+def _legacy_to_v6(info, lh, data):
+    key = _norm_uuid(info.get('uuid'))
+    if not key:
+        raise ValueError('无法规范化当前盘 UUID，不能迁移旧版 v5 备份')
+    h = {
+        'format': BACKUP_FORMAT,
+        'identity_key': key,
+        'media_id': lh['media_id'],
+        'media_name': lh['media_name'],
+        'id_source': lh['id_source'],
+        'total_bytes': int(lh['total_bytes']),
+        'bps': int(lh['bps']),
+        'lba': int(lh['lba']),
+        'in_sector': int(lh['in_sector']),
+        'sector_offset': int(lh['sector_offset']),
+        'created': lh['created'],
+        'created_epoch': int(lh['created_epoch']),
+        'sha256': lh['sha256'],
+        'data_len': int(lh['data_len']),
+        'device': lh['device'],
+        'layout_sha256': lh['layout_sha256'],
+        'post_sha256': lh['post_sha256'],
+        'payload_sha256': lh['payload_sha256'],
+    }
+    h['header_sha256'] = _header_integrity(h)
+    _validate_header_types(h)
+    return h, (BACKUP_MAGIC + json.dumps(h, ensure_ascii=False, sort_keys=True).encode('utf-8')
+               + b'\n' + bytes(data))
+
+
+def _migrate_legacy_file(info, legacy_path):
+    """把可核实的旧版 v5 原件迁移为共享目录 v6；旧文件归档为 .v5.old（不参与扫描）。"""
+    with open(legacy_path, 'rb') as f:
+        raw = f.read()
+    lh, data = parse_legacy_v5_backup(raw)
+    new_h, new_raw = _legacy_to_v6(info, lh, data)
+    bps = int(info['bps'] or 512)
+    sector_off, in_sector, lba = _payload_offset(int(info['total_bytes']), bps)
+    validate_backup_for_disk(new_h, data, info, lba, in_sector, sector_off)
+    root = backup_root(create=True)
+    base = 'migrated_' + os.path.splitext(os.path.basename(legacy_path))[0]
+    new_path = _publish_backup_blob(root, base, new_raw)
+    old_arch = legacy_path + '.v5.old'
+    n = 1
+    while os.path.exists(old_arch):
+        old_arch = legacy_path + '.v5.old.%d' % n
+        n += 1
+    try:
+        os.chmod(legacy_path, 0o600)
+        if (os.stat(legacy_path).st_mode & 0o077) != 0:
+            raise OSError('无法限制旧备份权限为仅属主可读写')
+        os.rename(legacy_path, old_arch)
+    except Exception as e:
+        try:
+            os.remove(new_path)
+        except Exception:
+            pass
+        raise IOError('迁移旧版 v5 备份后归档旧文件失败（新备份已清理）：%s' % _err_text(e))
+    return new_path, new_h, bytes(data), old_arch
+
+
+def backup_usage(info: dict, layout_sha: str = None, migrate: bool = False,
+                 deferred_ok: bool = False):
+    """写前/预检使用的备份占用状态：
+    none / needs_confirm / legacy_v5 / layout_changed / ambiguous / uncertain / dir_error /
+    needs_elevated_check。"""
+    scan = _scan_backup_records(info)
+    if scan['scan_error']:
+        reason = scan['scan_error'] + '；无法确认是否已有原始备份，请人工核对'
+        if scan.get('scan_denied') and deferred_ok:
+            return dict(state='needs_elevated_check', reason=reason, backups=[])
+        return dict(state='dir_error', reason=reason, backups=[])
+    if scan['uncertain']:
+        detail = '；'.join('%s：%s' % (os.path.basename(p), r) for p, r in scan['uncertain'][:5])
+        return dict(state='uncertain',
+                    reason='备份目录存在无法核实或损坏的候选（%s），请人工核对' % detail,
+                    backups=[])
+    same = scan['same']
+    legacy = scan['legacy_same']
+    total = len(same) + len(legacy)
+    if total == 0:
+        return dict(state='none', reason='', backups=[])
+    if total > 1:
+        return dict(state='ambiguous',
+                    reason='该盘存在多份原始备份（共 %d 份，其中旧版 v5 %d 份），无法确定覆盖哪一份，'
+                           '请先人工核对' % (total, len(legacy)),
+                    backups=[])
+    if legacy:
+        path, lh, data = legacy[0]
+        if migrate:
+            try:
+                path, h, data, _ = _migrate_legacy_file(info, path)
+            except Exception as e:
+                return dict(state='dir_error',
+                            reason='迁移旧版 v5 备份失败（%s）；无法确认已有原始备份，请人工核对'
+                                   % _err_text(e),
+                            backups=[])
+            if layout_sha is not None and h.get('layout_sha256') != layout_sha:
+                return dict(state='layout_changed',
+                            reason='旧版 v5 备份已迁移为 v6，但当前磁盘布局与备份时不一致，'
+                                   '需要人工核对；覆盖需明确确认（未修改原盘）',
+                            backups=[(path, h, data)],
+                            candidate=_backup_candidate_token(h), legacy=True)
+            return dict(state='needs_confirm',
+                        reason='该盘已有原始备份（已从旧版 v5 迁移），请先恢复或确认用途；'
+                               '覆盖原始备份需显式 --overwrite-backup / 界面明确确认（未修改原盘）',
+                        backups=[(path, h, data)],
+                        candidate=_backup_candidate_token(h), legacy=True)
+        if layout_sha is not None and lh.get('layout_sha256') != layout_sha:
+            return dict(state='layout_changed',
+                        reason='发现旧版 v5 原始备份且当前磁盘布局与备份时不一致，需要人工核对；'
+                               '覆盖将迁移旧备份并归档 .old（未修改原盘）',
+                        backups=[(path, lh, data)],
+                        candidate=_backup_candidate_token(lh), legacy=True)
+        return dict(state='legacy_v5',
+                    reason='发现旧版 v5 原始备份，需要迁移/人工核对；覆盖将迁移旧备份并归档 .old，'
+                           '请确认用途或先恢复（未修改原盘）',
+                    backups=[(path, lh, data)],
+                    candidate=_backup_candidate_token(lh), legacy=True)
+    path, header, data = same[0]
+    if layout_sha is not None and header.get('layout_sha256') != layout_sha:
+        return dict(state='layout_changed',
+                    reason='该盘已有原始备份，但当前磁盘布局与备份时不一致，需要人工核对；'
+                           '覆盖原始备份需显式 --overwrite-backup / 界面明确确认（未修改原盘）',
+                    backups=same, candidate=_backup_candidate_token(header))
+    return dict(state='needs_confirm',
+                reason='该盘已有原始备份，请先恢复或确认用途；覆盖原始备份需显式 '
+                       '--overwrite-backup / 界面明确确认（未修改原盘）',
+                backups=same, candidate=_backup_candidate_token(header))
+
+
+def _archive_backup_old(path: str) -> str:
+    candidate = path + '.old'
+    n = 1
+    while os.path.exists(candidate):
+        candidate = path + '.old.%d' % n
+        n += 1
+    os.chmod(path, 0o600)
+    if (os.stat(path).st_mode & 0o077) != 0:
+        raise OSError('无法限制待归档备份权限为仅属主可读写')
+    os.rename(path, candidate)
+    return candidate
+
+def save_backup(data, info, lba, in_sector, sector_offset, device,
+                layout_sha256, post_sha256, payload_sha256):
+    """把唯一原始备份原子写入（0600 私有）并完整回读校验；失败不修改原盘。"""
+    raw = build_backup_bytes(data, info, lba, in_sector, sector_offset, device,
+                             layout_sha256, post_sha256, payload_sha256)
+    try:
+        root = backup_root()
+        tag = os.path.basename(info['node'])
+        base = '%s_LBA%d_%s' % (tag, lba, time.strftime('%Y%m%d_%H%M%S'))
+        final_path = _publish_backup_blob(root, base, raw)
+        header, bdata = parse_backup(raw)
+        if bdata != bytes(data):
+            raise IOError('备份内容校验不一致')
+        return os.path.basename(final_path), final_path, header
+    except Exception as e:
+        raise IOError('备份原扇区失败，已中止写入（未修改原盘）：%s' % _err_text(e))
 
 
 def find_backup_for_disk(dev, info=None):
-    """自动恢复：先确认扫描完整并按介质/几何确定唯一候选，再校验布局、盘面与摘要；
-    任何无法排除的同盘不可读/损坏候选、0 份或多份都停止并提示人工核对。"""
+    """自动恢复：先完整扫描并按规范化稳定标识确定唯一候选（旧版 v5 由提权端迁移），
+    再校验布局、盘面与摘要；任何无法排除的同盘候选、0 份或多份都停止并提示人工核对。"""
     info = info or disk_info(dev)
     bps = int(info['bps'] or 512)
     sector_off, in_sector, lba = _payload_offset(int(info['total_bytes']), bps)
-    cur_id = info.get('media_id') or media_identity(info)
-    if not cur_id:
-        raise ValueError('无法确定当前盘的介质标识，无法自动确定备份，请人工核对')
-    if (info.get('id_source') or identity_strength(info)) != 'uuid':
-        raise ValueError('当前盘介质标识不足（缺少 UUID），无法自动确定备份，请人工核对')
+    if not _norm_uuid(info.get('uuid')):
+        raise ValueError('当前盘缺少可靠规范化 UUID，无法自动确定备份，请人工核对')
     scan = _scan_backup_records(info)
     if scan['scan_error']:
         raise ValueError('无法扫描备份目录（%s）；无法自动确定备份，请人工核对' % scan['scan_error'])
@@ -1082,13 +1389,22 @@ def find_backup_for_disk(dev, info=None):
         detail = '；'.join('%s：%s' % (os.path.basename(p), r) for p, r in scan['uncertain'][:5])
         raise ValueError('无法自动确定备份：备份目录存在无法核实/损坏的候选（%s），'
                          '请人工核对；绝不按时间、随机数或内容特征猜测' % detail)
-    same = scan['same']
-    if not same:
+    total = len(scan['same']) + len(scan['legacy_same'])
+    if total == 0:
         raise ValueError('没有找到该盘的原始扇区备份；无法自动确定备份，请人工核对')
-    if len(same) > 1:
-        raise ValueError('无法自动确定备份：找到 %d 份均匹配的原始备份，请人工核对；'
-                         '绝不按时间、随机数或内容特征猜测' % len(same))
-    path, header, data = same[0]
+    if total > 1:
+        raise ValueError('无法自动确定备份：找到 %d 份候选原始备份（含旧版 v5 %d 份），请人工核对；'
+                         '绝不按时间、随机数或内容特征猜测'
+                         % (total, len(scan['legacy_same'])))
+    if scan['legacy_same']:
+        path, lh, data = scan['legacy_same'][0]
+        try:
+            path, header, data, _ = _migrate_legacy_file(info, path)
+        except Exception as e:
+            raise ValueError('旧版 v5 备份迁移失败（%s）；无法自动确定备份，请人工核对'
+                             % _err_text(e))
+    else:
+        path, header, data = scan['same'][0]
     try:
         validate_backup_for_disk(header, data, info, lba, in_sector, sector_off)
     except Exception as e:
@@ -1107,7 +1423,7 @@ def find_backup_for_disk(dev, info=None):
     except ValueError:
         raise
     except Exception as e:
-        raise ValueError('读取当前盘面失败（%s）；无法自动确定备份，请人工核对' % e)
+        raise ValueError('读取当前盘面失败（%s）；无法自动确定备份，请人工核对' % _err_text(e))
     lay_obj, _ = _layout_snapshot(info, override=(sector_off, in_sector, data))
     if not lay_obj or not lay_obj.get('valid') or lay_obj['fingerprint'] != header['layout_sha256']:
         raise ValueError('找到的唯一候选备份但当前磁盘布局与备份记录不一致；'
@@ -1379,7 +1695,7 @@ def _open_disk_read(info: dict):
         try:
             return open(path, 'rb'), errs
         except OSError as e:
-            errs.append('%s -> %s(%s)' % (path, e.strerror or e, e.errno))
+            errs.append('%s -> %s(%s)' % (path, _err_text(e), getattr(e, 'errno', None)))
     return None, errs
 
 
@@ -1566,7 +1882,7 @@ def open_disk_write(info: dict):
             f = open(path, 'r+b')
             return f, path, errs
         except OSError as e:
-            errs.append('%s -> %s(%s)' % (path, e.strerror or e, e.errno))
+            errs.append('%s -> %s(%s)' % (path, _err_text(e), getattr(e, 'errno', None)))
     raise PermissionError('两条写盘路径都被拒绝：' + '；'.join(errs))
 
 
@@ -1593,7 +1909,7 @@ def diagnose(dev: str) -> dict:
             os.close(fd)
             probes[path] = 'ok'
         except OSError as e:
-            probes[path] = '%s(%s)' % (e.strerror or e, e.errno)
+            probes[path] = '%s(%s)' % (_err_text(e), getattr(e, 'errno', None))
     return dict(euid=euid, is_root=(euid == 0),
                 tcc_hint=tcc_hint(euid, probes),
                 device=info['node'], raw=info['raw'], model=info['model'],
@@ -1691,16 +2007,17 @@ def _handle_matches(dev: str, info: dict, fd: int):
     return True, ''
 
 
-def _rollback_block(dev: str, info: dict, path: str, sector_off: int, bps: int,
-                    orig: bytes, expected_post: bytes, layout_sha: str) -> str:
-    """回退到原扇区；写回前核对身份/布局/当前整块，不能确定改动属于本次操作时禁止自动整块回写。"""
+def _rollback_block_ex(dev: str, info: dict, path: str, sector_off: int, bps: int,
+                       orig: bytes, expected_post: bytes, layout_sha: str):
+    """返回 (code, msg)：ok=盘面已原文/写回并验证一致；unverified=已写回但无法验证；
+    not_run=写回前核对不通过未执行；failed=打开/写入/同步失败。"""
     ok, why = _same_device(dev, info)
     if not ok:
-        return '未执行（无法确认原设备身份/几何：%s）' % why
+        return 'not_run', '未执行（无法确认原设备身份/几何：%s）' % why
     try:
         f = open(path, 'r+b')
     except OSError as e:
-        return '失败（打开设备被拒：%s）' % (e.strerror or e)
+        return 'failed', '失败（打开设备被拒：%s）' % _err_text(e)
     fd = f.fileno()
     err = None
     pre_msg = ''
@@ -1719,7 +2036,7 @@ def _rollback_block(dev: str, info: dict, path: str, sector_off: int, bps: int,
                     pre_msg = '未执行（回退前无法完整读取当前目标块 %d/%d 字节）' % (len(cur), bps)
                 elif bytes(cur) == bytes(orig):
                     f.close()
-                    return '成功（盘面已是原扇区，无需回写）'
+                    return 'ok', '成功（盘面已是原扇区，无需回写）'
                 elif bytes(cur) != bytes(expected_post):
                     pre_msg = ('未执行（当前盘面内容与本次操作结果不一致，可能已被外部修改，'
                                '无法确认改动属于本次操作，禁止自动整块回写）')
@@ -1737,44 +2054,49 @@ def _rollback_block(dev: str, info: dict, path: str, sector_off: int, bps: int,
             if err is None:
                 err = e
     if pre_msg:
-        return pre_msg
+        return 'not_run', pre_msg
     if err is not None:
-        return '失败（写入/同步/关闭：%s）' % (getattr(err, 'strerror', None) or err)
-    # 已执行写回：后续任何无法验证必须报告“已写回但无法验证”
+        return 'failed', '失败（写入/同步/关闭：%s）' % _err_text(err)
     try:
         rf = open(path, 'rb')
     except OSError as e:
-        return '已写回但无法验证（回读打开被拒：%s）' % (e.strerror or e)
+        return 'unverified', '已写回但无法验证（回读打开被拒：%s）' % _err_text(e)
     close_err = None
     try:
         ok3, why3 = _handle_matches(dev, info, rf.fileno())
         if not ok3:
-            return '已写回但无法验证（回读句柄无法确认原设备身份/几何：%s）' % why3
+            return 'unverified', '已写回但无法验证（回读句柄无法确认原设备身份/几何：%s）' % why3
         rf.seek(sector_off)
         back = rf.read(bps)
     except OSError as e:
-        return '已写回但无法验证（回读：%s）' % (e.strerror or e)
+        return 'unverified', '已写回但无法验证（回读：%s）' % _err_text(e)
     finally:
         try:
             rf.close()
         except OSError as e:
             close_err = e
     if close_err is not None:
-        return '已写回但无法验证（关闭回读句柄失败：%s）' % (close_err.strerror or close_err)
+        return 'unverified', '已写回但无法验证（关闭回读句柄失败：%s）' % _err_text(close_err)
     if len(back) != bps:
-        return '已写回但无法验证（回读短读 %d/%d 字节）' % (len(back), bps)
+        return 'unverified', '已写回但无法验证（回读短读 %d/%d 字节）' % (len(back), bps)
     if back != bytes(orig):
         diff = next((i for i in range(bps) if back[i] != orig[i]), -1)
-        return '已写回但无法验证（回读第 %d 字节不一致）' % diff
-    return '成功（已写回原扇区并回读一致）'
+        return 'unverified', '已写回但无法验证（回读第 %d 字节不一致）' % diff
+    return 'ok', '成功（已写回原扇区并回读一致）'
 
+
+def _rollback_block(dev: str, info: dict, path: str, sector_off: int, bps: int,
+                    orig: bytes, expected_post: bytes, layout_sha: str) -> str:
+    """兼容接口：返回回退说明文本；内部状态由 _rollback_block_ex 明确区分。"""
+    return _rollback_block_ex(dev, info, path, sector_off, bps, orig,
+                              expected_post, layout_sha)[1]
 
 def _verify_block(dev: str, info: dict, path: str, sector_off: int, bps: int, expected: bytes):
     """核对原设备与打开句柄身份后整块回读；返回空串表示一致，否则失败原因。"""
     try:
         rf = open(path, 'rb')
     except OSError as e:
-        return '重新打开失败（%s）' % (e.strerror or e)
+        return '重新打开失败（%s）' % _err_text(e)
     try:
         ok, why = _handle_matches(dev, info, rf.fileno())
         if not ok:
@@ -1782,12 +2104,12 @@ def _verify_block(dev: str, info: dict, path: str, sector_off: int, bps: int, ex
         rf.seek(sector_off)
         back = rf.read(bps)
     except OSError as e:
-        return '回读失败（%s）' % (e.strerror or e)
+        return '回读失败（%s）' % _err_text(e)
     finally:
         try:
             rf.close()
         except OSError as e:
-            return '关闭回读句柄失败（%s）' % (e.strerror or e)
+            return '关闭回读句柄失败（%s）' % _err_text(e)
     if len(back) != bps:
         return '短读（只读到 %d / %d 字节）' % (len(back), bps)
     if back != bytes(expected):
@@ -1861,41 +2183,54 @@ def _remove_new_backup(path: str):
 
 
 def _restore_active_backup_after_rollback(prev_path: str, archived_path: str, new_path: str):
-    """回退成功或确定未写时，还原原先活动备份并删除本次新备份。返回 (ok, note)。"""
-    errs = []
+    """先无覆盖地还原并核实旧活动备份，再删除本次新备份；任一步失败都保留可核对文件。"""
+    if archived_path and prev_path:
+        if os.path.exists(prev_path):
+            return False, ('还原原活动备份失败：目标路径已存在（%s）；已保留归档旧备份 %s 与'
+                           '新备份 %s，请人工核对' % (prev_path, archived_path, new_path))
+        try:
+            os.rename(archived_path, prev_path)
+            if not os.path.exists(prev_path) or os.path.exists(archived_path):
+                raise OSError('还原后文件状态不一致')
+        except Exception as e:
+            # 尝试把文件退回归档路径，避免残留半成品；失败也明确列出路径
+            note = ''
+            if os.path.exists(prev_path) and not os.path.exists(archived_path):
+                try:
+                    os.rename(prev_path, archived_path)
+                except Exception:
+                    note = '；且回退归档路径失败（%s 仍存在）' % prev_path
+            kept = []
+            if os.path.exists(archived_path):
+                kept.append('归档旧备份 %s' % archived_path)
+            if os.path.exists(prev_path):
+                kept.append('当前文件 %s' % prev_path)
+            if new_path and os.path.exists(new_path):
+                kept.append('新备份 %s' % new_path)
+            return False, ('还原原活动备份失败（%s -> %s）：%s%s；已保留 %s，请人工核对'
+                           % (archived_path, prev_path, _err_text(e), note,
+                              '、'.join(kept) if kept else '现有文件'))
     rem = _remove_new_backup(new_path)
     if rem:
-        errs.append(rem)
-    restored = ''
-    if archived_path and prev_path:
-        try:
-            if os.path.exists(prev_path):
-                errs.append('原活动备份路径已被占用：%s' % prev_path)
-            else:
-                os.rename(archived_path, prev_path)
-                restored = prev_path
-        except OSError as e:
-            errs.append('还原原活动备份失败（%s -> %s）：%s' % (archived_path, prev_path, e))
-    if errs:
         kept = []
+        if prev_path and os.path.exists(prev_path):
+            kept.append('原活动备份 %s' % prev_path)
         if new_path and os.path.exists(new_path):
             kept.append('新备份 %s' % new_path)
-        if archived_path and os.path.exists(archived_path):
-            kept.append('归档旧备份 %s' % archived_path)
-        return False, ('；'.join(errs) + ('；已保留 ' + '、'.join(kept) if kept else '')
-                       + '，请人工核对')
-    if restored:
-        return True, '已还原原活动备份：%s' % restored
+        return False, rem + ('；已保留 ' + '、'.join(kept) if kept else '') + '，请人工核对'
+    if archived_path and prev_path:
+        return True, '已还原原活动备份：%s' % prev_path
     return True, '已删除本次新备份'
 
 
-def _rollback_backup_state(rb: str, prev_path: str, archived_path: str, new_path: str) -> str:
-    """回退成功则还原原活动备份；盘面状态未知则保留文件并明确人工核对与归档路径。"""
-    if rb.startswith('成功'):
+def _rollback_backup_state(code: str, msg: str, prev_path: str,
+                           archived_path: str, new_path: str) -> str:
+    """按盘面回退的结构化状态决定是否还原活动备份；不使用中文成功前缀判断。"""
+    if code == 'ok':
         ok, note = _restore_active_backup_after_rollback(prev_path, archived_path, new_path)
         if ok:
-            return rb + '；' + note
-        return rb + '；' + note
+            return msg + '；' + note
+        return msg + '；备份还原异常：' + note
     kept = []
     if new_path and os.path.exists(new_path):
         kept.append('新备份 %s' % new_path)
@@ -1903,11 +2238,14 @@ def _rollback_backup_state(rb: str, prev_path: str, archived_path: str, new_path
         kept.append('归档旧备份 %s' % archived_path)
     if not archived_path and prev_path and os.path.exists(prev_path):
         kept.append('原活动备份 %s' % prev_path)
-    return rb + '；盘面状态未知，' + ('已保留 ' + '、'.join(kept) + '，' if kept else '') + '请人工核对'
+    label = {'not_run': '回退未执行（盘面状态未知）',
+             'unverified': '已写回但无法验证（盘面状态未知）',
+             'failed': '回退写入失败（盘面状态未知）'}.get(code, '回退状态未知')
+    return msg + '；' + label + ('，已保留 ' + '、'.join(kept) if kept else '') + '，请人工核对'
 
 
 def _write_locked(dev: str, info: dict, cmd: bytes, allow_dedicated: bool, expect: dict,
-                  overwrite_backup: bool):
+                  overwrite_backup: bool, overwrite_candidate=None, overwrite_state=None):
     bps, sector_off, in_sector, lba = _geometry(info)
     sec = build_payload_sector(cmd)
 
@@ -1985,7 +2323,7 @@ def _write_locked(dev: str, info: dict, cmd: bytes, allow_dedicated: bool, expec
     idle_reason = reason2
 
     # 按盘识别已有原件（不按 layout 静默当首次制作）：扫描不完整/损坏/多份/布局变化均明确处理
-    usage = backup_usage(info, layout_sha)
+    usage = backup_usage(info, layout_sha, migrate=False)
     if usage['state'] in ('dir_error', 'uncertain', 'ambiguous'):
         try:
             f.close()
@@ -1993,14 +2331,47 @@ def _write_locked(dev: str, info: dict, cmd: bytes, allow_dedicated: bool, expec
             pass
         raise BackupStateError(usage['reason'] + '（未修改原盘）', usage['state'])
     existing_path = ''
-    if usage['state'] in ('needs_confirm', 'layout_changed'):
+    if usage['state'] in ('needs_confirm', 'legacy_v5', 'layout_changed'):
+        token = usage.get('candidate') or ''
         if not overwrite_backup:
             try:
                 f.close()
             except OSError:
                 pass
-            raise BackupConflict(usage['reason'], usage['state'])
-        existing_path = usage['backups'][0][0]
+            raise BackupConflict(usage['reason'], usage['state'], token)
+        # 确认必须绑定具体候选与当时状态；候选/布局/状态变化必须重新核对
+        if (not overwrite_candidate or token.lower() != str(overwrite_candidate).lower()
+                or not _state_confirmed(overwrite_state, usage['state'])):
+            try:
+                f.close()
+            except OSError:
+                pass
+            prefix = ('确认绑定的备份候选或磁盘状态已发生变化，需要重新核对；'
+                      if overwrite_candidate else '')
+            raise BackupConflict(prefix + usage['reason'], usage['state'], token)
+        if usage.get('legacy'):
+            migrated_usage = backup_usage(info, layout_sha, migrate=True)
+            if migrated_usage['state'] in ('dir_error', 'uncertain', 'ambiguous'):
+                try:
+                    f.close()
+                except OSError:
+                    pass
+                raise BackupStateError(migrated_usage['reason'] + '（未修改原盘）',
+                                       migrated_usage['state'])
+            if migrated_usage['state'] not in ('needs_confirm', 'layout_changed') \
+                    or (migrated_usage.get('candidate') or '').lower() != token.lower() \
+                    or not _state_confirmed(overwrite_state, migrated_usage['state']):
+                try:
+                    f.close()
+                except OSError:
+                    pass
+                raise BackupConflict('旧版 v5 迁移后备份候选或状态发生变化，需要重新核对；'
+                                     + migrated_usage.get('reason', ''),
+                                     migrated_usage['state'],
+                                     migrated_usage.get('candidate') or '')
+            existing_path = migrated_usage['backups'][0][0]
+        else:
+            existing_path = usage['backups'][0][0]
 
     buf = None
     backup_name = ''
@@ -2061,16 +2432,18 @@ def _write_locked(dev: str, info: dict, cmd: bytes, allow_dedicated: bool, expec
             if '未修改原盘' in msg or '未写入' in msg or '写入=未执行' in msg:
                 raise err if isinstance(err, IOError) and not rem else IOError(msg)
             raise IOError('写盘前失败（%s）；写入=未执行；验证=未执行；回退=不需要' % msg)
-        rb = _rollback_block(dev, info, used, sector_off, bps, orig, bytes(buf), layout_sha)
-        rb_note = _rollback_backup_state(rb, existing_path, archived_path, backup_path)
-        reason_ex = getattr(err, 'strerror', None) or err
+        rb_code, rb = _rollback_block_ex(dev, info, used, sector_off, bps, orig,
+                                         bytes(buf), layout_sha)
+        rb_note = _rollback_backup_state(rb_code, rb, existing_path, archived_path, backup_path)
+        reason_ex = _err_text(err)
         raise IOError('写 %s 失败（%s）；写入=失败；验证=未执行；回退=%s'
                       % (used, reason_ex, rb_note))
 
     verify_err = _verify_block(dev, info, used, sector_off, bps, bytes(buf))
     if verify_err:
-        rb = _rollback_block(dev, info, used, sector_off, bps, orig, bytes(buf), layout_sha)
-        rb_note = _rollback_backup_state(rb, existing_path, archived_path, backup_path)
+        rb_code, rb = _rollback_block_ex(dev, info, used, sector_off, bps, orig,
+                                         bytes(buf), layout_sha)
+        rb_note = _rollback_backup_state(rb_code, rb, existing_path, archived_path, backup_path)
         raise IOError('回读校验失败：%s；写入=成功；验证=失败；回退=%s'
                       % (verify_err, rb_note))
     return dict(info=info, lba=lba, backup=backup_name, unmounted=um.get('before') or [],
@@ -2083,13 +2456,15 @@ def _write_locked(dev: str, info: dict, cmd: bytes, allow_dedicated: bool, expec
 
 
 def write_tail(dev: str, cmd: bytes, allow_dedicated: bool = False, expect: dict = None,
-               overwrite_backup: bool = False):
-    """只写磁盘 N-2 扇区；设备级共享锁覆盖复核/布局/卸载/变更/验证/回退全程。"""
+               overwrite_backup: bool = False, overwrite_candidate: str = None,
+               overwrite_state: str = None):
+    """只写磁盘 N-2 扇区；确认覆盖必须绑定具体候选与状态。"""
     info = validate_target(dev)
     _check_expect(dev, info, expect)
     with _DiskLock(info):
         _recheck_frozen(dev, info, expect)
-        return _write_locked(dev, info, cmd, allow_dedicated, expect, overwrite_backup)
+        return _write_locked(dev, info, cmd, allow_dedicated, expect, overwrite_backup,
+                             overwrite_candidate, overwrite_state)
 
 
 def _restore_locked(dev: str, info: dict, header, data: bytes, expect: dict):
