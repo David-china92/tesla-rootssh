@@ -213,8 +213,9 @@ def apply_lib(gid):
     g = BY_ID[gid]
     steps = []
 
-    ok, o, e = ssh_ok("echo 0 > %s && cat %s" % (XPIN, XPIN), timeout=20)
-    steps.append({"step": "关闭 xpin", "ok": ok, "detail": (o or e).strip()})
+    ok, o, e = ssh_ok("if [ -e %s ]; then echo 0 > %s && cat %s; else echo SKIP_NO_XPIN; fi" % (XPIN, XPIN, XPIN), timeout=20)
+    _xpin_skip = "SKIP_NO_XPIN" in (o or "")
+    steps.append({"step": "关闭 xpin" + ("（本机无 xpin 模块，跳过）" if _xpin_skip else ""), "ok": ok, "detail": (o or e).strip()})
     if not ok:
         return {"ok": False, "msg": "关闭 xpin 失败：%s" % e, "steps": steps}
 
@@ -295,6 +296,18 @@ def apply_lib(gid):
 
 # ---------------------------------------------------------------- 回滚（库组）
 
+def _webcam_full_active():
+    """检查 A 区「摄像头能力全放开」是否处于启用状态（占用了 CG / CV 副本）。"""
+    try:
+        import trs_state
+        st = trs_state.get()
+        if isinstance(st, dict) and st.get("webcam_full"):
+            return True
+    except Exception:
+        pass
+    return False
+
+
 def revert_lib(gid):
     g = BY_ID[gid]
     steps = []
@@ -318,8 +331,9 @@ def revert_lib(gid):
     others = [x for x in ALL_IDS if KINDS[x] == "lib" and x != gid]
     d2, _ = _probe(others) if others else ({"bt": {}}, "")
     gui_guard = mcu_mod.gui_guard_active()   # A 区哨兵回放的 GUI 守卫也在用 CG 副本
+    webcam_full = _webcam_full_active()      # A 区摄像头全放开也在用 CG / CV 副本
     for var in sorted({p["var"] for p in g["patches"]}):
-        still = (var == "CG" and gui_guard)
+        still = (var == "CG" and (gui_guard or webcam_full)) or (var == "CV" and webcam_full)
         for gid2 in others:
             for i, p in enumerate(BY_ID[gid2]["patches"]):
                 if p["var"] != var:
@@ -330,7 +344,7 @@ def revert_lib(gid):
         f = FILES[var]
         if still:
             steps.append({"step": "保留 %s 挂载" % var, "ok": True,
-                          "detail": "还有其它组或 A 区 GUI 守卫在用这份副本"})
+                          "detail": "还有其它组、A 区 GUI 守卫或摄像头全放开在用这份副本"})
             continue
         # 先停用这份库的服务（进程还映射着 → umount EBUSY），再逐层卸（含 -l 兜底）
         svcs_using = sorted({FILES[v]["svc"] for v in {p["var"] for p in g["patches"]}})
@@ -342,8 +356,8 @@ def revert_lib(gid):
                       "detail": ("%s；%s" % (udet, (o or e).strip()))[:200]})
 
     for svc in sorted({FILES[v]["svc"] for v in {p["var"] for p in g["patches"]}}):
-        ok, o, e = ssh_ok("sv restart %s 2>/dev/null; sleep 5; sv status %s 2>/dev/null | head -1"
-                          % (svc, svc), timeout=90)
+        ok, o, e = ssh_ok("sv restart %s 2>/dev/null || sv start %s 2>/dev/null; sleep 5; sv status %s 2>/dev/null | head -1"
+                          % (svc, svc, svc), timeout=90)
         steps.append({"step": "重启 %s" % svc, "ok": ok, "detail": (o or e).strip()})
 
     _note_group(gid, False)

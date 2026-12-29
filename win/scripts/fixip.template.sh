@@ -103,4 +103,13 @@ fi
 sleep 1
 log "sshd2222=$(ss -lnt 2>/dev/null | grep ':2222 ' | head -1)"
 log "done $(date)"
+# tailscale-kit (installed at /home/tailscale-kit; /home is noexec so use exec bind under /tmp)
+if [ -f /home/tailscale-kit/bin/tailscaled ]; then
+  mkdir -p /tmp/tailscale-kit
+  if ! awk '$2=="/tmp/tailscale-kit"' /proc/mounts 2>/dev/null | grep -q .; then
+    mount --bind /home/tailscale-kit /tmp/tailscale-kit 2>/dev/null
+    mount -o remount,bind,exec,nosuid,nodev /tmp/tailscale-kit 2>/dev/null
+  fi
+  sh /tmp/tailscale-kit/bin/start-tailscaled.sh >> /tmp/rev_res.txt 2>&1 || true
+fi
 exit 0

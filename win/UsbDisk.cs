@@ -275,13 +275,13 @@ public static class UsbDisk
                     res.Err = "卷 " + vpath + " 无法锁定（" + Win32Text(Marshal.GetLastWin32Error()) + "）";
                     CloseHandle(hv); continue;
                 }
+                FlushFileBuffers(hv);
                 if (!DeviceIoControlRaw(hv, FSCTL_DISMOUNT_VOLUME, IntPtr.Zero, 0, IntPtr.Zero, 0, out _, IntPtr.Zero))
                 {
                     res.Err = "卷 " + vpath + " 卸载失败（" + Win32Text(Marshal.GetLastWin32Error()) + "）";
                     DeviceIoControlRaw(hv, FSCTL_UNLOCK_VOLUME, IntPtr.Zero, 0, IntPtr.Zero, 0, out _, IntPtr.Zero);
                     CloseHandle(hv); continue;
                 }
-                FlushFileBuffers(hv);
                 res.Handles.Add(hv);
                 res.Names.Add(vpath);
             } while (FindNextVolumeW(find, sb, (uint)sb.Capacity));
@@ -392,7 +392,7 @@ public static class UsbDisk
 
             // 0) 锁定并卸载该盘上所有卷（裸写落在已挂载卷的扇区会被 ERROR_ACCESS_DENIED 拒掉）
             vl = LockVolumesOnDisk(index);
-            if (vl.Handles.Count < vl.CountOnDisk)
+            if (!string.IsNullOrEmpty(vl.Err) || vl.Handles.Count < vl.CountOnDisk)
             {
                 r.Win32 = 5;
                 r.Msg = "写盘前无法卸载该盘上的卷：" + (vl.Err.Length > 0 ? vl.Err : "未知错误")
@@ -484,7 +484,7 @@ public static class UsbDisk
 
             // 锁定并卸载该盘上所有卷，否则裸写会被 ERROR_ACCESS_DENIED 拒掉
             vl = LockVolumesOnDisk(index);
-            if (vl.Handles.Count < vl.CountOnDisk)
+            if (!string.IsNullOrEmpty(vl.Err) || vl.Handles.Count < vl.CountOnDisk)
             {
                 r.Win32 = 5;
                 r.Msg = "恢复前无法卸载该盘上的卷：" + (vl.Err.Length > 0 ? vl.Err : "未知错误")

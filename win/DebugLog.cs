@@ -3,6 +3,7 @@ using System.Collections.Generic;
 using System.Drawing;
 using System.IO;
 using System.Text;
+using System.Threading.Tasks;
 using System.Windows.Forms;
 
 namespace TeslaRootSSH;
@@ -16,7 +17,9 @@ internal static class DebugLog
 {
     public static void Show(IWin32Window owner)
     {
-        var f = new Form
+        using var monoFont = new Font("Consolas", 9F);
+        using var timer = new System.Windows.Forms.Timer { Interval = 2000 };
+        using var f = new Form
         {
             Text = "调试日志 · 反向 SSH 隧道诊断",
             Size = new Size(940, 720),
@@ -32,7 +35,7 @@ internal static class DebugLog
             Location = new Point(12, 8),
             Size = new Size(900, 44),
             ForeColor = Color.Gainsboro,
-            Font = new Font("Consolas", 9F)
+            Font = monoFont
         };
         var btnRef = Ui.Btn("刷新", 80); btnRef.Location = new Point(12, 56);
         var btnOpen = Ui.Btn("打开日志文件夹", 140); btnOpen.Location = new Point(100, 56);
@@ -44,36 +47,70 @@ internal static class DebugLog
         {
             Multiline = true, ReadOnly = true, ScrollBars = ScrollBars.Both, Dock = DockStyle.Fill,
             BackColor = Color.FromArgb(20, 20, 22), ForeColor = Color.Gainsboro,
-            Font = new Font("Consolas", 9F), WordWrap = false, BorderStyle = BorderStyle.FixedSingle
+            Font = monoFont, WordWrap = false, BorderStyle = BorderStyle.FixedSingle
         };
 
-        void Refresh2()
+        string lastInfo = "", lastTails = "";
+        bool refreshing = false;
+        bool firstLoad = true;
+
+        async Task RefreshAsync()
         {
-            try { info.Text = ServiceMgr.DiagSummary(); } catch (Exception e) { info.Text = "诊断失败：" + e.Message; }
+            if (refreshing || f.IsDisposed) return;
+            refreshing = true;
             try
             {
-                tb.Text = ReadTails();
-                tb.SelectionStart = tb.TextLength;
-                tb.ScrollToCaret();
+                var (diag, tails) = await Task.Run(() =>
+                {
+                    string d;
+                    try { d = ServiceMgr.DiagSummary(); }
+                    catch (Exception ex) { d = "诊断失败：" + ex.Message; }
+                    string t;
+                    try { t = ReadTails(); }
+                    catch (Exception ex) { t = "读取日志失败：" + ex.Message; }
+                    return (d, t);
+                });
+                if (f.IsDisposed || info.IsDisposed || tb.IsDisposed) return;
+                if (diag != lastInfo)
+                {
+                    lastInfo = diag;
+                    info.Text = diag;
+                }
+                if (tails != lastTails)
+                {
+                    lastTails = tails;
+                    tb.Text = tails;
+                    if (firstLoad)
+                    {
+                        firstLoad = false;
+                        tb.SelectionStart = tb.TextLength;
+                        tb.ScrollToCaret();
+                    }
+                }
             }
-            catch (Exception e) { tb.Text = "读取日志失败：" + e.Message; }
+            finally
+            {
+                refreshing = false;
+            }
         }
 
-        btnRef.Click += (s, e) => Refresh2();
+        btnRef.Click += async (s, e) => await RefreshAsync();
         btnOpen.Click += (s, e) =>
         {
             try { System.Diagnostics.Process.Start("explorer.exe", "\"" + Backend.ScriptsDir + "\""); }
             catch (Exception ex) { MessageBox.Show("打开失败：" + ex.Message); }
         };
 
-        var timer = new System.Windows.Forms.Timer { Interval = 2000 };
-        timer.Tick += (s, e) => Refresh2();
-        timer.Start();
+        timer.Tick += async (s, e) => await RefreshAsync();
+        f.Shown += async (s, e) =>
+        {
+            await RefreshAsync();
+            if (!f.IsDisposed) timer.Start();
+        };
         f.FormClosed += (s, e) => timer.Stop();
 
         f.Controls.Add(tb);
         f.Controls.Add(top);
-        Refresh2();
         f.ShowDialog(owner);
     }
 

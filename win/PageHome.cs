@@ -3,6 +3,7 @@ using System.Collections.Generic;
 using System.Drawing;
 using System.Net.NetworkInformation;
 using System.Net.Sockets;
+using System.Threading.Tasks;
 using System.Windows.Forms;
 
 namespace TeslaRootSSH;
@@ -141,7 +142,7 @@ internal static class PageHome
         bDbg.Click += (s, e) => DebugLog.Show(bDbg.FindForm()!);
         bSsh.Click += (s, e) => { ServiceMgr.Start(out var m); Log(m); LogDiag(); RefreshStatus(); };
         bStop.Click += (s, e) => { ServiceMgr.Stop(); Log("已停止后台服务"); RefreshStatus(); };
-        bMake.Click += (s, e) =>
+        bMake.Click += async (s, e) =>
         {
             var d = SelDisk();
             if (d == null) { Log("⚠️ 先选择 U 盘"); return; }
@@ -150,15 +151,18 @@ internal static class PageHome
             if (ip == "") { Log("⚠️ 未探测到电脑 IP"); return; }
             ServiceMgr.Start(out var sm); Log(sm); LogDiag();
             Log($"正在写 PhysicalDrive{d.Index}（LBA {d.Lba}），只写末 512 字节…");
+            bMake.Enabled = false; bRes.Enabled = false; bChk.Enabled = false;
             try
             {
                 var cmd = BuildTrigger(ip);
-                var r = UsbDisk.Write(d.Index, cmd);
-                Log(r.Msg + (r.Ok ? "" : ""));
+                int diskIdx = d.Index;
+                var r = await Task.Run(() => UsbDisk.Write(diskIdx, cmd));
+                Log(r.Msg);
                 if (r.Ok) MessageBox.Show("制作成功！只写末 512 字节，未清空 U 盘。\n插到车机 USB 口，等 3~5 秒再拔掉。", "Tesla Root SSH");
                 UpdDisk();
             }
             catch (Exception ex) { Log("写盘异常：" + ex.Message); }
+            finally { bMake.Enabled = true; bRes.Enabled = true; bChk.Enabled = true; }
             RefreshStatus();
         };
         bChk.Click += (s, e) =>
@@ -169,11 +173,20 @@ internal static class PageHome
             Log($"扇区检查：{r.Msg}（LBA {r.Lba}，扇区 {r.BytesPerSector} 字节）");
             if (r.Sector != null) Log("  前 64 字节：" + BitConverter.ToString(r.Sector, 0, 64).Replace("-", " "));
         };
-        bRes.Click += (s, e) =>
+        bRes.Click += async (s, e) =>
         {
             var d = SelDisk(); if (d == null) { Log("先选 U 盘"); return; }
             if (!ServiceMgr.IsAdmin()) { Log("⚠️ 恢复需管理员权限"); return; }
-            var r = UsbDisk.Restore(d.Index); Log(r.Msg);
+            Log($"正在恢复 PhysicalDrive{d.Index} 原扇区…");
+            bMake.Enabled = false; bRes.Enabled = false; bChk.Enabled = false;
+            try
+            {
+                int diskIdx = d.Index;
+                var r = await Task.Run(() => UsbDisk.Restore(diskIdx));
+                Log(r.Msg);
+            }
+            catch (Exception ex) { Log("恢复异常：" + ex.Message); }
+            finally { bMake.Enabled = true; bRes.Enabled = true; bChk.Enabled = true; }
         };
         bRoot.Click += (s, e) => OpenRootSsh(Log);
 

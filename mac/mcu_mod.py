@@ -327,10 +327,10 @@ def _sym_off(path, lay, sym):
     if st_name is None:
         return None, err
     pat = struct.pack("<I", st_name).hex()
-    cmd = ("dd if=%s bs=1 skip=%d count=%d 2>/dev/null | od -An -v -tx1 "
+    cmd = ("tail -c +%d %s 2>/dev/null | head -c %d | od -An -v -tx1 "
            "| tr -d ' \\n' | fold -w 48 "
            "| awk -v p=%s 'index($0,p)==1{print NR-1; exit}'"
-           % (path, dynsym["off"], dynsym["size"], pat))
+           % (dynsym["off"] + 1, path, dynsym["size"], pat))
     ok, o, _ = ssh_ok(cmd, timeout=180)
     idx_s = (o or "").strip()
     if not idx_s.isdigit():
@@ -494,8 +494,8 @@ def gui_guard_active():
     return all(cur[i] == ents[i][2] for i in range(len(ents)))
 
 
-def _cg_patches_in_use():
-    """B 区库补丁组是否还有 CG（libQtCarGUI）补丁字节在生效（决定能不能卸挂载）。"""
+def _lib_patches_in_use(var):
+    """B 区库补丁组是否还有指定库（CG / CV / CU）补丁字节在生效（决定能不能卸挂载）。"""
     try:
         import car_patch
     except Exception:
@@ -506,12 +506,22 @@ def _cg_patches_in_use():
         return True
     for gid in ids:
         for i, p in enumerate(car_patch.BY_ID[gid]["patches"]):
-            if p["var"] != "CG":
+            if p["var"] != var:
                 continue
             cur = (d["bt"].get("%s_%d" % (gid, i)) or "").lower()
             if cur == p["new"].lower():
                 return True
     return False
+
+
+def _cg_patches_in_use():
+    """B 区库补丁组是否还有 CG（libQtCarGUI）补丁字节在生效（决定能不能卸挂载）。"""
+    return _lib_patches_in_use("CG")
+
+
+def _cv_patches_in_use():
+    """B 区库补丁组是否还有 CV（libQtCarVAPI）补丁字节在生效（决定能不能卸挂载）。"""
+    return _lib_patches_in_use("CV")
 
 
 GUI_PATCHES = 3   # has 跳转 / enabled 入口 / WebcamSwitch premium 跳转
@@ -777,6 +787,20 @@ def revert_gui(stop_svc=True):
     m = _gui_meta()
     ents = _gui_entries(m)
     if not ents:
+        if _is_mounted(GUI_LIB) and not _cg_patches_in_use():
+            steps.append({"step": "还原 GUI 侧补丁", "ok": True,
+                          "detail": "无 GUI 守卫记录，但 libQtCarGUI 已挂载且 B 区未占用，执行卸载清理"})
+            if stop_svc:
+                ssh_ok("sv stop %s 2>/dev/null; sleep 2; echo stopped" % GUI_SVC, timeout=30)
+            uok, udet = _umount_all(GUI_LIB)
+            ok, o, e = ssh_ok("rm -f %s %s; echo cleaned" % (GUI_COPY, GUI_GUARD), timeout=60)
+            steps.append({"step": "卸载并清理 libQtCarGUI 副本", "ok": uok and ok,
+                          "detail": "%s；%s" % (udet, (o or e).strip()[:120])})
+            ok, o, e = ssh_ok("sv start %s 2>/dev/null || sv restart %s 2>/dev/null; sleep 6; "
+                              "sv status %s 2>/dev/null | head -1"
+                              % (GUI_SVC, GUI_SVC, GUI_SVC), timeout=90)
+            steps.append({"step": "重启 qtcar（GUI）", "ok": ok, "detail": (o or e).strip()})
+            return steps
         steps.append({"step": "还原 GUI 侧补丁", "ok": True, "detail": "无 GUI 守卫记录，跳过"})
         return steps
     cur = _gui_bytes_any(ents)
@@ -916,8 +940,9 @@ def apply_webcam_full(do_restart=True):
         return {"ok": False, "msg": "SSH 隧道未连通"}
     steps = []
 
-    ok, o, e = ssh_ok("echo 0 > %s && cat %s" % (XPIN, XPIN), timeout=20)
-    steps.append({"step": "关闭 xpin", "ok": ok, "detail": (o or e).strip()})
+    ok, o, e = ssh_ok("if [ -e %s ]; then echo 0 > %s && cat %s; else echo SKIP_NO_XPIN; fi" % (XPIN, XPIN, XPIN), timeout=20)
+    _xpin_skip = "SKIP_NO_XPIN" in (o or "")
+    steps.append({"step": "关闭 xpin" + ("（本机无 xpin 模块，跳过）" if _xpin_skip else ""), "ok": ok, "detail": (o or e).strip()})
     if not ok:
         return {"ok": False, "msg": "关闭 xpin 失败：%s" % e, "steps": steps}
 
@@ -930,16 +955,41 @@ def apply_webcam_full(do_restart=True):
     ]
     overall = True
     for label, orig, copy, svc, syms, skip, falses in files:
-        ex, _, _ = ssh_ok("test -f %s && echo ok" % orig, timeout=20)
-        if "ok" not in (ex or ""):
+        ex_ok, ex_o, _ = ssh_ok("test -f %s && echo ok" % orig, timeout=20)
+        if not (ex_ok and "ok" in (ex_o or "")):
             steps.append({"step": "%s：原文件不存在，跳过" % label, "ok": True, "detail": orig})
             continue
-        ssh_ok("mkdir -p /var/car-menu; if [ ! -f %s ]; then cp -f %s %s && chmod 644 %s; fi; echo ok"
-               % (copy, orig, copy, copy), timeout=180)
+        stopped_svc = False
+        if copy == PATCHED:
+            mounted_now = _is_mounted(orig)
+            sv_ok, sv_o, _ = ssh_ok("sv status %s 2>/dev/null | head -1" % svc, timeout=20)
+            svc_running = sv_ok and (sv_o or "").strip().startswith("run:")
+            if mounted_now or svc_running:
+                sok, so, se = ssh_ok("sv stop %s 2>/dev/null; sleep 2; echo stopped" % svc, timeout=30)
+                steps.append({"step": "停止 %s（避免写补丁报 ETXTBSY）" % svc, "ok": sok,
+                              "detail": (so or se).strip()})
+                stopped_svc = True
+        mode = "755" if orig == BINPATH else "644"
+        cp_ok, cp_o, cp_e = ssh_ok(
+            "mkdir -p /var/car-menu && if [ ! -f %s ]; then cp -f %s %s; fi && chmod %s %s && echo ok"
+            % (copy, orig, copy, mode, copy), timeout=180)
+        if not (cp_ok and "ok" in (cp_o or "")):
+            steps.append({"step": "%s 准备副本" % label, "ok": False,
+                          "detail": (cp_o or cp_e).strip()[-200:]})
+            overall = False
+            if stopped_svc:
+                rk, ro, re_ = ssh_ok("sv start %s 2>/dev/null || sv restart %s 2>/dev/null; sleep 3; "
+                                     "sv status %s 2>/dev/null | head -1" % (svc, svc, svc), timeout=90)
+                steps.append({"step": "启动 %s" % svc, "ok": rk, "detail": (ro or re_).strip()})
+            continue
         pr, err = _patch_sym_entries(copy, syms, skip_names=skip, false_names=falses)
         if pr is None:
             steps.append({"step": "%s 打补丁" % label, "ok": False, "detail": err})
             overall = False
+            if stopped_svc:
+                rk, ro, re_ = ssh_ok("sv start %s 2>/dev/null || sv restart %s 2>/dev/null; sleep 3; "
+                                     "sv status %s 2>/dev/null | head -1" % (svc, svc, svc), timeout=90)
+                steps.append({"step": "启动 %s" % svc, "ok": rk, "detail": (ro or re_).strip()})
             continue
         n_ok = sum(1 for x in pr["written"] if x["ok"])
         n_miss = len([s for s in pr["skipped"] if s["status"].startswith("miss")])
@@ -961,9 +1011,14 @@ def apply_webcam_full(do_restart=True):
             steps.append({"step": "%s bind-mount" % label, "ok": mk and "mounted" in (mo2 or ""),
                           "detail": (mo2 or me).strip()})
             overall = overall and mk and ("mounted" in (mo2 or ""))
-        if do_restart:
-            rk, ro, re_ = ssh_ok("sv restart %s 2>/dev/null || sv start %s 2>/dev/null; sleep 3; "
-                                 "sv status %s 2>/dev/null | head -1" % (svc, svc, svc), timeout=90)
+        if do_restart or stopped_svc:
+            if stopped_svc:
+                rcmd = ("sv start %s 2>/dev/null || sv restart %s 2>/dev/null; sleep 3; "
+                        "sv status %s 2>/dev/null | head -1" % (svc, svc, svc))
+            else:
+                rcmd = ("sv restart %s 2>/dev/null || sv start %s 2>/dev/null; sleep 3; "
+                        "sv status %s 2>/dev/null | head -1" % (svc, svc, svc))
+            rk, ro, re_ = ssh_ok(rcmd, timeout=90)
             steps.append({"step": "重启 %s" % svc, "ok": rk, "detail": (ro or re_).strip()})
 
     ok, o, e = ssh_ok(
@@ -972,9 +1027,9 @@ def apply_webcam_full(do_restart=True):
         % (FLAG, FLAG_PHOTO, FLAG, FLAG_PHOTO, FLAG, FLAG_PHOTO), timeout=30)
     steps.append({"step": "建 dashcam / photobooth 标志文件", "ok": ok and "created" in (o or ""),
                   "detail": "remote_dashcam_enabled + remote_photobooth_enabled"})
-    ok, o, e = ssh_ok("sdv FEATURE_CamViewerServiceEnabled true; sdv GUI_CamViewerServiceEnabled true; "
-                      "echo sdv_ok", timeout=40)
-    steps.append({"step": "持久开关（sdv）", "ok": ok, "detail": (o or e).strip()[-200:]})
+    ok, o, e = ssh_ok("/usr/local/bin/sdv FEATURE_CamViewerServiceEnabled true && "
+                      "/usr/local/bin/sdv GUI_CamViewerServiceEnabled true && echo sdv_ok", timeout=40)
+    steps.append({"step": "持久开关（sdv）", "ok": ok and "sdv_ok" in (o or ""), "detail": (o or e).strip()[-200:]})
 
     bad = [s for s in steps if not s["ok"]]
     if not bad:
@@ -987,15 +1042,25 @@ def apply_webcam_full(do_restart=True):
 
 
 def revert_webcam_full():
-    """回滚全能力放开：先单独卸 VAPI（revert() 不管它），再走完整回滚。"""
+    """回滚全能力放开：先处理 VAPI（revert() 不管它），再走完整回滚。"""
+    if not tunnel_up():
+        return {"ok": False, "msg": "SSH 隧道未连通"}
     steps = []
-    ok, o, e = ssh_ok("sv stop %s 2>/dev/null; sleep 2; echo stopped" % VAPI_SVC, timeout=30)
-    steps.append({"step": "停止 qtcar-vehicle", "ok": ok, "detail": (o or e).strip()})
-    if _is_mounted(VAPI_LIB):
-        uok, udet = _umount_all(VAPI_LIB)
-        steps.append({"step": "卸载 libQtCarVAPI", "ok": uok, "detail": udet})
-    ok, o, e = ssh_ok("rm -f %s; echo cleaned" % VAPI_COPY, timeout=30)
-    steps.append({"step": "清理 libQtCarVAPI 副本", "ok": ok, "detail": (o or e).strip()})
+    if _cv_patches_in_use():
+        steps.append({"step": "保留 libQtCarVAPI 挂载", "ok": True,
+                      "detail": "B 区库补丁组仍在使用 libQtCarVAPI（CV），保留挂载与副本"})
+    else:
+        ok, o, e = ssh_ok("sv stop %s 2>/dev/null; sleep 2; echo stopped" % VAPI_SVC, timeout=30)
+        steps.append({"step": "停止 qtcar-vehicle", "ok": ok, "detail": (o or e).strip()})
+        if _is_mounted(VAPI_LIB):
+            uok, udet = _umount_all(VAPI_LIB)
+            steps.append({"step": "卸载 libQtCarVAPI", "ok": uok, "detail": udet})
+        ok, o, e = ssh_ok("rm -f %s; echo cleaned" % VAPI_COPY, timeout=30)
+        steps.append({"step": "清理 libQtCarVAPI 副本", "ok": ok, "detail": (o or e).strip()})
+        ok, o, e = ssh_ok("sv start %s 2>/dev/null || sv restart %s 2>/dev/null; sleep 3; "
+                          "sv status %s 2>/dev/null | head -1" % (VAPI_SVC, VAPI_SVC, VAPI_SVC),
+                          timeout=60)
+        steps.append({"step": "重启 qtcar-vehicle", "ok": ok, "detail": (o or e).strip()})
     rv = revert()
     steps.extend(rv.get("steps", []))
     allok = all(s["ok"] for s in steps)
@@ -1029,7 +1094,7 @@ def status():
         "echo \"hlrun=$(sv status %s 2>/dev/null | head -1)\";"
         "echo \"camdv=$(/usr/local/bin/lv %s 2>/dev/null || echo NA)\";"
         "echo \"vapim=$(awk '$2==\"%s\"{print \"yes\"}' /proc/mounts)\";"
-        "/usr/local/bin/sdv 2>/dev/null | grep -E 'CamViewerServiceEnabled' || true;"
+        "/usr/local/bin/ldvs 2>/dev/null | grep -E 'CamViewerServiceEnabled' || true;"
         "echo '__END__'"
     ) % (XPIN, BINPATH, PATCHED, BINPATH, FLAG, SVC, HERMES_RUN, HERMES_SVC, CAM_DV, VAPI_LIB)
 

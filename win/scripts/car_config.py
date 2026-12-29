@@ -11,6 +11,7 @@
 """
 import os
 import sys
+import re
 import json
 import csv
 import subprocess
@@ -85,18 +86,28 @@ def load_catalog():
 
 
 def parse_ldvs(text):
-    """ldvs 输出解析：优先 key=value 每行；忽略含空白的噪声行。"""
+    """ldvs 输出解析：兼容 Name,Value CSV 与旧式 key=value 输出。"""
     vals = {}
     for line in text.splitlines():
         line = line.strip()
-        if not line or "=" not in line:
+        if not line:
             continue
-        k, _, v = line.partition("=")
-        k = k.strip()
-        v = v.strip()
-        if not k or " " in k:
+        # 新版车机的 ldvs 会先输出 Name,Value 表头；数据行以首个逗号
+        # 分隔键和值（值自身可能包含逗号、等号或空格）。旧版本仍可能
+        # 只输出 key=value，保留兼容分支。
+        if re.fullmatch(r"Name\s*,\s*Value", line, flags=re.IGNORECASE):
             continue
-        vals[k] = v
+        if "," in line:
+            key, _, value = line.partition(",")
+            key, value = key.strip(), value.strip()
+            if key and not any(ch.isspace() for ch in key) and "=" not in key:
+                vals[key] = value
+                continue
+        if "=" in line:
+            key, _, value = line.partition("=")
+            key, value = key.strip(), value.strip()
+            if key and not any(ch.isspace() for ch in key):
+                vals[key] = value
     return vals
 
 
@@ -149,10 +160,18 @@ def log_change(key, old, new, ok, note=""):
                     key, old, new, "ok" if ok else "fail", note])
 
 
+_BOOL_TRUE = frozenset(("true", "1", "on", "yes", "开"))
+_BOOL_FALSE = frozenset(("false", "0", "off", "no", "关"))
+
+
 def _bool_same(a, b):
-    def norm(x):
-        return str(x).strip().lower() in ("true", "1", "on", "yes", "开")
-    return norm(a) == norm(b)
+    sa = str(a).strip().lower()
+    sb = str(b).strip().lower()
+    a_bool = sa in _BOOL_TRUE or sa in _BOOL_FALSE
+    b_bool = sb in _BOOL_TRUE or sb in _BOOL_FALSE
+    if a_bool and b_bool:
+        return (sa in _BOOL_TRUE) == (sb in _BOOL_TRUE)
+    return str(a).strip() == str(b).strip()
 
 
 def write_item(key, value):

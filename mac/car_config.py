@@ -144,10 +144,18 @@ def log_change(key, old, new, ok, note=""):
                     key, old, new, "ok" if ok else "fail", note])
 
 
+_BOOL_TRUE = frozenset(("true", "1", "on", "yes", "开"))
+_BOOL_FALSE = frozenset(("false", "0", "off", "no", "关"))
+
+
 def _bool_same(a, b):
-    def norm(x):
-        return str(x).strip().lower() in ("true", "1", "on", "yes", "开")
-    return norm(a) == norm(b)
+    sa = str(a).strip().lower()
+    sb = str(b).strip().lower()
+    a_bool = sa in _BOOL_TRUE or sa in _BOOL_FALSE
+    b_bool = sb in _BOOL_TRUE or sb in _BOOL_FALSE
+    if a_bool and b_bool:
+        return (sa in _BOOL_TRUE) == (sb in _BOOL_TRUE)
+    return str(a).strip() == str(b).strip()
 
 
 def write_item(key, value):

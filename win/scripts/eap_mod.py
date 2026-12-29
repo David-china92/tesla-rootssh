@@ -35,6 +35,7 @@ FIXIP = "/home/tesla/fixip.sh"
 HOOK_BEGIN = "# === eap-keepalive autostart (tesla-rootssh) ==="
 HOOK_END = "# === end eap-keepalive autostart ==="
 SDV = "/usr/local/bin/sdv"
+LDVS = "/usr/local/bin/ldvs"
 
 # 必须保持的 EAP 开关（true/false 由 value 决定）
 EAP_FEATURES = [
@@ -62,6 +63,7 @@ CONF="$D/eap.conf"
 ORIG="$D/original.properties"
 PIDF="%EAP_PID%"
 SDV="/usr/local/bin/sdv"
+LDVS="%LDVS%"
 [ -f "$D/disabled" ] && exit 0
 
 trim() {
@@ -71,17 +73,24 @@ trim() {
 }
 
 record_orig() {
-  [ -f "$ORIG" ] && return 0
-  : > "$ORIG"
-  ldvs 2>/dev/null | grep -E '^(VAPI_autopilot|FEATURE_[A-Za-z0-9_]+|GUI_actuallySmartSummonAvailable|GUI_useAutopark2),' \\
-      | while IFS=, read -r k v; do echo "$k=$v" >> "$ORIG"; done
-  log "recorded original -> $ORIG"
+  [ -s "$ORIG" ] && return 0
+  TMP="/tmp/eap.orig.$$"
+  : > "$TMP"
+  "$LDVS" 2>/dev/null | grep -E '^(VAPI_autopilot|FEATURE_[A-Za-z0-9_]+|GUI_actuallySmartSummonAvailable|GUI_useAutopark2),' \\
+      | while IFS=, read -r k v; do [ -n "$k" ] && echo "$k=$v" >> "$TMP"; done
+  if [ -s "$TMP" ]; then
+    mv -f "$TMP" "$ORIG"
+    log "recorded original -> $ORIG"
+  else
+    rm -f "$TMP"
+    log "record_orig skipped: ldvs returned empty"
+  fi
 }
 
 log() { echo "$(date '+%m-%d %H:%M:%S') $*" >> "$LOG"; }
 
 setdv() {  # key value
-  cur=$(ldvs 2>/dev/null | grep -E "^$1," | head -1 | cut -d, -f2)
+  cur=$("$LDVS" 2>/dev/null | grep -E "^$1," | head -1 | cut -d, -f2)
   [ "$cur" = "$2" ] && return 0
   "$SDV" "$1" "$2" >/dev/null 2>&1
 }
@@ -89,7 +98,7 @@ setdv() {  # key value
 once() {
   record_orig
   # 1) VAPI_autopilot：Enhanced / SelfDriving 不动，其它写 Enhanced(2)
-  v=$(ldvs 2>/dev/null | grep -E '^VAPI_autopilot,' | head -1 | cut -d, -f2)
+  v=$("$LDVS" 2>/dev/null | grep -E '^VAPI_autopilot,' | head -1 | cut -d, -f2)
   case "$v" in
     Enhanced|SelfDriving|2|3) ;;
     *) "$SDV" VAPI_autopilot 2 >/dev/null 2>&1; log "set VAPI_autopilot 2 (was $v)";;
@@ -156,6 +165,7 @@ def _features_str():
 def _keepalive_rendered():
     return (KEEPALIVE.replace("%EAP_DIR%", EAP_DIR)
             .replace("%EAP_PID%", EAP_PID)
+            .replace("%LDVS%", LDVS)
             .replace("%EAP_FEATURES%", _features_str()))
 
 
@@ -170,12 +180,12 @@ def status():
         "echo \"hook=$(grep -c '%s' %s 2>/dev/null || echo 0)\";"
         "echo \"pid=$(cat %s 2>/dev/null)\";"
         "P=$(cat %s 2>/dev/null); [ -n \"$P\" ] && kill -0 \"$P\" 2>/dev/null && echo running=yes || echo running=no;"
-        "echo \"vapi=$(ldvs 2>/dev/null | grep -E '^VAPI_autopilot,' | head -1 | cut -d, -f2)\";"
-        "echo \"summon=$(ldvs 2>/dev/null | grep -E '^GUI_actuallySmartSummonAvailable,' | head -1 | cut -d, -f2)\";"
-        "echo \"autopark=$(ldvs 2>/dev/null | grep -E '^GUI_useAutopark2,' | head -1 | cut -d, -f2)\";"
+        "echo \"vapi=$(%s 2>/dev/null | grep -E '^VAPI_autopilot,' | head -1 | cut -d, -f2)\";"
+        "echo \"summon=$(%s 2>/dev/null | grep -E '^GUI_actuallySmartSummonAvailable,' | head -1 | cut -d, -f2)\";"
+        "echo \"autopark=$(%s 2>/dev/null | grep -E '^GUI_useAutopark2,' | head -1 | cut -d, -f2)\";"
         "echo __E__"
-    ) % (EAP_DIR, EAP_SH, EAP_DISABLED, HOOK_BEGIN.split()[2] if False else "eap-keepalive", FIXIP,
-         EAP_PID, EAP_PID)
+    ) % (EAP_DIR, EAP_SH, EAP_DISABLED, "eap-keepalive", FIXIP,
+         EAP_PID, EAP_PID, LDVS, LDVS, LDVS)
     ok, o, e = ssh_ok(cmd, timeout=40)
     if not ok or "__B__" not in (o or ""):
         return {"ok": False, "msg": "读取车机状态失败：%s" % (e or "无输出")}
@@ -200,9 +210,9 @@ def status():
 
 
 def _install_autostart_hook():
-    """在 /home/tesla/fixip.sh 末尾确保存在 EAP keepalive 启动块（幂等）。"""
+    """在 /home/tesla/fixip.sh 最后一行 exit 0 之前插入 EAP keepalive 启动块（若无末行 exit 0 则追加，幂等）。"""
     block = (
-        "\n%s\n"
+        "%s\n"
         "# 不含 disabled 就拉起 eap-keepalive（无 EAP 模块 → sdv 开关法）\n"
         "if [ ! -f %s/disabled ] && [ -f %s ]; then\n"
         "  PID=$(cat %s 2>/dev/null)\n"
@@ -212,10 +222,33 @@ def _install_autostart_hook():
         "fi\n"
         "%s\n" % (HOOK_BEGIN, EAP_DIR, EAP_SH, EAP_PID, EAP_SH, EAP_LOG, HOOK_END)
     )
-    ok, o, e = ssh_ok(
-        "if [ -f %s ] && grep -q '%s' %s; then echo already; "
-        "else printf '%%s' %s >> %s && echo appended; fi"
-        % (FIXIP, HOOK_BEGIN, FIXIP, _q(block), FIXIP), timeout=30)
+    awk_prog = (
+        "{ lines[NR]=$0; if ($0 ~ /^[[:space:]]*exit[[:space:]]+0[[:space:]]*$/) le=NR } "
+        "END { "
+        "tail=(le>0); "
+        "for (i=le+1; i<=NR; i++) if (lines[i] !~ /^[[:space:]]*$/) { tail=0; break } "
+        "if (tail) { "
+        "  for (i=1; i<le; i++) print lines[i]; "
+        "  while ((getline h < bf) > 0) print h; close(bf); "
+        "  for (i=le; i<=NR; i++) print lines[i]; "
+        "} else { "
+        "  for (i=1; i<=NR; i++) print lines[i]; "
+        "  while ((getline h < bf) > 0) print h; close(bf); "
+        "} }"
+    )
+    cmd = (
+        "if [ -f %s ] && grep -qF %s %s; then echo already; "
+        "elif [ -f %s ]; then "
+        "printf '%%s' %s | base64 -d > /tmp/eap.hook.tmp "
+        "&& awk -v bf=/tmp/eap.hook.tmp %s %s > /tmp/fixip.sh.tmp "
+        "&& cat /tmp/fixip.sh.tmp > %s "
+        "&& rm -f /tmp/fixip.sh.tmp /tmp/eap.hook.tmp "
+        "&& echo inserted; "
+        "else printf '%%s' %s | base64 -d >> %s && echo appended; fi"
+        % (FIXIP, _q(HOOK_BEGIN), FIXIP, FIXIP, _q(_b64(block)),
+           _q(awk_prog), FIXIP, FIXIP, _q(_b64(block)), FIXIP)
+    )
+    ok, o, e = ssh_ok(cmd, timeout=30)
     return ok, (o or e).strip()
 
 
@@ -248,9 +281,9 @@ def apply(do_autostart=True):
     # 先手动跑一轮 once（不启动常驻循环），保证立刻生效
     ok, o, e = ssh_ok(
         "/bin/sh %s --once >/dev/null 2>&1; "
-        "ldvs 2>/dev/null | grep -E '^(VAPI_autopilot|FEATURE_dasLaneSupportSystemEnabled|"
+        "%s 2>/dev/null | grep -E '^(VAPI_autopilot|FEATURE_dasLaneSupportSystemEnabled|"
         "FEATURE_dasDriveOnNavEnabled|FEATURE_actuallySmartSummonEnabled|FEATURE_teslaAutoparkDisabled),' "
-        % EAP_SH, timeout=90)
+        % (EAP_SH, LDVS), timeout=90)
     got = {}
     for line in (o or "").splitlines():
         if "," in line:
@@ -275,7 +308,7 @@ def apply(do_autostart=True):
         steps.append({"step": "写开机自启钩子（fixip.sh）", "ok": hok,
                       "detail": hdet[:200]})
 
-    ok2, o2, e2 = ssh_ok("ldvs 2>/dev/null | grep -E '^(VAPI_autopilot|GUI_actuallySmartSummonAvailable|GUI_useAutopark2),'",
+    ok2, o2, e2 = ssh_ok("%s 2>/dev/null | grep -E '^(VAPI_autopilot|GUI_actuallySmartSummonAvailable|GUI_useAutopark2),'" % LDVS,
                          timeout=40)
     steps.append({"step": "回读 VAPI/GUI", "ok": bool((o2 or "").strip()),
                   "detail": (o2 or e2).strip()[-200:]})

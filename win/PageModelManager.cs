@@ -159,7 +159,8 @@ internal static class PageModelManager
         {
             SetBusy(true);
             Show(output, busyText);
-            var (rc, o) = await Task.Run(() => Backend.RunPython("model_manager.py", args));
+            int timeoutMs = args.Contains("--install") ? 300000 : 120000;
+            var (rc, o) = await Task.Run(() => Backend.RunPython("model_manager.py", args, timeoutMs));
             _ = rc;
             string result = Friendly(o);
             await Refresh();

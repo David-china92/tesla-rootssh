@@ -65,14 +65,15 @@ internal static class PageMcu
         var output = OutBox(new Point(0, 194), 1044, 90, true); pa.Controls.Add(output);
 
         // ═══════════════ B. 库补丁组 ═══════════════
+        var groupList = LoadGroups();
         var gb = MakeGroup("B. 库补丁组（GUI / VAPI / Utils + 服务桩）", ref y); Add(gb);
-        var pb = new Panel { Location = new Point(8, 20), Width = 1060, Height = 60 + 7 * 74 + 150 };
+        var pb = new Panel { Location = new Point(8, 20), Width = 1060, Height = 80 + groupList.Count * 74 + 150 };
         gb.Controls.Add(pb);
-        // MakeGroup 默认 330 高只够 3 行（老 bug，5 组时也只显示 3 行）→ 按内容撑开
+        // MakeGroup 默认 330 高只够 3 行 → 按实际组数动态撑开
         gb.Height = 20 + pb.Height + 12;
         y += (gb.Height - 330);
 
-        var subB = Ui.Sub1("六组共用 /var/car-menu/libGUI.patch 等副本（偏移互不重叠），所以各自启用 / 回滚互不影响；"
+        var subB = Ui.Sub1("各库补丁组共用 /var/car-menu/libGUI.patch 等副本（偏移互不重叠），所以各自启用 / 回滚互不影响；"
                          + "每次下发都是绝对目标字节，下发前先核对原版字节，不符即中止。");
         subB.Location = new Point(0, 0); subB.MaximumSize = new Size(1040, 0); pb.Controls.Add(subB);
 
@@ -81,7 +82,7 @@ internal static class PageMcu
 
         var rows = new List<GroupRow>();
         int ry = 80;
-        foreach (var (id, title, desc) in GroupSeed())
+        foreach (var (id, title, desc) in groupList)
         {
             var row = new GroupRow { Id = id, Title = title, Desc = desc };
             row.Row = new Panel { Location = new Point(0, ry), Width = 1044, Height = 70 };
@@ -220,19 +221,20 @@ internal static class PageMcu
 
         static void Show(TextBox tb, string s) => tb.Text = s.Replace("\r\n", "\n").Replace("\n", "\r\n");
 
-        var bsA = new[] { bStatus, bApply, bRevert, bLocate, bWf, bWfRevert };
+        var bsA = new[] { bStatus, bApply, bRevert, bLocate, bLive, bLiveRevert, bWf, bWfRevert };
         var bsB = new[] { bCgStatus };
         var bsC = new[] { bSrRefresh, bSrApply, bSrRevert };
         var bsD = new[] { bEapRefresh, bEapApply, bEapRevert };
         var bsE = new[] { bRestoreStat, bRestore };
 
         // ── D. EAP
-        async Task RunEap(string arg, string busyText)
+        async Task<string> RunEap(string arg, string busyText, bool updateOutput = true, int timeoutMs = 120000)
         {
             SetBusy(bsD, eSpin, true);
-            Show(eapOut, busyText);
-            var (rc, o) = await Task.Run(() => Backend.RunPython("eap_mod.py", arg));
-            Show(eapOut, Friendly(o));
+            if (updateOutput) Show(eapOut, busyText);
+            var (rc, o) = await Task.Run(() => Backend.RunPython("eap_mod.py", arg, timeoutMs));
+            string text = rc != 0 && o.Length > 0 && !o.Contains("{") ? o : Friendly(o);
+            if (updateOutput) Show(eapOut, text);
             if (arg == "--status")
             {
                 var fl = Flags(o);
@@ -246,42 +248,44 @@ internal static class PageMcu
                 }
             }
             SetBusy(bsD, eSpin, false);
+            return text;
         }
 
         bEapRefresh.Click += async (s, e) => await RunEap("--status", "正在读取 EAP 状态…");
-        bEapApply.Click += async (s, e) => { await RunEap("--apply", "正在启用 EAP（写 sdv + 起 keepalive + 挂开机自启）…"); await RunEap("--status", "刷新状态…"); };
+        bEapApply.Click += async (s, e) =>
+        {
+            string res = await RunEap("--apply", "正在启用 EAP（写 sdv + 起 keepalive + 挂开机自启）…", true, 300000);
+            await RunEap("--status", "刷新状态…", false);
+            Show(eapOut, res);
+        };
         bEapRevert.Click += async (s, e) =>
         {
             if (MessageBox.Show("确认停用 EAP keepalive 并还原原始开关值？", "回滚确认",
                     MessageBoxButtons.OKCancel, MessageBoxIcon.Warning) != DialogResult.OK) return;
-            await RunEap("--revert", "正在停用并还原…");
-            await RunEap("--status", "刷新状态…");
+            string res = await RunEap("--revert", "正在停用并还原…", true, 300000);
+            await RunEap("--status", "刷新状态…", false);
+            Show(eapOut, res);
         };
 
         // ── E. 一键恢复
-        async Task RunRestore(string arg, string busyText)
+        async Task RunRestore(string arg, string busyText, int timeoutMs = 120000)
         {
             SetBusy(bsE, rSpin, true);
             Show(restoreOut, busyText);
-            var (rc, o) = await Task.Run(() => Backend.RunPython("restore.py", arg));
+            var (rc, o) = await Task.Run(() => Backend.RunPython("restore.py", arg, timeoutMs));
+            _ = rc;
             Show(restoreOut, arg == "--status" ? RestoreText(o) : Friendly(o));
             SetBusy(bsE, rSpin, false);
         }
 
-        bRestoreStat.Click += async (s, e) => await RunRestore("--status", "正在读取已安装记录…");
-        bRestore.Click += async (s, e) =>
-        {
-            await RunRestore("--restore", "正在按记录重放已装补丁（bind-mount / 库补丁 / SR / EAP）…");
-            await RunA("--status", "刷新状态…");
-        };
-
         // ── A
-        async Task RunA(string arg, string busyText)
+        async Task<string> RunA(string arg, string busyText, bool updateOutput = true, int timeoutMs = 120000)
         {
             SetBusy(bsA, spin, true);
-            Show(output, busyText);
-            var (rc, o) = await Task.Run(() => Backend.RunPython("mcu_mod.py", arg));
-            Show(output, rc != 0 && o.Length > 0 && !o.Contains("{") ? o : Friendly(o));
+            if (updateOutput) Show(output, busyText);
+            var (rc, o) = await Task.Run(() => Backend.RunPython("mcu_mod.py", arg, timeoutMs));
+            string text = rc != 0 && o.Length > 0 && !o.Contains("{") ? o : Friendly(o);
+            if (updateOutput) Show(output, text);
             if (arg == "--status")
             {
                 var flags = Flags(o);
@@ -307,46 +311,72 @@ internal static class PageMcu
                     {
                         liveInfo.Text = $"run 挂载:{(gated ? "是" : "否")}  摄像头开关:{(cam ? "是" : "否")}";
                         liveInfo.ForeColor = Color.FromArgb(230, 160, 60);
-                        Show(output, output.Text + "\r\n\r\n实时哨兵未就绪：" + (gated
-                            ? "hermes-livestream run 已挂载，但 GUI_mobileCameraAccessEnabled 没读到 true，重试点「实时哨兵」。"
-                            : "hermes-livestream run 还没去门控挂载 —— 点「实时哨兵」或「一键启用」（成功后会自动刷新状态）。"));
+                        if (updateOutput)
+                        {
+                            Show(output, output.Text + "\r\n\r\n实时哨兵未就绪：" + (gated
+                                ? "hermes-livestream run 已挂载，但 GUI_mobileCameraAccessEnabled 没读到 true，重试点「实时哨兵」。"
+                                : "hermes-livestream run 还没去门控挂载 —— 点「实时哨兵」或「一键启用」（成功后会自动刷新状态）。"));
+                        }
                     }
                 }
             }
             SetBusy(bsA, spin, false);
+            return text;
         }
 
         bStatus.Click += async (s, e) => await RunA("--status", "正在读取车机状态…");
-        bApply.Click += async (s, e) => { await RunA("--apply", "正在打补丁并重启 QtCarServer / qtcar，约 40 秒…"); await RunA("--status", "刷新状态…"); };
+        bApply.Click += async (s, e) =>
+        {
+            string res = await RunA("--apply", "正在打补丁并重启 QtCarServer / qtcar，约 40 秒…", true, 300000);
+            await RunA("--status", "刷新状态…", false);
+            Show(output, res);
+        };
         bRevert.Click += async (s, e) =>
         {
             if (MessageBox.Show("确认回滚哨兵回放？将还原 GUI 补丁、卸载 bind-mount、删除补丁与标志文件、恢复 xpin 并重启用原版。",
                     "回滚确认", MessageBoxButtons.OKCancel, MessageBoxIcon.Warning) != DialogResult.OK) return;
-            await RunA("--revert", "正在回滚…");
-            await RunA("--status", "刷新状态…");
+            string res = await RunA("--revert", "正在回滚…", true, 300000);
+            await RunA("--status", "刷新状态…", false);
+            Show(output, res);
         };
-        bLive.Click += async (s, e) => { await RunA("--live", "正在开启实时画面（hermes-livestream 去门控）…"); await RunA("--status", "刷新状态…"); };
-        bLiveRevert.Click += async (s, e) => { await RunA("--live-revert", "正在回滚实时画面…"); await RunA("--status", "刷新状态…"); };
-        bWf.Click += async (s, e) => { await RunA("--webcam-full", "正在按符号名放开三库能力函数并重启，约 30~60 秒…"); await RunA("--status", "刷新状态…"); };
+        bLive.Click += async (s, e) =>
+        {
+            string res = await RunA("--live", "正在开启实时画面（hermes-livestream 去门控）…", true, 300000);
+            await RunA("--status", "刷新状态…", false);
+            Show(output, res);
+        };
+        bLiveRevert.Click += async (s, e) =>
+        {
+            string res = await RunA("--live-revert", "正在回滚实时画面…", true, 300000);
+            await RunA("--status", "刷新状态…", false);
+            Show(output, res);
+        };
+        bWf.Click += async (s, e) =>
+        {
+            string res = await RunA("--webcam-full", "正在按符号名放开三库能力函数并重启，约 30~60 秒…", true, 300000);
+            await RunA("--status", "刷新状态…", false);
+            Show(output, res);
+        };
         bWfRevert.Click += async (s, e) =>
         {
             if (MessageBox.Show("确认回滚「能力全放开」？将卸载三库挂载、删副本、恢复 xpin 并重启原版。",
                     "回滚确认", MessageBoxButtons.OKCancel, MessageBoxIcon.Warning) != DialogResult.OK) return;
-            await RunA("--webcam-full-revert", "正在回滚全放开…");
-            await RunA("--status", "刷新状态…");
+            string res = await RunA("--webcam-full-revert", "正在回滚全放开…", true, 300000);
+            await RunA("--status", "刷新状态…", false);
+            Show(output, res);
         };
         bLocate.Click += async (s, e) =>
         {
             SetBusy(bsA, spin, true);
             locateBox.Visible = true;
             Show(locateBox, "正在从车机拉取 QtCarServer 并定位偏移…");
-            var (rc, o) = await Task.Run(() => Backend.RunPython("mcu_mod.py", "--locate"));
+            var (rc, o) = await Task.Run(() => Backend.RunPython("mcu_mod.py", "--locate", 300000));
             _ = rc;
             Show(locateBox, LocateText(o));
             SetBusy(bsA, spin, false);
         };
 
-        // ── B（组清单写死在 GroupSeed，状态/结果由 JSON 回填）
+        // ── B（组清单优先从 car_patch.py --list 加载，状态/结果由 JSON 回填）
         void ApplyRowState(string id, string state)
         {
             foreach (var r in rows)
@@ -360,19 +390,20 @@ internal static class PageMcu
             }
         }
 
-        async void RefreshCg()
+        async Task RefreshCg(bool updateOutput = true)
         {
             SetBusy(bsB, cgSpin, true);
-            Show(cgOut, "正在读取各组补丁状态…");
+            if (updateOutput) Show(cgOut, "正在读取各组补丁状态…");
             var (rc, o) = await Task.Run(() => Backend.RunPython("car_patch.py", "--status"));
-            Show(cgOut, Friendly(o));
+            _ = rc;
+            if (updateOutput) Show(cgOut, Friendly(o));
             var groups = GroupStates(o);
             if (groups != null)
                 foreach (var kv in groups) ApplyRowState(kv.Key, kv.Value);
             SetBusy(bsB, cgSpin, false);
         }
 
-        bCgStatus.Click += (s, e) => RefreshCg();
+        bCgStatus.Click += async (s, e) => await RefreshCg(true);
 
         foreach (var r in rows)
         {
@@ -381,10 +412,11 @@ internal static class PageMcu
             {
                 SetBusy(bsB, cgSpin, true);
                 Show(cgOut, "正在启用 " + row.Title + "（打补丁 + bind-mount + 重启服务）…");
-                var (rc, o) = await Task.Run(() => Backend.RunPython("car_patch.py", "--apply --id " + row.Id));
-                Show(cgOut, Friendly(o));
-                SetBusy(bsB, cgSpin, false);
-                RefreshCg();
+                var (rc, o) = await Task.Run(() => Backend.RunPython("car_patch.py", "--apply --id " + row.Id, 300000));
+                string res = rc != 0 && o.Length > 0 && !o.Contains("{") ? o : Friendly(o);
+                Show(cgOut, res);
+                await RefreshCg(false);
+                Show(cgOut, res);
             };
             row.Revert.Click += async (s, e) =>
             {
@@ -392,20 +424,22 @@ internal static class PageMcu
                         "回滚确认", MessageBoxButtons.OKCancel, MessageBoxIcon.Warning) != DialogResult.OK) return;
                 SetBusy(bsB, cgSpin, true);
                 Show(cgOut, "正在回滚 " + row.Title + "…");
-                var (rc, o) = await Task.Run(() => Backend.RunPython("car_patch.py", "--revert --id " + row.Id));
-                Show(cgOut, Friendly(o));
-                SetBusy(bsB, cgSpin, false);
-                RefreshCg();
+                var (rc, o) = await Task.Run(() => Backend.RunPython("car_patch.py", "--revert --id " + row.Id, 300000));
+                string res = rc != 0 && o.Length > 0 && !o.Contains("{") ? o : Friendly(o);
+                Show(cgOut, res);
+                await RefreshCg(false);
+                Show(cgOut, res);
             };
         }
 
         // ── C
-        async void RefreshSr()
+        async Task RefreshSr(bool updateOutput = true)
         {
             SetBusy(bsC, cSpin, true);
-            Show(srOut, "正在读取 SR 增强状态…");
+            if (updateOutput) Show(srOut, "正在读取 SR 增强状态…");
             var (rc, o) = await Task.Run(() => Backend.RunPython("sr_enhance.py", "--status"));
-            Show(srOut, Friendly(o));
+            _ = rc;
+            if (updateOutput) Show(srOut, Friendly(o));
             var flags = Flags(o);
             if (flags != null)
             {
@@ -418,17 +452,18 @@ internal static class PageMcu
             SetBusy(bsC, cSpin, false);
         }
 
-        bSrRefresh.Click += (s, e) => RefreshSr();
+        bSrRefresh.Click += async (s, e) => await RefreshSr(true);
         bSrApply.Click += async (s, e) =>
         {
             SetBusy(bsC, cSpin, true);
             Show(srOut, "正在车机上原地构建（读 ELF 头 + zip 条目，回传约几十 KB）…通常 20~40 秒");
             int side = sideBox.SelectedIndex;   // 0 关闭 / 1 → 2 / 2 → 3
             side = side == 0 ? 0 : side + 1;
-            var (rc, o) = await Task.Run(() => Backend.RunPython("sr_enhance.py", "--apply --side " + side));
-            Show(srOut, Friendly(o));
-            SetBusy(bsC, cSpin, false);
-            RefreshSr();
+            var (rc, o) = await Task.Run(() => Backend.RunPython("sr_enhance.py", "--apply --side " + side, 300000));
+            string res = rc != 0 && o.Length > 0 && !o.Contains("{") ? o : Friendly(o);
+            Show(srOut, res);
+            await RefreshSr(false);
+            Show(srOut, res);
         };
         bSrRevert.Click += async (s, e) =>
         {
@@ -436,16 +471,58 @@ internal static class PageMcu
                     "回滚确认", MessageBoxButtons.OKCancel, MessageBoxIcon.Warning) != DialogResult.OK) return;
             SetBusy(bsC, cSpin, true);
             Show(srOut, "正在回滚 SR 增强…");
-            var (rc, o) = await Task.Run(() => Backend.RunPython("sr_enhance.py", "--revert"));
-            Show(srOut, Friendly(o));
-            SetBusy(bsC, cSpin, false);
-            RefreshSr();
+            var (rc, o) = await Task.Run(() => Backend.RunPython("sr_enhance.py", "--revert", 300000));
+            string res = rc != 0 && o.Length > 0 && !o.Contains("{") ? o : Friendly(o);
+            Show(srOut, res);
+            await RefreshSr(false);
+            Show(srOut, res);
+        };
+
+        bRestoreStat.Click += async (s, e) => await RunRestore("--status", "正在读取已安装记录…");
+        bRestore.Click += async (s, e) =>
+        {
+            await RunRestore("--restore", "正在按记录重放已装补丁（bind-mount / 库补丁 / SR / EAP）…", 300000);
+            await RunA("--status", "刷新状态…");
+            await RefreshCg(true);
+            await RefreshSr(true);
+            await RunEap("--status", "刷新状态…");
         };
 
         return root;
     }
 
-    /// 组清单（与 mac 的 car_patch.py --list 一致）
+    private static List<(string id, string title, string desc)> LoadGroups()
+    {
+        try
+        {
+            var (rc, o) = Backend.RunPython("car_patch.py", "--list", 10000);
+            if (rc == 0 && !string.IsNullOrWhiteSpace(o))
+            {
+                int i = o.IndexOf('{');
+                if (i >= 0)
+                {
+                    using var doc = JsonDocument.Parse(o.Substring(i));
+                    if (doc.RootElement.TryGetProperty("groups", out var gs)
+                        && gs.ValueKind == JsonValueKind.Array)
+                    {
+                        var list = new List<(string, string, string)>();
+                        foreach (var g in gs.EnumerateArray())
+                        {
+                            string id = g.TryGetProperty("id", out var v1) ? v1.GetString() ?? "" : "";
+                            string title = g.TryGetProperty("title", out var v2) ? v2.GetString() ?? "" : "";
+                            string desc = g.TryGetProperty("desc", out var v3) ? v3.GetString() ?? "" : "";
+                            if (id != "") list.Add((id, title, desc));
+                        }
+                        if (list.Count > 0) return list;
+                    }
+                }
+            }
+        }
+        catch { }
+        return new List<(string, string, string)>(GroupSeed());
+    }
+
+    /// 组清单回退（与 car_patch.py --list 一致）
     private static IEnumerable<(string id, string title, string desc)> GroupSeed()
     {
         yield return ("vent", "副驾出风关闭 / 车辆欢迎动画",
@@ -460,6 +537,10 @@ internal static class PageMcu
             "readDasSmartSummonMessage 把 Travel/Proximity 限值固定 1000.0f；配置变化触发器恒真，改配置不再重启 QtCar 进程。");
         yield return ("fsd", "FSD 控制权 / FSD 全能力放开",
             "VehicleUtils / DasUtils 共 12 个 FSD 相关判定恒 true（GUI + VAPI 各 12 处，共 24 处）：FSD 控制权、批准区域、FSD 应用、允许 FSD 控制、允许自动启用 FSD、驻车启动 FSD、FSD 面板启动、驻车启动偏好、FSD 目的地行为、DAS 驻车启动、DAS 全自动驾驶、DAS 全自动驾驶启用。");
+        yield return ("extras", "本车额外可用功能（符号定位）",
+            "按本车 fsd-cn 库符号表重定位：副驾出风关闭 / 牵引力控制滑块 / 智能换挡 / TLSSC 红绿灯 5 项 / 屏蔽 OTA 更新门控。");
+        yield return ("media", "剧场核心 + OTA 图标隐藏（符号定位）",
+            "按本车 fsd-cn 库符号表定位：剧场可点 / 全挡位播放 / 挡内全屏 3 个判定恒 true；软件更新状态栏/图标更新 3 个 UI 方法置空。");
         yield return ("noelon", "禁用后台服务 / 封堵远程执行面",
             "把 17 个后台 / 日志 / 直播服务的 run 换成 sleep 桩，并改写 odin 三个网络脚本的参数名，让远程执行链失效。");
     }

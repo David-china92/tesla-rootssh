@@ -494,16 +494,18 @@ extension Backend {
         defer { mcuBusy = false }
         let (rc, o) = await pyScript("mcu_mod.py", ["--apply"])
         _ = rc
-        mcuMsg = Backend.mcuFriendly(o)
+        let result = Backend.mcuFriendly(o)
         await mcuRefresh()
+        mcuMsg = result
     }
 
     func mcuRevert() async {
         mcuBusy = true; mcuMsg = "正在回滚…"
         defer { mcuBusy = false }
         let (_, o) = await pyScript("mcu_mod.py", ["--revert"])
-        mcuMsg = Backend.mcuFriendly(o)
+        let result = Backend.mcuFriendly(o)
         await mcuRefresh()
+        mcuMsg = result
     }
 
     /// 实时画面（Live Camera）：hermes-livestream 去 factory 门控 + 摄像头 DataValue。
@@ -511,16 +513,18 @@ extension Backend {
         mcuBusy = true; mcuMsg = "正在开启实时画面（hermes-livestream 去厂测门控）…"
         defer { mcuBusy = false }
         let (_, o) = await pyScript("mcu_mod.py", ["--live"])
-        mcuMsg = Backend.mcuFriendly(o)
+        let result = Backend.mcuFriendly(o)
         await mcuRefresh()
+        mcuMsg = result
     }
 
     func mcuLiveRevert() async {
         mcuBusy = true; mcuMsg = "正在回滚实时画面…"
         defer { mcuBusy = false }
         let (_, o) = await pyScript("mcu_mod.py", ["--live-revert"])
-        mcuMsg = Backend.mcuFriendly(o)
+        let result = Backend.mcuFriendly(o)
         await mcuRefresh()
+        mcuMsg = result
     }
 
     /// 摄像头能力全放开（三库按符号名打 10 个 VehicleUtils 能力函数）。
@@ -528,16 +532,18 @@ extension Backend {
         mcuBusy = true; mcuMsg = "正在按符号名放开三库能力函数并重启，约 30~60 秒…"
         defer { mcuBusy = false }
         let (_, o) = await pyScript("mcu_mod.py", ["--webcam-full"])
-        mcuMsg = Backend.mcuFriendly(o)
+        let result = Backend.mcuFriendly(o)
         await mcuRefresh()
+        mcuMsg = result
     }
 
     func mcuWebcamFullRevert() async {
         mcuBusy = true; mcuMsg = "正在回滚摄像头全放开…"
         defer { mcuBusy = false }
         let (_, o) = await pyScript("mcu_mod.py", ["--webcam-full-revert"])
-        mcuMsg = Backend.mcuFriendly(o)
+        let result = Backend.mcuFriendly(o)
         await mcuRefresh()
+        mcuMsg = result
     }
 
     // MARK: EAP（eap_mod.py）
@@ -556,16 +562,18 @@ extension Backend {
         eapBusy = true; eapMsg = "正在启用 EAP（写 sdv + 起 keepalive + 挂开机自启）…"
         defer { eapBusy = false }
         let (_, o) = await pyScript("eap_mod.py", ["--apply"])
-        eapMsg = Backend.mcuFriendly(o)
+        let result = Backend.mcuFriendly(o)
         await eapRefresh()
+        eapMsg = result
     }
 
     func eapRevert() async {
         eapBusy = true; eapMsg = "正在停用 EAP keepalive 并还原…"
         defer { eapBusy = false }
         let (_, o) = await pyScript("eap_mod.py", ["--revert"])
-        eapMsg = Backend.mcuFriendly(o)
+        let result = Backend.mcuFriendly(o)
         await eapRefresh()
+        eapMsg = result
     }
 
     // MARK: 一键恢复（restore.py）
@@ -581,7 +589,9 @@ extension Backend {
         let (_, o) = await pyScript("restore.py", ["--restore"])
         restoreMsg = Backend.mcuFriendly(o)
         await mcuRefresh()
+        await cgRefresh()
         await srRefresh()
+        await eapRefresh()
     }
 
     /// 拉车机上的 QtCarServer 到本机并重新定位补丁偏移（换固件后用）。
@@ -642,16 +652,18 @@ extension Backend {
         cgBusy = true; cgMsg = "正在启用 \(id)（打补丁 + bind-mount + 重启服务）…"
         defer { cgBusy = false }
         let (_, o) = await pyScript("car_patch.py", ["--apply", "--id", id])
-        cgMsg = Backend.cgFriendly(o)
+        let result = Backend.cgFriendly(o)
         await cgRefresh()
+        cgMsg = result
     }
 
     func cgRevert(_ id: String) async {
         cgBusy = true; cgMsg = "正在回滚 \(id)…"
         defer { cgBusy = false }
         let (_, o) = await pyScript("car_patch.py", ["--revert", "--id", id])
-        cgMsg = Backend.cgFriendly(o)
+        let result = Backend.cgFriendly(o)
         await cgRefresh()
+        cgMsg = result
     }
 
     /// car_patch.py 的结果文本：msg + steps + checks + missing（与 mcuFriendly 同构）。
@@ -687,16 +699,18 @@ extension Backend {
         srMsg = "正在车机上原地构建（读 ELF 头 + zip 条目，回传约几十 KB）…通常 20~40 秒"
         defer { srBusy = false }
         let (_, o) = await pyScript("sr_enhance.py", ["--apply", "--side", String(srSide)])
-        srMsg = Backend.mcuFriendly(o)
+        let result = Backend.mcuFriendly(o)
         await srRefresh()
+        srMsg = result
     }
 
     func srRevert() async {
         srBusy = true; srMsg = "正在回滚 SR 增强…"
         defer { srBusy = false }
         let (_, o) = await pyScript("sr_enhance.py", ["--revert"])
-        srMsg = Backend.mcuFriendly(o)
+        let result = Backend.mcuFriendly(o)
         await srRefresh()
+        srMsg = result
     }
 }
 

@@ -1,5 +1,5 @@
 # -*- coding: utf-8 -*-
-import os, time
+import os, time, threading
 from datetime import datetime
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
@@ -12,9 +12,15 @@ RESD.mkdir(parents=True, exist_ok=True)
 if not JOB.exists():
     JOB.write_text('', encoding='utf-8')
 
+_LOG_LOCK = threading.Lock()
+
 def log(msg):
-    with LOG.open('a', encoding='utf-8') as f:
-        f.write(f"{datetime.now().strftime('%H:%M:%S')} {msg}\n")
+    try:
+        with _LOG_LOCK:
+            with LOG.open('a', encoding='utf-8') as f:
+                f.write(f"{datetime.now().strftime('%H:%M:%S')} {msg}\n")
+    except Exception:
+        pass
 
 class H(BaseHTTPRequestHandler):
     protocol_version = 'HTTP/1.1'
