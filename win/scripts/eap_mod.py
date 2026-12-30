@@ -74,6 +74,8 @@ trim() {
 
 record_orig() {
   [ -s "$ORIG" ] && return 0
+  # 先写临时文件；只有真的读到内容才落盘（ldvs 读空时不能留下 0 字节的 original.properties，
+  # 否则 revert 无法还原原值；每 5 秒的 keepalive 也会一直白写）
   TMP="/tmp/eap.orig.$$"
   : > "$TMP"
   "$LDVS" 2>/dev/null | grep -E '^(VAPI_autopilot|FEATURE_[A-Za-z0-9_]+|GUI_actuallySmartSummonAvailable|GUI_useAutopark2),' \\
@@ -82,7 +84,7 @@ record_orig() {
     mv -f "$TMP" "$ORIG"
     log "recorded original -> $ORIG"
   else
-    rm -f "$TMP"
+    rm -f "$TMP" "$ORIG"
     log "record_orig skipped: ldvs returned empty"
   fi
 }
@@ -210,7 +212,11 @@ def status():
 
 
 def _install_autostart_hook():
-    """在 /home/tesla/fixip.sh 最后一行 exit 0 之前插入 EAP keepalive 启动块（若无末行 exit 0 则追加，幂等）。"""
+    """在 /home/tesla/fixip.sh 最后一行 exit 0 之前插入 EAP keepalive 启动块（若无末行 exit 0 则追加，幂等）。
+
+    注意：fixip.sh 末行是 `exit 0` —— 直接 `>>` 追加会落在 exit 0 之后永远执行不到，
+    必须插在最后一个 `exit 0` 之前（用 awk 一行插入；块内容经 base64 传输避免转义坑）。
+    """
     block = (
         "%s\n"
         "# 不含 disabled 就拉起 eap-keepalive（无 EAP 模块 → sdv 开关法）\n"
@@ -220,7 +226,8 @@ def _install_autostart_hook():
         "    setsid /bin/sh %s >>%s 2>&1 </dev/null &\n"
         "  fi\n"
         "fi\n"
-        "%s\n" % (HOOK_BEGIN, EAP_DIR, EAP_SH, EAP_PID, EAP_SH, EAP_LOG, HOOK_END)
+        "%s"
+        % (HOOK_BEGIN, EAP_DIR, EAP_SH, EAP_PID, EAP_SH, EAP_LOG, HOOK_END)
     )
     awk_prog = (
         "{ lines[NR]=$0; if ($0 ~ /^[[:space:]]*exit[[:space:]]+0[[:space:]]*$/) le=NR } "

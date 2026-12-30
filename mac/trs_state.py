@@ -6,7 +6,7 @@
 所以状态文件放 /home/tesla/.trs_state.json，重启后还能读回来照单重放。
 
 结构：
-  {"mcu": 1, "webcam_full": 1, "live": 1,
+  {"mcu": 1, "webcam_full": 1, "live": 1, "noflash": 1,
    "groups": ["vent","fsd"], "noelon": 0, "sr": 2, "eap": 1}
 """
 import os
@@ -79,5 +79,6 @@ def summary():
     return {
         "mcu": bool(d.get("mcu")), "webcam_full": bool(d.get("webcam_full")),
         "live": bool(d.get("live")), "eap": bool(d.get("eap")),
+        "noflash": bool(d.get("noflash")),
         "groups": d.get("groups") or [], "sr": int(d.get("sr") or 0),
     }

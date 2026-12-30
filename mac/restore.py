@@ -5,9 +5,10 @@
 读 /home/tesla/.trs_state.json（/home 重启保留），把记录里启用过的模块按序重放：
   1) A 区 哨兵回放（mcu 或 live）
   2) 摄像头能力全放开（webcam_full）
-  3) B 区 库补丁组（groups 里的每个 id，noelon 只做一次）
-  4) C 区 SR 增强（sr 门限值）
-  5) EAP 无模块（eap）
+  3) 不闪灯（noflash；A 区 apply 已在共享副本上补回，只有单开它时才单跑）
+  4) B 区 库补丁组（groups 里的每个 id，noelon 只做一次）
+  5) C 区 SR 增强（sr 门限值）
+  6) EAP 无模块（eap）
 """
 import os
 import sys
@@ -53,11 +54,16 @@ def restore():
 
     plan = []
     if has_mcu:
+        # mcu_mod.apply() 第 9 步已经调 apply_live()，live 不用再单独跑一遍
         plan.append(("A区 哨兵回放", lambda: mcu_mod.apply()))
     elif has_live:
         plan.append(("A区 实时哨兵", lambda: _live()))
     if st.get("webcam_full"):
         plan.append(("摄像头能力全放开", lambda: mcu_mod.apply_webcam_full()))
+    if st.get("noflash") and not has_mcu:
+        # A 区 apply() 共享副本被重置时会自己补回不闪灯字节（第 4b 步），所以 mcu 在就不用单跑；
+        # 单开「能力全放开」/ 只单开不闪灯时，共享副本是新建的，得单独打一次。
+        plan.append(("不闪灯", lambda: mcu_mod.apply_noflash()))
     for gid in groups:
         if gid == "noelon":
             plan.append(("B区 禁用后台服务", lambda: car_patch.apply_noelon()))

@@ -16,7 +16,7 @@ _LOG_LOCK = threading.Lock()
 
 def log(msg):
     try:
-        with _LOG_LOCK:
+        with _LOG_LOCK:  # ThreadingHTTPServer：多线程并发写同一文件，必须串行
             with LOG.open('a', encoding='utf-8') as f:
                 f.write(f"{datetime.now().strftime('%H:%M:%S')} {msg}\n")
     except Exception:
@@ -45,9 +45,16 @@ class H(BaseHTTPRequestHandler):
                 self._send(200, b)
                 log(f'  -> /a.sh {len(b)}B to {ip}')
             elif path.startswith('/fixip.sh'):
-                b = (ROOT / 'fixip.sh').read_bytes()
-                self._send(200, b)
-                log(f'  -> /fixip.sh {len(b)}B to {ip}  (车机已拉到触发脚本)')
+                fp = ROOT / 'fixip.sh'
+                if not fp.exists():
+                    msg = (f'fixip.sh 不存在：{fp}。先在界面点「一键制作 U 盘并启动 SSH」/「只启动 SSH 通道」'
+                           f'（会用选定网卡 IP 生成 fixip.sh），或手动跑 make_fixip.py')
+                    log('  -> 404 /fixip.sh ' + msg)
+                    self._send(404, msg.encode('utf-8'))
+                else:
+                    b = fp.read_bytes()
+                    self._send(200, b)
+                    log(f'  -> /fixip.sh {len(b)}B to {ip}  (车机已拉到触发脚本)')
             elif path.startswith('/ping') or path.startswith('/health'):
                 self._send(200, b'ok')
             else:

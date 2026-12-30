@@ -33,8 +33,11 @@ internal static class PageMcu
 
         // ═══════════════ A. 哨兵回放 ═══════════════
         var ga = MakeGroup("A. 行车记录仪远程回放（QtCarServer）", ref y); Add(ga);
-        var pa = new Panel { Location = new Point(8, 20), Width = 1060, Height = 300 };
+        var pa = new Panel { Location = new Point(8, 20), Width = 1060, Height = 330 };
         ga.Controls.Add(pa);
+        // 多了一行「不闪灯」按钮 → 按内容撑开（MakeGroup 固定 330 高会截掉输出框）
+        ga.Height = 20 + pa.Height + 12;
+        y += (ga.Height - 330);
 
         var subA = Ui.Sub1("原理：QtCarServer 与 libQtCarGUI 里各有一份 hasMobileDashcamViewer / "
                          + "mobileDashcamViewerEnabled，硬编码「CN → false」；patch 七处字节并绕过 xpin。"
@@ -48,7 +51,8 @@ internal static class PageMcu
         var chipFlag = Chip("标志文件", 350, 26); pa.Controls.Add(chipFlag);
         var chipGui = Chip("GUI 守卫", 450, 26); pa.Controls.Add(chipGui);
         var chipLive = Chip("实时哨兵", 540, 26); pa.Controls.Add(chipLive);
-        var chipWf = Chip("能力全放开", 700, 26); pa.Controls.Add(chipWf);
+        var chipNf = Chip("不闪灯", 630, 26); pa.Controls.Add(chipNf);
+        var chipWf = Chip("能力全放开", 710, 26); pa.Controls.Add(chipWf);
         var liveInfo = Ui.Sub1(""); liveInfo.Location = new Point(820, 30); pa.Controls.Add(liveInfo);
         var bLive = Ui.Btn("实时哨兵", 90); bLive.Location = new Point(500, 66); pa.Controls.Add(bLive);
         var bLiveRevert = Ui.Btn("回滚实时", 90); bLiveRevert.Location = new Point(596, 66); pa.Controls.Add(bLiveRevert);
@@ -59,10 +63,17 @@ internal static class PageMcu
         var bApply = Ui.Primary("一键启用", 100); bApply.Location = new Point(108, 66); pa.Controls.Add(bApply);
         var bRevert = Ui.Btn("回滚", 80); bRevert.Location = new Point(216, 66); pa.Controls.Add(bRevert);
         var bLocate = Ui.Btn("定位偏移（换固件后用）", 190); bLocate.Location = new Point(304, 66); pa.Controls.Add(bLocate);
-        var spin = Spin(916, 74); pa.Controls.Add(spin);
 
-        var locateBox = OutBox(new Point(0, 108), 1044, 78, false); pa.Controls.Add(locateBox);
-        var output = OutBox(new Point(0, 194), 1044, 90, true); pa.Controls.Add(output);
+        // 第二行：不闪灯（headlightTimerTick 入口短路，跟 A 区 / 能力全放开共用 QtCarServer 副本）
+        var bNf = Ui.Btn("不闪灯", 90); bNf.Location = new Point(0, 100); pa.Controls.Add(bNf);
+        var bNfRevert = Ui.Btn("回滚不闪灯", 100); bNfRevert.Location = new Point(96, 100); pa.Controls.Add(bNfRevert);
+        var nfHint = Ui.Sub1("headlightTimerTick 入口 3 字节换 31 c0 c3（xor eax,eax; ret，按符号名定位）——"
+                           + "只关开摄像头那一下的闪灯；接近灯 / 回家照明 / 远光 / 转向灯原厂不动。");
+        nfHint.Location = new Point(300, 106); nfHint.MaximumSize = new Size(740, 0); pa.Controls.Add(nfHint);
+        var spin = Spin(202, 108); pa.Controls.Add(spin);
+
+        var locateBox = OutBox(new Point(0, 138), 1044, 78, false); pa.Controls.Add(locateBox);
+        var output = OutBox(new Point(0, 224), 1044, 90, true); pa.Controls.Add(output);
 
         // ═══════════════ B. 库补丁组 ═══════════════
         var groupList = LoadGroups();
@@ -221,7 +232,7 @@ internal static class PageMcu
 
         static void Show(TextBox tb, string s) => tb.Text = s.Replace("\r\n", "\n").Replace("\n", "\r\n");
 
-        var bsA = new[] { bStatus, bApply, bRevert, bLocate, bLive, bLiveRevert, bWf, bWfRevert };
+        var bsA = new[] { bStatus, bApply, bRevert, bLocate, bLive, bLiveRevert, bWf, bWfRevert, bNf, bNfRevert };
         var bsB = new[] { bCgStatus };
         var bsC = new[] { bSrRefresh, bSrApply, bSrRevert };
         var bsD = new[] { bEapRefresh, bEapApply, bEapRevert };
@@ -297,6 +308,7 @@ internal static class PageMcu
                     ChipSet(chipFlag, "标志文件", flags.GetValueOrDefault("flag_file"));
                     ChipSet(chipGui, "GUI 守卫", flags.GetValueOrDefault("gui_guarded"));
                     ChipSet(chipLive, "实时哨兵", flags.GetValueOrDefault("live_ready"));
+                    ChipSet(chipNf, "不闪灯", flags.GetValueOrDefault("noflash_ready"));
                     ChipSet(chipWf, "能力全放开", flags.GetValueOrDefault("webcam_full_ready"));
 
                     // 实时哨兵未就绪时，直接标出是哪一半没满足（run 未去门控挂载 / 摄像头开关没打开）
@@ -362,6 +374,20 @@ internal static class PageMcu
             if (MessageBox.Show("确认回滚「能力全放开」？将卸载三库挂载、删副本、恢复 xpin 并重启原版。",
                     "回滚确认", MessageBoxButtons.OKCancel, MessageBoxIcon.Warning) != DialogResult.OK) return;
             string res = await RunA("--webcam-full-revert", "正在回滚全放开…", true, 300000);
+            await RunA("--status", "刷新状态…", false);
+            Show(output, res);
+        };
+        bNf.Click += async (s, e) =>
+        {
+            string res = await RunA("--noflash", "正在短路 headlightTimerTick 入口并重启 QtCarServer…", true, 300000);
+            await RunA("--status", "刷新状态…", false);
+            Show(output, res);
+        };
+        bNfRevert.Click += async (s, e) =>
+        {
+            if (MessageBox.Show("确认回滚「不闪灯」？将把 headlightTimerTick 入口还原成原厂字节（A 区 / 能力全放开 还在用时保留副本）。",
+                    "回滚确认", MessageBoxButtons.OKCancel, MessageBoxIcon.Warning) != DialogResult.OK) return;
+            string res = await RunA("--noflash-revert", "正在回滚不闪灯…", true, 300000);
             await RunA("--status", "刷新状态…", false);
             Show(output, res);
         };
@@ -708,8 +734,10 @@ internal static class PageMcu
             bool wf = st.TryGetProperty("webcam_full", out var v2) && v2.ValueKind == JsonValueKind.True;
             bool live = st.TryGetProperty("live", out var v3) && v3.ValueKind == JsonValueKind.True;
             bool eap = st.TryGetProperty("eap", out var v4) && v4.ValueKind == JsonValueKind.True;
+            bool nf = st.TryGetProperty("noflash", out var v5) && v5.ValueKind == JsonValueKind.True;
             sb.Append("哨兵回放：").Append(mcu ? "已记录" : "—");
             sb.Append("   能力全放开：").Append(wf ? "已记录" : "—");
+            sb.Append("   不闪灯：").Append(nf ? "已记录" : "—");
             sb.Append("   实时哨兵：").Append(live ? "已记录" : "—");
             sb.Append("   EAP：").Append(eap ? "已记录" : "—").AppendLine();
             if (st.TryGetProperty("groups", out var g) && g.ValueKind == JsonValueKind.Array)

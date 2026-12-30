@@ -546,6 +546,23 @@ extension Backend {
         mcuMsg = result
     }
 
+    /// 开摄像头不闪灯：headlightTimerTick 入口短路（31 c0 c3），只关「开摄像头那一下」的闪灯。
+    func mcuNoflash() async {
+        mcuBusy = true; mcuMsg = "正在关掉开摄像头时的闪灯（短路 headlightTimerTick 入口）…"
+        defer { mcuBusy = false }
+        let (_, o) = await pyScript("mcu_mod.py", ["--noflash"])
+        mcuMsg = Backend.mcuFriendly(o)
+        await mcuRefresh()
+    }
+
+    func mcuNoflashRevert() async {
+        mcuBusy = true; mcuMsg = "正在回滚不闪灯…"
+        defer { mcuBusy = false }
+        let (_, o) = await pyScript("mcu_mod.py", ["--noflash-revert"])
+        mcuMsg = Backend.mcuFriendly(o)
+        await mcuRefresh()
+    }
+
     // MARK: EAP（eap_mod.py）
     func eapRefresh() async {
         eapBusy = true; defer { eapBusy = false }
@@ -1087,6 +1104,30 @@ struct ConfigView: View {
     }
 }
 
+// onKeyPress 是 macOS 14+ API；低系统（13）上退化为无上下键历史但不影响输入
+struct CmdHistoryKeys: ViewModifier {
+    @Binding var input: String
+    @Binding var hi: Int
+    let history: [String]
+
+    @ViewBuilder
+    func body(content: Content) -> some View {
+        if #available(macOS 14.0, *) {
+            content
+                .onKeyPress(.upArrow) {
+                    if hi < history.count { hi += 1; input = history[hi - 1] }
+                    return .handled
+                }
+                .onKeyPress(.downArrow) {
+                    if hi > 1 { hi -= 1; input = history[hi - 1] } else { hi = 0; input = "" }
+                    return .handled
+                }
+        } else {
+            content
+        }
+    }
+}
+
 // MARK: - ③ 自定义命令
 struct CmdView: View {
     @ObservedObject var backend: Backend
@@ -1111,14 +1152,7 @@ struct CmdView: View {
                 TextField("输入车机命令，如：cat /proc/version", text: $input)
                     .textFieldStyle(.roundedBorder)
                     .onSubmit { send() }
-                    .onKeyPress(.upArrow) {
-                        if hi < backend.cmdHistory.count { hi += 1; input = backend.cmdHistory[hi - 1] }
-                        return .handled
-                    }
-                    .onKeyPress(.downArrow) {
-                        if hi > 1 { hi -= 1; input = backend.cmdHistory[hi - 1] } else { hi = 0; input = "" }
-                        return .handled
-                    }
+                    .modifier(CmdHistoryKeys(input: $input, hi: $hi, history: backend.cmdHistory))
                 Button { send() } label: { Label("发送 (Enter)", systemImage: "paperplane.fill") }
                     .buttonStyle(.borderedProminent)
                     .disabled(input.isEmpty || !backend.tunnelUp)
@@ -1396,6 +1430,9 @@ struct MCUView: View {
                              + "把标志文件删掉（标志文件过一会儿变灰 → App 看不了远程视频）。"
                              + "实时哨兵另去 hermes-livestream 的 is-factory-gated 门控，"
                              + "并把 hasWebcamFeature 置真、GUI_mobileCameraAccessEnabled 置 true。"
+                             + "「不闪灯」：WebcamCommandHandler::headlightTimerTick 入口 3 字节换成 "
+                             + "xor eax,eax; ret（按符号名定位，跟本区共用 QtCarServer 副本）——"
+                             + "只关开摄像头那一下的闪灯，接近灯 / 回家照明 / 远光 / 转向灯原厂不动。"
                              + "（参考 981773252/tesla-cn-live-camera-mod）")
                             .font(.caption).foregroundStyle(.secondary)
 
@@ -1407,6 +1444,7 @@ struct MCUView: View {
                             chip(flags["gui_guarded"] as? Bool ?? false, "GUI 守卫")
                             chip(flags["live_ready"] as? Bool ?? false, "实时哨兵")
                             chip(flags["webcam_full_ready"] as? Bool ?? false, "能力全放开")
+                            chip(flags["noflash_ready"] as? Bool ?? false, "不闪灯")
                             Spacer()
                             Button { Task { await backend.mcuRefresh() } } label: {
                                 Label("读取现状", systemImage: "arrow.clockwise")
@@ -1444,6 +1482,21 @@ struct MCUView: View {
                             }.disabled(backend.mcuBusy || !backend.tunnelUp)
 
                             if backend.mcuBusy { ProgressView().controlSize(.small) }
+                            Spacer()
+                        }
+
+                        HStack(spacing: 10) {
+                            Button { Task { await backend.mcuNoflash() } } label: {
+                                Label("不闪灯", systemImage: "light.beacon.max")
+                            }.disabled(backend.mcuBusy || !backend.tunnelUp)
+
+                            Button { Task { await backend.mcuNoflashRevert() } } label: {
+                                Label("回滚不闪灯", systemImage: "light.beacon.max.fill")
+                            }.disabled(backend.mcuBusy || !backend.tunnelUp)
+
+                            Text("headlightTimerTick 入口 3 字节换 31 c0 c3（xor eax,eax; ret，按符号名定位）——"
+                                 + "只关开摄像头那一下的闪灯；接近灯 / 回家照明 / 远光 / 转向灯原厂不动。")
+                                .font(.caption2).foregroundStyle(.secondary)
                             Spacer()
                         }
 

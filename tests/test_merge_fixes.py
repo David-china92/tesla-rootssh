@@ -36,8 +36,8 @@ class TestB1B2WebcamFull(unittest.TestCase):
 
         def fake_ssh_ok(cmd, timeout=90):
             cmds.append(cmd)
-            if "SKIP_NO_XPIN" in cmd:
-                return True, "SKIP_NO_XPIN\n", ""
+            if "echo __NO_XPIN__" in cmd:
+                return True, "__NO_XPIN__\n", ""
             if cmd.startswith("test -f "):
                 return True, "ok\n", ""
             if "awk -v t=" in cmd and "{print 1}" in cmd:
@@ -74,8 +74,8 @@ class TestB1B2WebcamFull(unittest.TestCase):
             res = mcu_mod.apply_webcam_full(do_restart=True)
 
         self.assertTrue(res["ok"], res)
-        # B1: xpin tolerant
-        self.assertTrue(any("SKIP_NO_XPIN" in c for c in cmds))
+        # B1: xpin tolerant（上游 xpin_off()：模块不存在时返回 __NO_XPIN__ 视为成功）
+        self.assertTrue(any("else echo __NO_XPIN__" in c for c in cmds))
         # B1: absolute path /usr/local/bin/sdv with &&
         sdv_cmds = [c for c in cmds if "FEATURE_CamViewerServiceEnabled" in c]
         self.assertEqual(len(sdv_cmds), 1)
@@ -98,7 +98,7 @@ class TestB1B2WebcamFull(unittest.TestCase):
 
     def test_apply_webcam_full_sdv_failure_reported(self):
         def fake_ssh_ok(cmd, timeout=90):
-            if "SKIP_NO_XPIN" in cmd:
+            if "echo __NO_XPIN__" in cmd:
                 return True, "0\n", ""
             if cmd.startswith("test -f "):
                 return False, "", "rc=1"
@@ -133,6 +133,7 @@ class TestB3RevertMounts(unittest.TestCase):
 
         with mock.patch.object(mcu_mod, "tunnel_up", return_value=True), \
                 mock.patch.object(mcu_mod, "_cv_patches_in_use", return_value=False), \
+                mock.patch.object(mcu_mod, "_lib_in_use_by_groups", return_value=False), \
                 mock.patch.object(mcu_mod, "_is_mounted", return_value=True), \
                 mock.patch.object(mcu_mod, "_umount_all", return_value=(True, "left=0")), \
                 mock.patch.object(mcu_mod, "ssh_ok", side_effect=fake_ssh_ok), \
@@ -150,6 +151,7 @@ class TestB3RevertMounts(unittest.TestCase):
 
         with mock.patch.object(mcu_mod, "tunnel_up", return_value=True), \
                 mock.patch.object(mcu_mod, "_cv_patches_in_use", return_value=True), \
+                mock.patch.object(mcu_mod, "_lib_in_use_by_groups", return_value=True), \
                 mock.patch.object(mcu_mod, "_umount_all") as mock_umount, \
                 mock.patch.object(mcu_mod, "ssh_ok", side_effect=lambda c, timeout=90: (cmds.append(c) or (True, "ok", ""))), \
                 mock.patch.object(mcu_mod, "revert", return_value={"ok": True, "steps": []}), \
@@ -167,7 +169,7 @@ class TestB3RevertMounts(unittest.TestCase):
         with mock.patch.object(car_patch, "_probe", side_effect=[(fake_d, ""), ({"bt": {}}, "")]), \
                 mock.patch.object(car_patch, "ssh_ok", return_value=(True, "ok", "")), \
                 mock.patch.object(car_patch.mcu_mod, "gui_guard_active", return_value=False), \
-                mock.patch.object(car_patch, "_webcam_full_active", return_value=True), \
+                mock.patch.object(car_patch.mcu_mod, "webcam_full_active", return_value=True), \
                 mock.patch.object(car_patch.mcu_mod, "_umount_all") as mock_umount, \
                 mock.patch.object(car_patch, "_note_group"):
             res = car_patch.revert_lib(gid)
@@ -328,31 +330,105 @@ class TestM2M3M6Fixes(unittest.TestCase):
         self.assertTrue(res.get("warnings"))
         self.assertIn("冲突提示", res["msg"])
 
-    def test_sym_off_uses_tail_head_not_dd(self):
-        cmds = []
-
-        def fake_ssh_ok(cmd, timeout=90):
-            cmds.append(cmd)
-            return True, "0\n", ""
-
-        lay = {
+    def _sym_lay(self):
+        return {
             "segs": [(0x1000, 0x0, 0x2000)],
             "secs": {
                 ".dynstr": {"off": 100, "size": 200},
                 ".dynsym": {"off": 400, "size": 48},
             },
         }
+
+    def test_sym_off_pulls_dynsym_base64_once_and_indexes_locally(self):
+        import base64
         import struct
+        mcu_mod._DYN_CACHE.clear()
         rec = struct.pack("<IBBHQQ", 5, 0, 0, 1, 0x1020, 16)
+        blob = rec + b"\x00" * 24
+        cmds = []
+
+        def fake_ssh_ok(cmd, timeout=90):
+            cmds.append(cmd)
+            if "base64" in cmd:
+                return True, base64.b64encode(blob).decode(), ""
+            return True, "0\n", ""
+
         with mock.patch.object(mcu_mod, "_sym_stname", return_value=(5, None)), \
                 mock.patch.object(mcu_mod, "ssh_ok", side_effect=fake_ssh_ok), \
-                mock.patch.object(mcu_mod, "_rd", side_effect=[rec, b"\x55\x48\x89\xe5\x90\x90"]):
-            r, err = mcu_mod._sym_off("/fake", lay, "_Z3foov")
+                mock.patch.object(mcu_mod, "_rd", return_value=b"\x55\x48\x89\xe5\x90\x90"):
+            r, err = mcu_mod._sym_off("/fake", self._sym_lay(), "_Z3foov")
+            r2, err2 = mcu_mod._sym_off("/fake", self._sym_lay(), "_Z3foov")
 
         self.assertIsNone(err)
         self.assertEqual(r["off"], 0x20)
-        self.assertTrue(any("tail -c +401 /fake" in c and "head -c 48" in c for c in cmds))
+        self.assertIsNone(err2)
+        self.assertEqual(r2["off"], 0x20)
+        # .dynsym 只拉一次（base64），第二个符号走本地索引（_DYN_CACHE）
+        pulls = [c for c in cmds if "base64" in c]
+        self.assertEqual(len(pulls), 1, cmds)
+        self.assertIn("tail -c +401 /fake", pulls[0])
+        self.assertIn("head -c 48", pulls[0])
         self.assertFalse(any("dd if=" in c for c in cmds))
+        mcu_mod._DYN_CACHE.clear()
+
+    def test_sym_off_fallback_uses_tail_head_not_dd(self):
+        import struct
+        mcu_mod._DYN_CACHE.clear()
+        rec = struct.pack("<IBBHQQ", 5, 0, 0, 1, 0x1020, 16)
+        cmds = []
+
+        def fake_ssh_ok(cmd, timeout=90):
+            cmds.append(cmd)
+            if "base64" in cmd:
+                return False, "", "timeout"
+            return True, "0\n", ""
+
+        with mock.patch.object(mcu_mod, "_sym_stname", return_value=(5, None)), \
+                mock.patch.object(mcu_mod, "ssh_ok", side_effect=fake_ssh_ok), \
+                mock.patch.object(mcu_mod, "_rd", side_effect=[rec, b"\x55\x48\x89\xe5\x90\x90"]):
+            r, err = mcu_mod._sym_off("/fake", self._sym_lay(), "_Z3foov")
+
+        self.assertIsNone(err)
+        self.assertEqual(r["off"], 0x20)
+        self.assertFalse(any("dd if=" in c for c in cmds))
+        self.assertTrue(any("tail -c +401 /fake" in c and "head -c 48" in c for c in cmds))
+        mcu_mod._DYN_CACHE.clear()
+
+    def test_xpin_off_skips_missing_module_and_noflash_helpers(self):
+        cmds = []
+
+        def fake_ssh_ok(cmd, timeout=90):
+            cmds.append(cmd)
+            if "else echo __NO_XPIN__" in cmd:
+                return True, "__NO_XPIN__\n", ""
+            return True, "ok\n", ""
+
+        with mock.patch.object(mcu_mod, "ssh_ok", side_effect=fake_ssh_ok):
+            ok, det, skipped = mcu_mod.xpin_off()
+            ok2, det2 = mcu_mod.xpin_on()
+        self.assertTrue(ok)
+        self.assertTrue(skipped)
+        self.assertIn("SKIP_NO_XPIN", det)
+        self.assertTrue(ok2)
+        self.assertIn("__NO_XPIN__", det2)
+        self.assertEqual(mcu_mod.HEADLIGHT_OLD, "415741")
+        self.assertEqual(mcu_mod.HEADLIGHT_NEW, "31c0c3")
+        self.assertEqual(mcu_mod.SYM_HEADLIGHT, "_ZN20WebcamCommandHandler18headlightTimerTickEv")
+
+    def test_tesla_groups_keep_fsd_cn_offsets_and_sym_names(self):
+        import tesla_groups
+        by_id = {g["id"]: g for g in tesla_groups.GROUPS}
+        self.assertIn("extras", by_id)
+        self.assertIn("media", by_id)
+        fsd = by_id["fsd"]["patches"]
+        # fsd-cn 实测偏移保留，同时带上 mangled 符号名供换构建时按 .dynsym 重定位
+        has = [p for p in fsd if p["var"] == "CG" and "hasFSDControl" in p["sub"]][0]
+        self.assertEqual(has["off"], 57967088)
+        self.assertEqual(has.get("sym"), "_ZN12VehicleUtils13hasFSDControlEv")
+        for g in ("vent", "theater", "otahide", "fsd"):
+            for p in by_id[g]["patches"]:
+                if "sym" in p:
+                    self.assertTrue(p["sym"].startswith("_Z"))
 
     def test_agent_server_log_swallows_errors(self):
         with mock.patch.object(agent_server, "LOG", mock.Mock(open=mock.Mock(side_effect=OSError("disk full")))):

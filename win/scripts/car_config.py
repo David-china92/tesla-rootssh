@@ -86,28 +86,31 @@ def load_catalog():
 
 
 def parse_ldvs(text):
-    """ldvs 输出解析：兼容 Name,Value CSV 与旧式 key=value 输出。"""
+    """ldvs 输出解析：兼容两种格式 —— CSV（`Name,Value` 表头 + `key,value` 每行）
+    与旧的 key=value。2026.26.200.11 fsd-cn 构建的 ldvs 输出是 CSV（6036 行），
+    旧实现只认 `=` 会把绝大多数键丢掉、回落到 catalog 默认值。
+    """
     vals = {}
     for line in text.splitlines():
         line = line.strip()
         if not line:
             continue
         # 新版车机的 ldvs 会先输出 Name,Value 表头；数据行以首个逗号
-        # 分隔键和值（值自身可能包含逗号、等号或空格）。旧版本仍可能
-        # 只输出 key=value，保留兼容分支。
+        # 分隔键和值（值自身可能包含逗号、等号或空格），key 含空白/等号
+        # 视为噪声行跳过。旧版本仍可能只输出 key=value，保留兼容分支。
         if re.fullmatch(r"Name\s*,\s*Value", line, flags=re.IGNORECASE):
             continue
         if "," in line:
-            key, _, value = line.partition(",")
-            key, value = key.strip(), value.strip()
-            if key and not any(ch.isspace() for ch in key) and "=" not in key:
-                vals[key] = value
+            k, _, v = line.partition(",")
+            k, v = k.strip(), v.strip()
+            if k and not any(ch.isspace() for ch in k) and "=" not in k:
+                vals[k] = v
                 continue
         if "=" in line:
-            key, _, value = line.partition("=")
-            key, value = key.strip(), value.strip()
-            if key and not any(ch.isspace() for ch in key):
-                vals[key] = value
+            k, _, v = line.partition("=")
+            k, v = k.strip(), v.strip()
+            if k and not any(ch.isspace() for ch in k):
+                vals[k] = v
     return vals
 
 
