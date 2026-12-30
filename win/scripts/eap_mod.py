@@ -106,8 +106,9 @@ VAPI_NEXT="$D/.vapi.next"   # 下次允许重写的时间（epoch 秒）
 VAPI_GAVEUP="$D/.vapi.gaveup"
 
 vapi_guard() {  # $1 = 当前读到的 VAPI_autopilot 值
-  v=$1; n=$(cat "$VAPI_N" 2>/dev/null || echo 0); now=$(date +%s)
-  next=$(cat "$VAPI_NEXT" 2>/dev/null || echo 0)
+  v=$1; n=$(cat "$VAPI_N" 2>/dev/null); case "$n" in ''|*[!0-9]*) n=0;; esac
+  now=$(date +%s)
+  next=$(cat "$VAPI_NEXT" 2>/dev/null); case "$next" in ''|*[!0-9]*) next=0;; esac
   case "$v" in
     Enhanced|SelfDriving|2|3)
       # 保持住了 Enhanced 且已过退避窗 → 清零重试计数（只认真正的稳定，不认刚写完那一下）

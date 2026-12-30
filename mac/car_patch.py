@@ -116,6 +116,138 @@ def _pkey(p):
     return "%s|%d|%s" % (p["var"], p["off"], p["old"].lower())
 
 
+def _hit_poisoned(p, hit):
+    """layout.json 里记的旧字节是否等于目标字节（说明是从已打补丁的副本上读的）。"""
+    old = (hit.get("old") or "").lower()
+    target = (hit.get("new") or p.get("new") or "").lower()
+    return (not old) or old == target
+
+
+def _layout_poisoned(gid, entry):
+    """本组缓存是否有 old == 目标 new 的条目（被其它组先打补丁时可能毒化）。"""
+    m = (entry or {}).get("map") or {}
+    for p in BY_ID[gid]["patches"]:
+        hit = m.get(_pkey(p))
+        if hit and _hit_poisoned(p, hit):
+            return True
+    return False
+
+
+def _entry_shared(a, b):
+    """两条补丁是否指向同一处、同一目标字节（跨组共用，可幂等叠加）。"""
+    if a["var"] != b["var"]:
+        return False
+    an, bn = (a.get("new") or "").lower(), (b.get("new") or "").lower()
+    if an != bn:
+        return False
+    if a.get("sym") and b.get("sym") and a["sym"] == b["sym"]:
+        return True
+    if int(a["off"]) != int(b["off"]):
+        return False
+    return (a.get("old") or "").lower() == (b.get("old") or "").lower()
+
+
+def _entry_shared_with_other(gid, p):
+    """本组条目是否与其它库补丁组共用（同位置、同目标字节）。"""
+    for other in GROUPS:
+        oid = other["id"]
+        if oid == gid or KINDS.get(oid) != "lib":
+            continue
+        for q in _eff_patches(oid):
+            if _entry_shared(p, q):
+                return True
+    return False
+
+
+def _unique_entry_indices(gid, eff=None):
+    """该组不与任何其它组共享的独有条目下标。"""
+    eff = eff if eff is not None else _eff_patches(gid)
+    return [i for i, q in enumerate(eff) if not _entry_shared_with_other(gid, q)]
+
+
+def _is_pure_union(gid, eff=None):
+    """本组当前生效条目是否全部与其它组共享（无独有条目）。"""
+    eff = eff if eff is not None else _eff_patches(gid)
+    return bool(eff) and not _unique_entry_indices(gid, eff)
+
+
+def _enabled_groups_state():
+    """读取 /home/tesla/.trs_state.json 里记录的已启用组（失败返回空集）。"""
+    try:
+        import trs_state
+        st = trs_state.get()
+    except Exception:
+        return set()
+    if not isinstance(st, dict):
+        return set()
+    g = st.get("groups")
+    if isinstance(g, list):
+        return set(x for x in g if isinstance(x, str))
+    return set()
+
+
+def _other_engaged(other_gid, d):
+    """其它组是否有自己的独有条目处于已打补丁状态。"""
+    eff = _eff_patches(other_gid)
+    for i in _unique_entry_indices(other_gid, eff):
+        q = eff[i]
+        cur = (d.get("bt", {}).get("%s_%d" % (other_gid, i)) or "").lower()
+        if cur == (q.get("new") or "").lower():
+            return True
+    return False
+
+
+def _all_entries_new(gid, d):
+    eff = _eff_patches(gid)
+    if not eff:
+        return False
+    for i, q in enumerate(eff):
+        cur = (d.get("bt", {}).get("%s_%d" % (gid, i)) or "").lower()
+        if cur != (q.get("new") or "").lower():
+            return False
+    return True
+
+
+def _other_uses_shared(other_gid, d, enabled_groups):
+    """回滚本组某处共享字节时，其它组是否仍需要它。
+
+    - 有独有条目的组：看独有条目是否已打（避免被第三组写入的共享字节误触发）；
+    - 纯并集组（全部条目都与其它组共享）：磁盘字节无法证明是谁打的，
+      必须 trs_state 记录该组已启用且其全部有效条目为 new。
+    """
+    eff = _eff_patches(other_gid)
+    if not eff:
+        return False
+    if _unique_entry_indices(other_gid, eff):
+        return _other_engaged(other_gid, d)
+    return bool(enabled_groups) and other_gid in enabled_groups and _all_entries_new(other_gid, d)
+
+
+def _known_old_for(gid, all_lay, var, off, target, want_len):
+    """从其它组已知条目找回原厂 old 字节，防止把已打补丁的副本字节当成 old 落盘。"""
+    target = (target or "").lower()
+    for other in GROUPS:
+        oid = other["id"]
+        if oid == gid or KINDS.get(oid) != "lib":
+            continue
+        kmap = ((all_lay.get(oid) or {}).get("map") or {})
+        for q in other["patches"]:
+            hit = kmap.get(_pkey(q))
+            if hit and _hit_poisoned(q, hit):
+                hit = None
+            qoff = int(hit["off"]) if hit else int(q["off"])
+            qold = (hit.get("old") if hit else q.get("old")) or ""
+            qnew = (hit.get("new") if hit and hit.get("new") else q.get("new")) or ""
+            if q.get("var") != var or qoff != int(off):
+                continue
+            if qnew.lower() != target:
+                continue
+            qo = qold.lower()
+            if len(qo) == want_len and qo != target:
+                return qo
+    return None
+
+
 def _eff_patches(gid):
     """本组实际生效的补丁表：内置 tesla_groups + layout.json 里记的符号重定位结果。
 
@@ -128,7 +260,7 @@ def _eff_patches(gid):
     for p in g["patches"]:
         e = dict(p)
         hit = m.get(_pkey(p))
-        if hit:
+        if hit and not _hit_poisoned(p, hit):
             e["off"] = int(hit["off"])
             e["old"] = hit["old"]
             if hit.get("new"):
@@ -197,6 +329,12 @@ def _ensure_layout(gid, vars_, force=False):
             if len(old) != n * 2:
                 notes.append("%s: 入口字节不够长" % sym)
                 continue
+            if old.lower() == entry_new.lower():
+                rec = _known_old_for(gid, all_lay, var, r["off"], entry_new, n * 2)
+                if not rec:
+                    notes.append("%s: 副本已是目标字节（可能被其它组打过），未缓存该入口旧字节" % sym)
+                    continue
+                old = rec
             m[_pkey(p)] = {"off": r["off"], "old": old, "new": entry_new}
             continue
         old = (r["old"] or "")[:len(p["old"])]
@@ -204,6 +342,12 @@ def _ensure_layout(gid, vars_, force=False):
         if len(old) != len(p["old"]):
             notes.append("%s: 入口字节不够长" % sym)
             continue
+        if old.lower() == p["new"].lower():
+            rec = _known_old_for(gid, all_lay, var, r["off"], p["new"], len(p["old"]))
+            if not rec:
+                notes.append("%s: 副本已是目标字节（可能被其它组打过），未缓存旧字节" % sym)
+                continue
+            old = rec
         m[_pkey(p)] = {"off": r["off"], "old": old}
     all_lay[gid] = {"sz": sizes, "n": len(m), "map": m}
     _save_layout(all_lay)
@@ -226,9 +370,10 @@ def _reloc_if_unknown(ids, d):
         g = BY_ID[gid]
         if not any(p.get("sym") for p in g["patches"]):
             continue
-        if _classify(g, d) != "unknown":
-            continue
         cur = lay.get(gid) or {}
+        poisoned = _layout_poisoned(gid, cur)
+        if _classify(g, d) != "unknown" and not poisoned:
+            continue
         vars_ = sorted({p["var"] for p in g["patches"]})
         cur_sz = {v: d["sz"][v] for v in vars_ if d["sz"].get(v)}
         # 副本还没建齐（stat 读不到尺寸）时不重定位：否则 _ensure_layout 会落一个
@@ -237,7 +382,7 @@ def _reloc_if_unknown(ids, d):
             continue
         # 只有「缓存缺失」或「本组各库尺寸和现在对不上（换了构建）」才重算；
         # 缓存有效时 unknown 说明真的是别的构建/被改过，别每次 status 都重算拖时间
-        if not cur or cur.get("sz") != cur_sz:
+        if not cur or cur.get("sz") != cur_sz or poisoned:
             todo.append(gid)
     if not todo:
         return d, []
@@ -313,30 +458,47 @@ def _probe(ids):
     return d, ""
 
 
-def _classify(g, d):
-    """off / on / staged / partial / unknown"""
-    news = olds = unk = 0
-    for i, p in enumerate(_eff_patches(g["id"])):
-        cur = (d["bt"].get("%s_%d" % (g["id"], i)) or "").lower()
-        if cur == p["new"].lower():
-            news += 1
-        elif cur == p["old"].lower():
-            olds += 1
-        else:
-            unk += 1
-    n = len(g["patches"])
-    if news == n:
-        return "on"
-    if olds == n:
+def _classify(g, d, enabled_groups=None):
+    """off / on / staged / partial / unknown
+
+    跨组共享同一条目时，磁盘字节不能单独证明本组已应用：
+    - 有独有条目的组：独有条目全 old 即 off（共享字节是别的组打的，不误报）；
+      独有条目全 new 且共享条目也全 new 才算 on；
+    - 纯并集组（全部条目与其它组共享，如 fsd-cn 的 otahide）：必须 trs_state
+      记录本组已启用且全部条目为 new 才算 on/partial，否则按 off 处理。
+    """
+    gid = g["id"]
+    pats = _eff_patches(gid)
+    if not pats:
         return "off"
-    if unk:
-        return "unknown"
-    return "partial"
+    uniq, shared = [], []
+    for i, p in enumerate(pats):
+        cur = (d["bt"].get("%s_%d" % (gid, i)) or "").lower()
+        if cur == p["new"].lower():
+            st = "new"
+        elif cur == p["old"].lower():
+            st = "old"
+        else:
+            return "unknown"
+        (shared if _entry_shared_with_other(gid, p) else uniq).append(st)
+    if not uniq:
+        if enabled_groups is not None and gid not in enabled_groups:
+            return "off"
+        if all(x == "new" for x in shared):
+            return "on"
+        if all(x == "old" for x in shared):
+            return "off"
+        return "partial"
+    if all(x == "new" for x in uniq):
+        return "on" if all(x == "new" for x in shared) else "partial"
+    if any(x == "new" for x in uniq):
+        return "partial"
+    return "off"
 
 
-def _state_lib(gid, d):
+def _state_lib(gid, d, enabled_groups=None):
     g = BY_ID[gid]
-    st = _classify(g, d)
+    st = _classify(g, d, enabled_groups)
     vars_ = sorted({p["var"] for p in g["patches"]})
     mounted = all(bool(d["mt"].get(v)) for v in vars_)
     if st == "on" and not mounted:
@@ -376,8 +538,13 @@ def status(ids):
         if d["og"].get(var) in (None, "", "0"):
             miss.append("找不到 %s" % FILES[var]["path"])
     out = {"ok": True, "xpin_off": d.get("xpin") in ("0", "NA"), "missing": miss, "groups": {}}
+    enabled_groups = None
+    for gid in lib_ids:
+        if _is_pure_union(gid):
+            enabled_groups = _enabled_groups_state()
+            break
     for gid in ids:
-        out["groups"][gid] = _state_lib(gid, d) if KINDS[gid] == "lib" else _state_noelon(d)
+        out["groups"][gid] = _state_lib(gid, d, enabled_groups) if KINDS[gid] == "lib" else _state_noelon(d)
     reloc = {}
     for gid in lib_ids:
         n = int(((_layout().get(gid) or {}).get("n")) or 0)
@@ -509,31 +676,71 @@ def revert_lib(gid):
     if rnotes:
         steps.append({"step": "按 .dynsym 重定位（换构建）", "ok": True, "detail": "；".join(rnotes)[:200]})
 
+    # 其它组的状态先探测（用于判断共享字节是否仍被别的组需要）
+    others = [x for x in ALL_IDS if KINDS[x] == "lib" and x != gid]
+    d2, _ = _probe(others) if others else ({"bt": {}}, "")
+    if d2 is None:
+        d2 = {"bt": {}}
+    enabled_groups = None
+    pats = _eff_patches(gid)
+    other_eff = {oid: _eff_patches(oid) for oid in others}
+
     cmds = []
-    for i, p in enumerate(_eff_patches(gid)):
+    kept = 0
+    for i, p in enumerate(pats):
         cur = (d["bt"].get("%s_%d" % (gid, i)) or "").lower()
-        if cur == p["new"].lower():
-            cmds.append(_hexdd(FILES[p["var"]]["copy"], p["off"], p["old"]))
+        if cur != p["new"].lower():
+            continue
+        # 跨组共享同一处字节：若仍有其它组在用（有独有条目已打，或纯并集组记录已启用
+        # 且全部条目为 new），跳过还原，避免回滚本组时拆掉/截断别的组的共享补丁字节
+        shared_others = [oid for oid in others
+                         if any(_entry_shared(p, q) for q in other_eff[oid])]
+        uses_shared = False
+        for oid in shared_others:
+            if _unique_entry_indices(oid, other_eff[oid]):
+                if _other_engaged(oid, d2):
+                    uses_shared = True
+                    break
+            else:
+                if enabled_groups is None:
+                    enabled_groups = _enabled_groups_state()
+                if _other_uses_shared(oid, d2, enabled_groups):
+                    uses_shared = True
+                    break
+        if uses_shared:
+            kept += 1
+            continue
+        cmds.append(_hexdd(FILES[p["var"]]["copy"], p["off"], p["old"]))
     if cmds:
         ok, o, e = ssh_ok(" && ".join(cmds), timeout=90)
         steps.append({"step": "还原原版字节（%d 处）" % len(cmds), "ok": ok,
                       "detail": (o or e).strip()[-200:]})
+        if not ok:
+            return {"ok": False, "msg": "还原原版字节失败：%s" % (e or o), "steps": steps}
     else:
-        steps.append({"step": "还原原版字节", "ok": True, "detail": "已无本组补丁字节"})
+        steps.append({"step": "还原原版字节", "ok": True,
+                      "detail": "已无本组补丁字节" if not kept else "全部为共用补丁字节"})
+    if kept:
+        steps.append({"step": "保留共用补丁字节（%d 处）" % kept, "ok": True,
+                      "detail": "仍被其它库补丁组使用，未还原"})
 
     # 还有别的组在用这份副本 → 保留挂载；没有 → 卸挂载 + 删副本
-    others = [x for x in ALL_IDS if KINDS[x] == "lib" and x != gid]
-    d2, _ = _probe(others) if others else ({"bt": {}}, "")
+    # 还原写入后重新探测其它组：还原前的 d2 是旧字节，直接用来判 still 会误判
+    d_after = d2
+    if cmds and others:
+        d_after2, _ = _probe(others)
+        if d_after2 is not None:
+            d_after = d_after2
     gui_guard = mcu_mod.gui_guard_active()   # A 区哨兵回放的 GUI 守卫也在用 CG 副本
     wf = mcu_mod.webcam_full_active()        # 「能力全放开」也在用 CG/CV 副本
     for var in sorted({p["var"] for p in g["patches"]}):
         still = (var == "CG" and gui_guard) or (wf and var in ("CG", "CV"))
         for gid2 in others:
             # 换构建（fsd-cn）时用 _eff_patches 取符号重定位后的真实偏移
-            for i, p in enumerate(_eff_patches(gid2)):
+            for i, p in enumerate(other_eff[gid2]):
                 if p["var"] != var:
                     continue
-                cur = (d2["bt"].get("%s_%d" % (gid2, i)) or "").lower()
+                cur = (d_after["bt"].get("%s_%d" % (gid2, i)) or "").lower()
                 if cur == p["new"].lower():
                     still = True
         f = FILES[var]

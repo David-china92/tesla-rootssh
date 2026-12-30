@@ -172,9 +172,9 @@ GROUPS = [
             {"sub": 'TheaterManager::theaterAllowed 恒 true（剧场应用可点）', "var": 'CG', "off": 44200640, "old": '5389f3e858', "new": 'b001c39090'},
             {"sub": 'VideoManager::allowVideoPlaybackInAllGears 恒 true（全挡位播放视频）', "var": 'CG', "off": 49444928, "old": '415653488d', "new": 'b001c39090'},
             {"sub": 'VehicleUtils::fullscreenAppsInGearAllowed 恒 true（挡内剧场全屏）', "var": 'CG', "off": 57838912, "old": '415653488d', "new": 'b001c39090'},
-            {"sub": 'ScheduleStatusBarItem::updateAvailableChanged 置空（隐藏更新提示）', "var": 'CG', "off": 38158704, "old": '4157415641', "new": 'c390909090'},
-            {"sub": 'SoftwareUpdateStatusItem::updateIcon 置空（隐藏更新图标）', "var": 'CG', "off": 50403312, "old": '55534889fb', "new": 'c390909090'},
-            {"sub": 'SoftwareUpdateManager::gearChanged 置空（挡位切换不再更新更新图标）', "var": 'CG', "off": 41744304, "old": '4155415455', "new": 'c390909090'},
+            {"sub": 'ScheduleStatusBarItem::updateAvailableChanged 置空（隐藏更新提示）', "var": 'CG', "off": 38158704, "old": '41574156', "new": 'c3909090'},
+            {"sub": 'SoftwareUpdateStatusItem::updateIcon 置空（隐藏更新图标）', "var": 'CG', "off": 50403312, "old": '55534889', "new": 'c3909090'},
+            {"sub": 'SoftwareUpdateManager::gearChanged 置空（挡位切换不再更新更新图标）', "var": 'CG', "off": 41744304, "old": '41554154', "new": 'c3909090'},
         ],
     },
 ]

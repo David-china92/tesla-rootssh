@@ -1,5 +1,6 @@
 #!/usr/bin/env python3
 """Unit tests covering B1-B5 and M2/M3/M6 merge fixes."""
+import contextlib
 import importlib.util
 import os
 import re
@@ -166,7 +167,8 @@ class TestB3RevertMounts(unittest.TestCase):
     def test_car_patch_revert_lib_preserves_cg_cv_when_webcam_full_active(self):
         gid = "fsd"
         fake_d = {"bt": {f"{gid}_{i}": p["new"] for i, p in enumerate(car_patch.BY_ID[gid]["patches"])}}
-        with mock.patch.object(car_patch, "_probe", side_effect=[(fake_d, ""), ({"bt": {}}, "")]), \
+        with mock.patch.object(car_patch, "_probe",
+                               side_effect=[(fake_d, ""), ({"bt": {}}, ""), ({"bt": {}}, "")]), \
                 mock.patch.object(car_patch, "ssh_ok", return_value=(True, "ok", "")), \
                 mock.patch.object(car_patch.mcu_mod, "gui_guard_active", return_value=False), \
                 mock.patch.object(car_patch.mcu_mod, "webcam_full_active", return_value=True), \
@@ -561,8 +563,29 @@ class TestAgyReviewFixes(unittest.TestCase):
 class TestSync5e2e086(unittest.TestCase):
     """回归：上游 5e2e086（issue #15 #16 #17 #18）与本地 fsd-cn 适配合并。"""
 
+    def _run_vapi_guard(self, td, now, val):
+        import pathlib
+        script = os.path.join(td, "run.sh")
+        src = (
+            "#!/bin/sh\n"
+            "D='%s'\n"
+            "LOG=\"$D/eap.log\"\n"
+            "SDV=\"$D/sdv\"\n"
+            "VAPI_N=\"$D/.vapi.retry\"\n"
+            "VAPI_NEXT=\"$D/.vapi.next\"\n"
+            "VAPI_GAVEUP=\"$D/.vapi.gaveup\"\n"
+            "log(){ echo \"$*\" >> \"$LOG\"; }\n"
+            "date(){ echo \"$FAKE_NOW\"; }\n"
+        ) % td
+        src += self._guard_func
+        src += '\nvapi_guard "$1"\n'
+        pathlib.Path(script).write_text(src)
+        env = dict(os.environ)
+        env["FAKE_NOW"] = str(now)
+        return subprocess.run(["/bin/sh", script, val], capture_output=True,
+                              text=True, env=env)
+
     def test_eap_vapi_backoff_keepalive_and_status_flags(self):
-        import inspect
         ka = eap_mod._keepalive_rendered()
         self.assertIn("vapi_guard()", ka)
         self.assertIn('VAPI_N="$D/.vapi.retry"', ka)
@@ -576,6 +599,9 @@ class TestSync5e2e086(unittest.TestCase):
         self.assertNotIn("%LDVS%", ka)
         self.assertIn('LDVS="/usr/local/bin/ldvs"', ka)
         self.assertIn('[ -s "$ORIG" ] && return 0', ka)
+        # L1：0 字节/非法状态文件兜底为 0，不会在 busybox sh 报 bad number
+        self.assertIn('n=$(cat "$VAPI_N" 2>/dev/null); case "$n" in', ka)
+        self.assertIn('next=$(cat "$VAPI_NEXT" 2>/dev/null); case "$next" in', ka)
 
         out = "__B__\neapdir=yes\nka=yes\nvapi=Basic\nvretry=5\nvgaveup=yes\n__E__\n"
         with mock.patch.object(eap_mod, "tunnel_up", return_value=True), \
@@ -586,11 +612,125 @@ class TestSync5e2e086(unittest.TestCase):
         self.assertEqual(st["flags"]["eap_vapi_retry"], 5)
         self.assertIn("keepalive", st["msg"])
 
-        # apply 重置、revert 清理退避标记文件
-        apply_src = inspect.getsource(eap_mod.apply)
-        self.assertIn("rm -f %s %s/.vapi.retry %s/.vapi.next %s/.vapi.gaveup", apply_src)
-        revert_src = inspect.getsource(eap_mod.revert)
-        self.assertIn("rm -f %s/.vapi.retry %s/.vapi.next %s/.vapi.gaveup", revert_src)
+        # status 正常分支：无 gaveup 时默认 False/0 且不附带告警 msg
+        out2 = "__B__\neapdir=yes\nka=yes\nvapi=Enhanced\nvretry=\nvgaveup=no\n__E__\n"
+        with mock.patch.object(eap_mod, "tunnel_up", return_value=True), \
+                mock.patch.object(eap_mod, "ssh_ok", return_value=(True, out2, "")):
+            st2 = eap_mod.status()
+        self.assertTrue(st2["ok"])
+        self.assertFalse(st2["flags"]["eap_vapi_gaveup"])
+        self.assertEqual(st2["flags"]["eap_vapi_retry"], 0)
+        self.assertTrue(st2["flags"]["eap_enhanced"])
+        self.assertNotIn("msg", st2)
+
+        # apply 实际下发：重置退避标记；revert 实际下发：清理退避标记
+        cmds = []
+
+        def fake_apply_ssh(cmd, timeout=90):
+            cmds.append(cmd)
+            if "--once" in cmd:
+                return True, "VAPI_autopilot,Enhanced\nFEATURE_dasLaneSupportSystemEnabled,true\n", ""
+            if "setsid" in cmd:
+                return True, "launched\n", ""
+            if "grep -E '^(VAPI_autopilot|GUI_" in cmd:
+                return True, "VAPI_autopilot,Enhanced\nGUI_actuallySmartSummonAvailable,true\n", ""
+            return True, "ok\n", ""
+
+        with mock.patch.object(eap_mod, "tunnel_up", return_value=True), \
+                mock.patch.object(eap_mod, "ssh_ok", side_effect=fake_apply_ssh), \
+                mock.patch("trs_state.set_flag"):
+            res = eap_mod.apply(do_autostart=False)
+        self.assertTrue(res["ok"], res)
+        self.assertTrue(any("rm -f %s %s/.vapi.retry %s/.vapi.next %s/.vapi.gaveup" % (
+            eap_mod.EAP_DISABLED, eap_mod.EAP_DIR, eap_mod.EAP_DIR, eap_mod.EAP_DIR) in c
+            for c in cmds), cmds)
+
+        rcmds = []
+
+        def fake_revert_ssh(cmd, timeout=90):
+            rcmds.append(cmd)
+            if "echo stopped" in cmd:
+                return True, "stopped\n", ""
+            if "echo restored" in cmd:
+                return True, "restored\n", ""
+            if "echo done" in cmd:
+                return True, "done\n", ""
+            return True, "ok\n", ""
+
+        with mock.patch.object(eap_mod, "tunnel_up", return_value=True), \
+                mock.patch.object(eap_mod, "ssh_ok", side_effect=fake_revert_ssh), \
+                mock.patch.object(eap_mod, "_remove_autostart_hook", return_value=(True, "removed")), \
+                mock.patch("trs_state.set_flag"):
+            rres = eap_mod.revert()
+        self.assertTrue(rres["ok"], rres)
+        self.assertTrue(any("rm -f %s/.vapi.retry %s/.vapi.next %s/.vapi.gaveup" % (
+            eap_mod.EAP_DIR, eap_mod.EAP_DIR, eap_mod.EAP_DIR) in c for c in rcmds), rcmds)
+
+        # 用 /bin/sh 实跑 vapi_guard 状态机：退避 30/60/120/300s、连续 4 次后停手
+        m = re.search(r"vapi_guard\(\) \{.*?\n\}\n", eap_mod.KEEPALIVE, re.S)
+        self.assertIsNotNone(m)
+        self._guard_func = m.group(0)
+        with tempfile.TemporaryDirectory() as td:
+            sdv = os.path.join(td, "sdv")
+            with open(sdv, "w", encoding="utf-8") as f:
+                f.write('#!/bin/sh\necho x >> "%s/sdv.calls"\n' % td)
+            os.chmod(sdv, 0o755)
+
+            def calls():
+                p = os.path.join(td, "sdv.calls")
+                if not os.path.exists(p):
+                    return 0
+                with open(p, encoding="utf-8") as f:
+                    return len(f.read().splitlines())
+
+            def val(name):
+                p = os.path.join(td, name)
+                if not os.path.exists(p):
+                    return None
+                with open(p, encoding="utf-8") as f:
+                    return f.read().strip()
+
+            def step(now, v):
+                r = self._run_vapi_guard(td, now, v)
+                self.assertEqual(r.returncode, 0, r.stderr)
+                self.assertNotIn("bad number", r.stderr.lower())
+                self.assertNotIn("illegal number", r.stderr.lower())
+                return r
+
+            step(1000, "Basic")
+            self.assertEqual((val(".vapi.retry"), val(".vapi.next"), calls()), ("1", "1030", 1))
+            step(1000, "Basic")   # 退避窗口内不写
+            self.assertEqual((val(".vapi.retry"), val(".vapi.next"), calls()), ("1", "1030", 1))
+            step(1030, "Basic")   # 30s 后第 2 次 → 退避 60s
+            self.assertEqual((val(".vapi.retry"), val(".vapi.next"), calls()), ("2", "1090", 2))
+            step(1091, "Basic")   # 第 3 次 → 退避 120s
+            self.assertEqual((val(".vapi.retry"), val(".vapi.next"), calls()), ("3", "1211", 3))
+            step(1212, "Basic")   # 第 4 次 → 退避 300s
+            self.assertEqual((val(".vapi.retry"), val(".vapi.next"), calls()), ("4", "1512", 4))
+            step(1513, "Basic")   # 连续被抹回 4 次后停手并置 gaveup
+            self.assertEqual((val(".vapi.retry"), calls()), ("5", 4))
+            self.assertTrue(os.path.exists(os.path.join(td, ".vapi.gaveup")))
+            step(9999, "Basic")   # gaveup 后不再写
+            self.assertEqual(calls(), 4)
+
+            # L1：0 字节状态文件不能报 bad number
+            open(os.path.join(td, ".vapi.retry"), "w").close()
+            open(os.path.join(td, ".vapi.next"), "w").close()
+            os.remove(os.path.join(td, ".vapi.gaveup"))
+            step(2000, "Basic")
+            self.assertEqual((val(".vapi.retry"), val(".vapi.next"), calls()), ("1", "2030", 5))
+
+            # 稳定保持 Enhanced 且过退避窗 → 清零重试计数与 gaveup
+            with open(os.path.join(td, ".vapi.retry"), "w", encoding="utf-8") as f:
+                f.write("3")
+            with open(os.path.join(td, ".vapi.next"), "w", encoding="utf-8") as f:
+                f.write("100")
+            open(os.path.join(td, ".vapi.gaveup"), "w").close()
+            step(150, "Enhanced")
+            self.assertEqual(val(".vapi.retry"), "0")
+            self.assertFalse(os.path.exists(os.path.join(td, ".vapi.next")))
+            self.assertFalse(os.path.exists(os.path.join(td, ".vapi.gaveup")))
+            self.assertEqual(calls(), 5)
 
     def test_otahide_entry_new_and_reloc_merges_with_fsd_cn(self):
         otahide = car_patch.BY_ID["otahide"]["patches"]
@@ -604,11 +744,11 @@ class TestSync5e2e086(unittest.TestCase):
         p = otahide[1]
         key = car_patch._pkey(p)
         lay = {"otahide": {"sz": {"CG": "1"}, "n": 1,
-                           "map": {key: {"off": 12345, "old": "4157415641", "new": "c3909090"}}}}
+                           "map": {key: {"off": 12345, "old": "41574156", "new": "c3909090"}}}}
         with mock.patch.object(car_patch, "_layout", return_value=lay):
             eff = car_patch._eff_patches("otahide")
         hit = [x for x in eff if x["off"] == 12345][0]
-        self.assertEqual(hit["old"], "4157415641")
+        self.assertEqual(hit["old"], "41574156")
         self.assertEqual(hit["new"], "c3909090")
         self.assertTrue(hit.get("reloc"))
 
@@ -624,7 +764,7 @@ class TestSync5e2e086(unittest.TestCase):
         common = dict(
             _layout={},
             _file_sizes={"CG": "123"},
-            _sym_off=({"off": 500, "old": "4157415641aabb", "size": 10}, None),
+            _sym_off=({"off": 500, "old": "41574156aabb", "size": 10}, None),
             _elf_layout={},
         )
         with mock.patch.dict(car_patch.BY_ID, {"otahide": fake_group}), \
@@ -650,6 +790,282 @@ class TestSync5e2e086(unittest.TestCase):
             n2, notes2 = car_patch._ensure_layout("otahide", ["CG"], force=True)
         self.assertEqual(n2, 0)
         self.assertEqual(saved["otahide"]["map"], {})
+
+        # 内置偏移命中 p["new"] 时也跳过重定位
+        saved.clear()
+        with mock.patch.dict(car_patch.BY_ID, {"otahide": fake_group}), \
+                mock.patch.object(car_patch, "_layout", return_value={}), \
+                mock.patch.object(car_patch, "_file_sizes", return_value={"CG": "123"}), \
+                mock.patch.object(car_patch.mcu_mod, "_elf_layout", return_value={}), \
+                mock.patch.object(car_patch.mcu_mod, "_sym_off", return_value=common["_sym_off"]), \
+                mock.patch.object(car_patch.mcu_mod, "_rd", return_value=b"\x31\xd2\x90"), \
+                mock.patch.object(car_patch, "_save_layout", side_effect=fake_save):
+            n3, notes3 = car_patch._ensure_layout("otahide", ["CG"], force=True)
+        self.assertEqual(n3, 0)
+        self.assertEqual(saved["otahide"]["map"], {})
+
+        # entry_new 入口字节不够长 → 记 note 并跳过
+        saved.clear()
+        short_sym = ({"off": 500, "old": "415741", "size": 10}, None)
+        with mock.patch.dict(car_patch.BY_ID, {"otahide": fake_group}), \
+                mock.patch.object(car_patch, "_layout", return_value={}), \
+                mock.patch.object(car_patch, "_file_sizes", return_value={"CG": "123"}), \
+                mock.patch.object(car_patch.mcu_mod, "_elf_layout", return_value={}), \
+                mock.patch.object(car_patch.mcu_mod, "_sym_off", return_value=short_sym), \
+                mock.patch.object(car_patch.mcu_mod, "_rd", return_value=b"\x90\x90\x90"), \
+                mock.patch.object(car_patch, "_save_layout", side_effect=fake_save):
+            n4, notes4 = car_patch._ensure_layout("otahide", ["CG"], force=True)
+        self.assertEqual(n4, 0)
+        self.assertEqual(saved["otahide"]["map"], {})
+        self.assertTrue(any("入口字节不够长" in x for x in notes4), notes4)
+
+    def _fsdcn_layout(self):
+        ot = car_patch.BY_ID["otahide"]["patches"]
+        hits = {
+            car_patch._pkey(ot[0]): {"off": 37540960, "old": "41564155"},
+            car_patch._pkey(ot[1]): {"off": 38158704, "old": "41574156", "new": "c3909090"},
+            car_patch._pkey(ot[2]): {"off": 50403312, "old": "55534889", "new": "c3909090"},
+            car_patch._pkey(ot[3]): {"off": 41744304, "old": "41554154"},
+        }
+        return {"otahide": {"sz": {"CG": "100"}, "n": 4, "map": hits}}
+
+    @contextlib.contextmanager
+    def _lib_env(self, layout, enabled=None):
+        mem = {}
+        enabled = set(enabled or [])
+        calls = []
+        layout = layout or {}
+
+        def cur(p):
+            return mem.get((p["var"], int(p["off"])), (p.get("old") or "").lower())
+
+        def fake_probe(ids):
+            bt = {}
+            sz = {"CG": "100", "CV": "200", "CU": "300"}
+            for gid in ids:
+                if car_patch.KINDS.get(gid) != "lib":
+                    continue
+                for i, p in enumerate(car_patch._eff_patches(gid)):
+                    bt["%s_%d" % (gid, i)] = cur(p)
+            return {"sz": sz, "og": dict(sz), "mt": {"CG": "1", "CV": "1", "CU": "1"},
+                    "bt": bt, "no": {}}, ""
+
+        def fake_ssh(cmd, timeout=90):
+            calls.append(cmd)
+            for m in re.finditer(r"printf '((?:\\x[0-9a-fA-F]{2})*)' \| dd of=(\S+) bs=1 seek=(\d+)", cmd):
+                esc, path, off = m.group(1), m.group(2), int(m.group(3))
+                hx = "".join(re.findall(r"\\x([0-9a-fA-F]{2})", esc)).lower()
+                var = next(v for v, f in car_patch.FILES.items() if f["copy"] == path)
+                mem[(var, off)] = hx
+            if "mount --bind" in cmd or ("awk -v t=" in cmd and "mounted" in cmd):
+                return True, "mounted\n", ""
+            if "sv stop " in cmd:
+                return True, "stopped\n", ""
+            if "sv restart " in cmd:
+                return True, "run: ok\n", ""
+            if "echo cleaned" in cmd:
+                return True, "cleaned\n", ""
+            return True, "ok\n", ""
+
+        def note(gid, on):
+            if on:
+                enabled.add(gid)
+            else:
+                enabled.discard(gid)
+
+        with mock.patch.object(car_patch, "_layout", return_value=layout), \
+                mock.patch.object(car_patch, "_probe", side_effect=fake_probe), \
+                mock.patch.object(car_patch, "ssh_ok", side_effect=fake_ssh), \
+                mock.patch.object(car_patch, "tunnel_up", return_value=True), \
+                mock.patch.object(car_patch, "_note_group", side_effect=note), \
+                mock.patch.object(car_patch, "_enabled_groups_state", side_effect=lambda: set(enabled)), \
+                mock.patch.object(car_patch.mcu_mod, "xpin_off", return_value=(True, "ok", False)), \
+                mock.patch.object(car_patch.mcu_mod, "gui_guard_active", return_value=False), \
+                mock.patch.object(car_patch.mcu_mod, "webcam_full_active", return_value=False), \
+                mock.patch.object(car_patch.mcu_mod, "_umount_all", return_value=(True, "left=0")):
+            yield mem, enabled, calls
+
+    def test_media_only_does_not_misreport_otahide_and_shared_revert_is_safe(self):
+        layout = self._fsdcn_layout()
+        with self._lib_env(layout, []) as (mem, enabled, calls):
+            res = car_patch.apply_lib("media")
+            self.assertTrue(res["ok"], res)
+            media_pats = car_patch._eff_patches("media")
+            for p in media_pats:
+                self.assertEqual(mem[(p["var"], int(p["off"]))], p["new"].lower())
+            for p in media_pats[3:]:
+                self.assertEqual(len(p["new"]), 8)  # 共享 3 处统一为 4 字节
+            self.assertEqual(mem[("CG", 38158704)], "c3909090")
+            self.assertEqual(mem[("CG", 50403312)], "c3909090")
+            self.assertEqual(mem[("CG", 41744304)], "c3909090")
+
+            st = car_patch.status(["otahide", "media"])
+            self.assertTrue(st["ok"], st)
+            self.assertEqual(st["groups"]["media"]["state"], "on")
+            self.assertEqual(st["groups"]["otahide"]["state"], "off")
+
+            # 只开 media 时点回滚 otahide（UI 不应开放，直接调用也要安全）：
+            # 只保留共享字节、不写任何 dd，不截断 4B / 不留 0x90 破坏指令
+            before = dict(mem)
+            calls.clear()
+            rr = car_patch.revert_lib("otahide")
+            self.assertTrue(rr["ok"], rr)
+            self.assertFalse(any("dd of=" in c for c in calls), calls)
+            self.assertEqual(mem, before)
+            self.assertEqual(mem[("CG", 38158704)], "c3909090")
+            self.assertEqual(mem[("CG", 50403312)], "c3909090")
+            self.assertEqual(mem[("CG", 41744304)], "c3909090")
+            self.assertTrue(any("保留共用补丁字节" in s["step"] for s in rr["steps"]), rr)
+
+    def test_layout_old_new_poison_is_avoided_and_poisoned_cache_ignored(self):
+        ot = car_patch.BY_ID["otahide"]["patches"]
+        saved = {}
+
+        def fake_save(lay_):
+            saved.update(lay_)
+            return True
+
+        sym_map = {
+            "_ZN20SoftwareInstallPopup9canUpdateEv": {"off": 37540960, "old": "41564155", "size": 10},
+            "_ZN21ScheduleStatusBarItem22updateAvailableChangedEv": {"off": 38158704, "old": "c3909090", "size": 10},
+            "_ZN24SoftwareUpdateStatusItem10updateIconEv": {"off": 50403312, "old": "c3909090", "size": 10},
+            "_ZN21SoftwareUpdateManager11gearChangedEv": {"off": 41744304, "old": "c3909090", "size": 10},
+        }
+
+        def fake_sym(path, lay, sym):
+            return sym_map[sym], None
+
+        # 复制 media 已先打的场景：读到的 old == entry_new/target new，必须从 media/extras 回查原厂 old
+        with mock.patch.object(car_patch, "_layout", return_value={}), \
+                mock.patch.object(car_patch, "_file_sizes", return_value={"CG": "100"}), \
+                mock.patch.object(car_patch.mcu_mod, "_elf_layout", return_value={}), \
+                mock.patch.object(car_patch.mcu_mod, "_sym_off", side_effect=fake_sym), \
+                mock.patch.object(car_patch.mcu_mod, "_rd", return_value=b"\x00\x00\x00"), \
+                mock.patch.object(car_patch, "_save_layout", side_effect=fake_save):
+            n, notes = car_patch._ensure_layout("otahide", ["CG"], force=True)
+        self.assertEqual(n, 4, (n, notes))
+        m = saved["otahide"]["map"]
+        self.assertEqual(m[car_patch._pkey(ot[0])]["old"], "41564155")
+        self.assertEqual(m[car_patch._pkey(ot[1])]["old"], "41574156")
+        self.assertEqual(m[car_patch._pkey(ot[2])]["old"], "55534889")
+        self.assertEqual(m[car_patch._pkey(ot[3])]["old"], "41554154")
+        for key, hit in m.items():
+            target = hit.get("new") or next(p["new"] for p in ot if car_patch._pkey(p) == key)
+            self.assertNotEqual(hit["old"].lower(), target.lower(), key)
+
+        # 无其它组可回查时宁可不落盘（绝不写 old == new）
+        saved.clear()
+        fake_p = {"var": "CG", "off": 100, "old": "01020304", "sym": "_Zdead",
+                  "entry_new": "deadbeef", "new": "01020304"}
+        fake_group = {"id": "otahide", "patches": [fake_p]}
+        with mock.patch.dict(car_patch.BY_ID, {"otahide": fake_group}), \
+                mock.patch.object(car_patch, "_layout", return_value={}), \
+                mock.patch.object(car_patch, "_file_sizes", return_value={"CG": "100"}), \
+                mock.patch.object(car_patch.mcu_mod, "_elf_layout", return_value={}), \
+                mock.patch.object(car_patch.mcu_mod, "_sym_off",
+                                  return_value=({"off": 500, "old": "deadbeef", "size": 10}, None)), \
+                mock.patch.object(car_patch.mcu_mod, "_rd", return_value=b"\x00\x00\x00\x00"), \
+                mock.patch.object(car_patch, "_save_layout", side_effect=fake_save):
+            n2, notes2 = car_patch._ensure_layout("otahide", ["CG"], force=True)
+        self.assertEqual(n2, 0)
+        self.assertEqual(saved["otahide"]["map"], {})
+        self.assertTrue(any("未缓存" in x for x in notes2), notes2)
+
+        # 已毒化的 layout.json：_eff_patches 忽略该命中，_reloc_if_unknown 触发重算
+        p = ot[1]
+        key = car_patch._pkey(p)
+        poisoned = {"otahide": {"sz": {"CG": "100"}, "n": 4,
+                                 "map": {key: {"off": 38158704, "old": "c3909090", "new": "c3909090"}}}}
+        with mock.patch.object(car_patch, "_layout", return_value=poisoned):
+            eff = car_patch._eff_patches("otahide")
+        hit = [x for x in eff if x["off"] == p["off"]][0]
+        self.assertEqual(hit["old"], p["old"])
+        self.assertFalse(hit.get("reloc"))
+
+        d = {"sz": {"CG": "100"}, "bt": {}, "og": {}, "mt": {}, "no": {}}
+        with mock.patch.object(car_patch, "_layout", return_value=poisoned), \
+                mock.patch.object(car_patch, "_classify", return_value="unknown"), \
+                mock.patch.object(car_patch, "_ensure_layout", return_value=(1, [])) as ens, \
+                mock.patch.object(car_patch, "_probe", return_value=(d, "")):
+            car_patch._reloc_if_unknown(["otahide"], d)
+        ens.assert_called_once()
+
+    def test_otahide_then_media_apply_and_shared_revert_protection(self):
+        layout = self._fsdcn_layout()
+        with self._lib_env(layout, []) as (mem, enabled, calls):
+            # 先开 otahide：4 字节入口 ret
+            r1 = car_patch.apply_lib("otahide")
+            self.assertTrue(r1["ok"], r1)
+            self.assertEqual(mem[("CG", 38158704)], "c3909090")
+            self.assertEqual(mem[("CG", 50403312)], "c3909090")
+            self.assertEqual(mem[("CG", 41744304)], "c3909090")
+            st1 = car_patch.status(["otahide", "media"])
+            self.assertEqual(st1["groups"]["otahide"]["state"], "on")
+            # 只开 otahide（media 独有剧场 3 处仍 old）时 media 不应误报 partial/on
+            self.assertEqual(st1["groups"]["media"]["state"], "off")
+
+            # 再开 media：共享 3 处读 4 字节 new 应正常通过校验并写入
+            r2 = car_patch.apply_lib("media")
+            self.assertTrue(r2["ok"], r2)
+            st2 = car_patch.status(["otahide", "media"])
+            self.assertEqual(st2["groups"]["media"]["state"], "on")
+            self.assertEqual(st2["groups"]["otahide"]["state"], "on")
+
+            # 回滚 otahide：共享 3 处仍被 media 使用 → 保留；仅还原 extras 没在用的 canUpdate
+            calls.clear()
+            rv = car_patch.revert_lib("otahide")
+            self.assertTrue(rv["ok"], rv)
+            dd_cmds = [c for c in calls if "dd of=" in c]
+            self.assertEqual(len(dd_cmds), 1, dd_cmds)
+            self.assertIn("seek=37540960", dd_cmds[0])
+            for off in (38158704, 50403312, 41744304):
+                self.assertNotIn("seek=%d" % off, dd_cmds[0])
+                self.assertEqual(mem[("CG", off)], "c3909090")
+                self.assertEqual(len(mem[("CG", off)]), 8)
+            self.assertEqual(mem[("CG", 37540960)], "41564155")
+            self.assertNotIn("otahide", enabled)
+            st3 = car_patch.status(["otahide", "media"])
+            self.assertEqual(st3["groups"]["otahide"]["state"], "off")
+            self.assertEqual(st3["groups"]["media"]["state"], "on")
+
+            # 回滚 media：此时共享 3 处无其它启用组 → 全部还原 4 字节原厂字节
+            rv2 = car_patch.revert_lib("media")
+            self.assertTrue(rv2["ok"], rv2)
+            for p in car_patch._eff_patches("media"):
+                self.assertEqual(mem[(p["var"], int(p["off"]))], p["old"].lower())
+            st4 = car_patch.status(["otahide", "media"])
+            self.assertEqual(st4["groups"]["media"]["state"], "off")
+            self.assertEqual(st4["groups"]["otahide"]["state"], "off")
+
+    def test_pure_union_status_requires_enabled_record_even_when_all_bytes_new(self):
+        layout = self._fsdcn_layout()
+        with self._lib_env(layout, []) as (mem, enabled, calls):
+            self.assertTrue(car_patch.apply_lib("extras")["ok"])
+            self.assertTrue(car_patch.apply_lib("media")["ok"])
+            # extras + media 覆盖了 otahide 的 4 处字节，但 otahide 从未启用 → 必须仍报 off
+            st = car_patch.status(["otahide", "extras", "media"])
+            self.assertEqual(st["groups"]["otahide"]["state"], "off")
+            self.assertEqual(st["groups"]["extras"]["state"], "on")
+            self.assertEqual(st["groups"]["media"]["state"], "on")
+
+            # 回滚 media 不能拆掉 extras 仍在用的 canUpdate 共享字节
+            enabled.add("extras")
+            rv = car_patch.revert_lib("media")
+            self.assertTrue(rv["ok"], rv)
+            self.assertEqual(mem[("CG", 37540960)], "31c0c390")
+            self.assertEqual(mem[("CG", 38158704)], "41574156")
+            self.assertEqual(mem[("CG", 50403312)], "55534889")
+            self.assertEqual(mem[("CG", 41744304)], "41554154")
+
+    def test_base_build_states_unchanged_without_shared_offsets(self):
+        with self._lib_env({}, []) as (mem, enabled, calls):
+            r = car_patch.apply_lib("otahide")
+            self.assertTrue(r["ok"], r)
+            st = car_patch.status(["otahide"])
+            self.assertEqual(st["groups"]["otahide"]["state"], "on")
+            self.assertTrue(car_patch.revert_lib("otahide")["ok"])
+            st2 = car_patch.status(["otahide"])
+            self.assertEqual(st2["groups"]["otahide"]["state"], "off")
 
     def test_fixip_cgroup_migration_and_gaveup_ui(self):
         block = ('if [ -d /sys/fs/cgroup/memory/apps ]; then\n'
