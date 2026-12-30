@@ -395,10 +395,13 @@ def _sym_index(ds, st_name):
     return None
 
 
-def _sym_off(path, lay, sym):
-    """符号名 → 文件偏移的入口地址 + 原始 6 字节。
+def _sym_off(path, lay, sym, n=32):
+    """符号名 → 文件偏移的入口地址 + 入口前 n 字节（默认 32 字节）。
 
-    返回 (dict, err)。dict = {"off", "old", "size", "vaddr", "sym"}。
+    以前固定只读 6 字节，导致 12 字节 old（如 theater[0]）永远无法重定位；
+    现在按需读取足够长度，调用方按自己补丁的 old 长度截取。
+    返回 (dict, err)。dict = {"off", "old", "size", "vaddr", "sym"}，old 为实际读到的
+    hex 字符串（可能短于 n，调用方需自行校验长度）。
     """
     dynstr = lay["secs"].get(".dynstr")
     dynsym = lay["secs"].get(".dynsym")
@@ -434,8 +437,13 @@ def _sym_off(path, lay, sym):
     off = _v2f(lay, st_value)
     if off is None:
         return None, "%s 的地址 0x%X 不在任何 PT_LOAD 段内" % (sym, st_value)
-    old = _rd(path, off, 6)
-    if old is None or len(old) < 6:
+    try:
+        n = int(n)
+    except Exception:
+        n = 32
+    n = max(1, n)
+    old = _rd(path, off, n)
+    if old is None or len(old) < 1:
         return None, "读 %s 入口字节失败" % sym
     return {"off": off, "old": old.hex(), "size": st_size, "vaddr": st_value,
             "sym": sym}, None
@@ -457,6 +465,8 @@ def _gui_locate(syms=None, path=None):
         r, err = _sym_off(path, lay, sym)
         if r is None:
             return {"ok": False, "msg": err}
+        r = dict(r)
+        r["old"] = (r.get("old") or "")[:12]   # 保持旧契约：入口 6 字节
         out[key] = r
     return dict(ok=True, **out)
 
@@ -476,7 +486,7 @@ def _locate_qcs_patches():
         if r is None:
             return None, "%s：%s" % (what, err)
         out.append({"id": i, "what": what, "offset": r["off"],
-                    "old": r["old"], "new": ENTRY_TRUE5, "sym": sym})
+                    "old": (r["old"] or "")[:12], "new": ENTRY_TRUE5, "sym": sym})
     return out, None
 
 
@@ -491,6 +501,7 @@ def _patch_sym_entries(path, targets, skip_names=frozenset(), false_names=frozen
     if lay is None:
         return None, "读取 %s 的 ELF 表失败" % path
     plan = []
+    missing = []
     for name, sym in targets:
         if name in skip_names:
             plan.append((name, None, None, "skip(guard)"))
@@ -498,6 +509,7 @@ def _patch_sym_entries(path, targets, skip_names=frozenset(), false_names=frozen
         r, err = _sym_off(path, lay, sym)
         if r is None:
             plan.append((name, None, None, "miss: " + err))
+            missing.append({"name": name, "sym": sym, "error": err})
             continue
         tgt = ENTRY_FALSE5 if name in false_names else ENTRY_TRUE5
         cur5 = (r["old"] or "")[:10]
@@ -527,7 +539,9 @@ def _patch_sym_entries(path, targets, skip_names=frozenset(), false_names=frozen
     written = [{"name": n, "off": off, "ok": got.get(i) == tgt, "bytes": got.get(i)}
                for i, (n, off, tgt) in enumerate(todo)]
     skipped = [{"name": n, "status": st} for (n, off, tgt, st) in plan if st == "skip(guard)" or st.startswith("miss")]
-    return {"ok": all(x["ok"] for x in written), "written": written, "skipped": skipped}, None
+    # 缺失符号不能被静默跳过而误报成功：记录进 missing，并让 ok=False（调用方据此明确失败）
+    return {"ok": all(x["ok"] for x in written) and not missing,
+            "written": written, "skipped": skipped, "missing": missing}, None
 
 
 def _gui_meta():
@@ -1088,13 +1102,17 @@ def apply_webcam_full(do_restart=True):
                 steps.append({"step": "启动 %s" % svc, "ok": rk, "detail": (ro or re_).strip()})
             continue
         n_ok = sum(1 for x in pr["written"] if x["ok"])
-        n_miss = len([s for s in pr["skipped"] if s["status"].startswith("miss")])
+        misslist = pr.get("missing") or []
+        if not misslist:
+            misslist = [{"name": s["name"]} for s in pr["skipped"] if s["status"].startswith("miss")]
+        n_miss = len(misslist)
         guardnames = ",".join(s["name"] for s in pr["skipped"] if s["status"] == "skip(guard)")
         detail = "定位+写入 %d 处通过" % n_ok
         if guardnames:
             detail += "；守卫已覆盖跳过：" + guardnames
         if n_miss:
-            detail += "；%d 个符号缺失" % n_miss
+            detail += "；%d 个符号缺失：%s" % (n_miss, ", ".join(
+                (x.get("name") or "?") for x in misslist))
         steps.append({"step": "%s 能力函数打补丁" % label, "ok": pr["ok"], "detail": detail})
         overall = overall and pr["ok"]
 

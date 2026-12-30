@@ -8,17 +8,21 @@
   python3 qtcarserver.py --bin /tmp/QtCarServer            # 输出 JSON
   python3 qtcarserver.py --bin /tmp/QtCarServer --human    # 人读
 
-依赖 capstone + pyelftools；缺失时自动退回内置偏移表（仅 2026.26.200.11 有效）。
+依赖 capstone + pyelftools；缺失时**只在文件确实符合内置偏移表的原字节（或已打补丁字节）时**
+才退回内置偏移表（仅 2026.26.200.11 非 fsd-cn 构建有效）；否则明确报错并提示本构建
+需安装依赖或用符号自动定位，绝不把非 fsd-cn 的硬编码偏移当作当前文件偏移输出。
 """
 import sys
 import json
 import argparse
+import hashlib
 
 # 已知固件的内置偏移（vaddr -> 文件偏移由 program header 换算，这里直接给文件偏移）
 KNOWN = {
     "2026.26.200.11": {
         "firmware": "2026.26.200.11",
         "source": "builtin",
+        "build": "2026.26.200.11 非 fsd-cn",
         "patches": [
             {"id": 1, "what": "hasMobileDashcamViewer 的 CN 判断", "offset": 0xC183F7,
              "old": "75", "new": "eb", "kind": "jcc"},
@@ -29,6 +33,36 @@ KNOWN = {
         ],
     }
 }
+
+# 已知的 fsd-cn 构建（原厂库哈希），缺少依赖时用于给出明确提示，而不是套用非 fsd-cn 偏移
+FSD_CN_LIB_SHA256 = {
+    "b8a42a8b26f25570ff956c13b3e4ec3e09d75e1d6ce9e91dfd0a30f2aab6f755": "libQtCarGUI.so.1.0.0",
+    "d52430e8b04bf95ffdd68369e8a2b25f45f62deb72f5a84129b39b985883a377": "libQtCarVAPI.so.1.0.0",
+    "6303842dba0919c71e59d0d2ac254556703830b10ca30986b63cec4428e48385": "libQtCarUtils.so.1.0.0",
+}
+
+
+def _sha256(data):
+    return hashlib.sha256(data).hexdigest()
+
+
+def _matches_known(data, entry):
+    """内置偏移表是否是这份文件的偏移：逐处必须命中已知原字节或补丁字节。"""
+    for p in entry["patches"]:
+        off = p["offset"]
+        old = bytes.fromhex(p["old"])
+        new = bytes.fromhex(p["new"])
+        cur = data[off:off + max(len(old), len(new))]
+        if not (cur.startswith(old) or cur.startswith(new)):
+            return False, p
+    return True, None
+
+
+def _load_deps():
+    """加载反汇编依赖；返回 (ELFFile, Cs, CS_ARCH_X86, CS_MODE_64) 或抛异常。"""
+    from elftools.elf.elffile import ELFFile
+    from capstone import Cs, CS_ARCH_X86, CS_MODE_64
+    return ELFFile, Cs, CS_ARCH_X86, CS_MODE_64
 
 SYM_VIEWER = "hasMobileDashcamViewer"
 SYM_ENABLED = "mobileDashcamViewerEnabled"
@@ -147,21 +181,37 @@ def locate(path):
             data = f.read()
     except Exception as e:
         return {"ok": False, "msg": "读不到二进制：%s" % e}
+    sha = _sha256(data)
 
     try:
-        from elftools.elf.elffile import ELFFile
-        from capstone import Cs, CS_ARCH_X86, CS_MODE_64
+        ELFFile, Cs, CS_ARCH_X86, CS_MODE_64 = _load_deps()
     except Exception as e:
-        # 无依赖：回退内置表
+        # 无依赖：只有在文件确实匹配内置表的原/新字节时才回退，绝不把别的构建
+        # （如 fsd-cn）按内置偏移误报
         k = KNOWN.get("2026.26.200.11")
-        if not k:
-            return {"ok": False, "msg": "缺少 capstone/pyelftools，且无内置偏移表：%s" % e}
-        r = dict(k)
-        r.update({"ok": True, "note": "未安装 capstone/pyelftools，使用内置偏移（仅适用 2026.26.200.11）"})
-        return r
+        if k:
+            okk, badp = _matches_known(data, k)
+            if okk:
+                r = dict(k)
+                r.update({"ok": True, "sha256": sha,
+                          "note": "未安装 capstone/pyelftools，使用内置偏移（仅适用 %s）" % k.get("build", "2026.26.200.11")})
+                return r
+            if sha in FSD_CN_LIB_SHA256:
+                return {"ok": False, "sha256": sha,
+                        "msg": ("缺少 capstone/pyelftools（%s）；这是 fsd-cn 构建（%s），"
+                                "内置偏移只对应非 fsd-cn 构建，不能套用。实际补丁已由 "
+                                "mcu_mod 按 .dynsym 符号自动定位；本工具请先 pip install capstone pyelftools"
+                                % (e, FSD_CN_LIB_SHA256[sha]))}
+            return {"ok": False, "sha256": sha,
+                    "msg": ("缺少 capstone/pyelftools（%s），且此文件（sha256=%s）在内置偏移 @0x%X 处"
+                            "既不是已知原字节（%s）也不是已知补丁字节（%s），不能套用非 fsd-cn 内置偏移；"
+                            "请先 pip install capstone pyelftools 后重试（fsd-cn 等新构建请用符号自动定位）"
+                            % (e, sha[:16], badp["offset"], badp["old"], badp["new"]))}
+        return {"ok": False, "msg": "缺少 capstone/pyelftools，且无内置偏移表：%s" % e}
 
     try:
-        with open(path, "rb") as f:
+        import io
+        with io.BytesIO(data) as f:
             elf = ELFFile(f)
             syms = _find_syms(elf)
             if SYM_VIEWER not in syms or SYM_ENABLED not in syms:
@@ -200,7 +250,8 @@ def locate(path):
                             "new": "b801000000c3", "kind": "entry",
                             "at": hex(s["addr"])})
 
-        return {"ok": True, "source": "disasm", "bin_size": len(data), "patches": patches}
+        return {"ok": True, "source": "disasm", "bin_size": len(data), "sha256": sha,
+                "patches": patches}
     except Exception as e:
         return {"ok": False, "msg": "%s" % e}
 

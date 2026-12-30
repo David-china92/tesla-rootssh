@@ -82,6 +82,15 @@ def restore():
             r = {"ok": False, "msg": str(e)}
         ok = bool(r.get("ok"))
         d = r.get("msg") or ""
+        # 构建下整组安全跳过（例如 fsd-cn 的 summon 全部条目未适配）不算恢复失败
+        if not ok and ("没有可应用的补丁条目" in d or "全部安全跳过" in d):
+            steps.append({"step": name, "ok": True, "detail": ("本构建安全跳过：" + d)[:200]})
+            warnings.append("%s 在当前构建安全跳过（未写入）" % name)
+            results.append(r)
+            continue
+        if r.get("skipped"):
+            subs = "；".join(x.get("sub", "") for x in r["skipped"])
+            warnings.append("%s 安全跳过 %d 项：%s" % (name, len(r["skipped"]), subs))
         steps.append({"step": name, "ok": ok, "detail": d[:200]})
         results.append(r)
     bad = [s["step"] for s in steps if not s["ok"]]

@@ -203,9 +203,23 @@ def dump():
     out = []
     editable = 0
     changed = 0
+    live_missing = 0
     for it in items:
         k = it["key"]
-        cur = (live or {}).get(k, it["default"])
+        missing = False
+        if live is not None and k in live:
+            cur = live[k]
+            src = "live"
+        else:
+            cur = it["default"]
+            if live is not None:
+                # 车机 ldvs 里没有这个键（如 fsd-cn 缺 20 个 catalog 键）：
+                # current 回落为 catalog 默认值，但必须明确标记，不伪装成车机实测值
+                missing = True
+                src = "default"
+                live_missing += 1
+            else:
+                src = "offline"
         ini = initial.get(k, None)
         is_changed = (ini is not None and cur != "" and not _bool_same(cur, ini)
                       and str(cur).strip() != str(ini).strip())
@@ -214,9 +228,11 @@ def dump():
         editable += 1
         out.append(dict(key=k, kind=it["kind"], module=it["module"], desc=it["desc"],
                         default=it["default"], current=cur, initial=ini,
-                        changed=is_changed, editable=True))
+                        changed=is_changed, editable=True,
+                        live_missing=missing, source=src))
     return dict(tunnel=up, offline=(live is None), error=err,
-                total=len(items), editable=editable, changed=changed, items=out)
+                total=len(items), editable=editable, changed=changed,
+                live_missing=live_missing, items=out)
 
 
 def export_csv(path):
@@ -224,11 +240,13 @@ def export_csv(path):
     ensure_backup()
     with open(path, "w", newline="", encoding="utf-8-sig") as f:
         w = csv.writer(f)
-        w.writerow(["可改", "原始键名", "当前值", "初读值", "中文说明", "模块", "类别"])
+        w.writerow(["可改", "原始键名", "当前值", "初读值", "中文说明", "模块", "类别", "车机是否有此键"])
         for it in d["items"]:
             w.writerow(["是" if it["editable"] else "否", it["key"], it["current"],
                         it["initial"] if it["initial"] is not None else "",
-                        it["desc"], it["module"], it["kind"]])
+                        it["desc"], it["module"], it["kind"],
+                        "含默认值（本构建无此键）" if it.get("live_missing")
+                        else ("-" if it.get("source") == "offline" else "是")])
     return dict(ok=True, path=path, count=len(d["items"]))
 
 

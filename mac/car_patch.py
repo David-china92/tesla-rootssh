@@ -46,10 +46,71 @@ ALL_IDS = [g["id"] for g in GROUPS] + ["noelon"]
 TITLES = dict([(g["id"], g["title"]) for g in GROUPS])
 TITLES["noelon"] = "禁用后台服务 / 封堵远程执行面"
 DESCS = dict([(g["id"], g["desc"]) for g in GROUPS])
-DESCS["noelon"] = ("把 17 个后台 / 日志 / 直播服务的 run 换成 sleep 桩，"
-                   "并改写 odin 三个网络脚本的参数名，让远程执行链失效。")
+DESCS["noelon"] = ("把车机上实际存在的后台 / 日志 / 直播服务（原版 17 个，fsd-cn 16 个，"
+                   "缺 data-upload-manager）的 run 换成 sleep 桩，并改写 odin 三个网络脚本的参数名，"
+                   "让远程执行链失效。")
 KINDS = dict([(g["id"], "lib") for g in GROUPS])
 KINDS["noelon"] = "noelon"
+
+# 构建识别：按共享库大小区分已知构建（原厂 2026.26.200.11 fsd-cn vs 其它/原版构建）。
+# 只用于选择构建感知的补丁表/跳过条目；具体字节仍逐处 old/new/符号校验。
+PROFILE_FSD_CN = "fsd-cn"
+PROFILE_DEFAULT = "default"
+BUILD_SIZES = {
+    PROFILE_FSD_CN: {"CG": 79864856, "CV": 13733768, "CU": 5391480},
+}
+_PROFILE = PROFILE_DEFAULT
+
+
+def detect_profile(sizes):
+    """按副本文件大小判断构建；匹配 fsd-cn 全部已知尺寸才认定 fsd-cn。"""
+    sz = {}
+    for k, v in (sizes or {}).items():
+        try:
+            sz[k] = int(str(v).strip())
+        except Exception:
+            pass
+    if not sz:
+        return PROFILE_DEFAULT
+    known = BUILD_SIZES[PROFILE_FSD_CN]
+    hit = [k for k in sz if k in known and sz[k] == known[k]]
+    if hit and all(k not in known or sz[k] == known[k] for k in sz):
+        return PROFILE_FSD_CN
+    return PROFILE_DEFAULT
+
+
+def _refresh_profile(vars_):
+    """读副本尺寸并刷新当前构建 profile；读不到时保持现有值。"""
+    global _PROFILE
+    try:
+        sizes = _file_sizes(vars_)
+    except Exception:
+        sizes = {}
+    if sizes:
+        _PROFILE = detect_profile(sizes)
+    return _PROFILE
+
+
+def _entry_for_build(p, profile=None):
+    """按构建解析条目：返回 (生效条目, 跳过原因)；跳过时条目为 None。"""
+    prof = profile or _PROFILE
+    e = dict(p)
+    pb = e.pop("per_build", None) or {}
+    ov = pb.get(prof)
+    if ov is None and prof != PROFILE_DEFAULT and PROFILE_DEFAULT in pb:
+        ov = pb.get(PROFILE_DEFAULT)
+    if ov:
+        e.update(ov)
+    if e.get("skip"):
+        return None, e.get("skip_reason") or ("构建 %s 安全跳过" % prof)
+    if prof in (p.get("skip_builds") or []):
+        return None, p.get("skip_reason") or ("构建 %s 安全跳过" % prof)
+    only = p.get("only_builds")
+    if only and prof not in only:
+        return None, p.get("skip_reason") or ("仅适用构建 %s，当前构建跳过" % ",".join(only))
+    # 清理仅用于调度说明的字段
+    e.pop("per_build", None)
+    return e, None
 
 
 def emit(o):
@@ -116,17 +177,19 @@ def _pkey(p):
     return "%s|%d|%s" % (p["var"], p["off"], p["old"].lower())
 
 
-def _eff_patches(gid):
-    """本组实际生效的补丁表：内置 tesla_groups + layout.json 里记的符号重定位结果。
+def _eff_patches(gid, profile=None):
+    """本组当前构建实际生效的补丁表。
 
-    换构建（如 2026.26.200.11 fsd-cn）时，tesla_groups 的硬编码偏移/原字节对不上；
-    带 `sym`（mangled 导出符号名）的条目按 .dynsym 重新定位过，这里用重定位后的偏移。
+    - 先按构建 profile 应用 per_build 覆盖 / 跳过条目；
+    - 再用 layout.json 里记的符号重定位结果（换构建时按 .dynsym 定位的函数入口）。
     """
     g = BY_ID[gid]
     m = ((_layout().get(gid) or {}).get("map") or {})
     out = []
     for p in g["patches"]:
-        e = dict(p)
+        e, _why = _entry_for_build(p, profile)
+        if e is None:
+            continue
         hit = m.get(_pkey(p))
         if hit:
             e["off"] = int(hit["off"])
@@ -134,6 +197,63 @@ def _eff_patches(gid):
             e["reloc"] = True
         out.append(e)
     return out
+
+
+def _skipped_entries(gid, profile=None):
+    """本组在当前构建下安全跳过的条目列表。"""
+    g = BY_ID[gid]
+    out = []
+    for p in g["patches"]:
+        e, why = _entry_for_build(p, profile)
+        if e is None:
+            out.append({"sub": p.get("sub", ""), "var": p.get("var", ""),
+                        "reason": why})
+    return out
+
+
+def _entry_shared(a, b):
+    """两条补丁是否指向同一处、同一目标字节（跨组共用，可幂等叠加）。
+
+    同一导出符号的条目即使还没重定位（偏移不同）也视为共用；无符号条目按
+    var + off + 长度 + old/new 判定。
+    """
+    if a["var"] != b["var"]:
+        return False
+    an, bn = (a.get("new") or "").lower(), (b.get("new") or "").lower()
+    if an != bn:
+        return False
+    if a.get("sym") and b.get("sym") and a["sym"] == b["sym"]:
+        return True
+    if int(a["off"]) != int(b["off"]):
+        return False
+    return (a.get("old") or "").lower() == (b.get("old") or "").lower()
+
+
+def _entry_shared_with_other(gid, p, exclude_off=False):
+    """本组条目是否与其它库补丁组共用（同位置同目标字节）。"""
+    for other in GROUPS:
+        oid = other["id"]
+        if oid == gid or KINDS.get(oid) != "lib":
+            continue
+        for q in _eff_patches(oid):
+            if _entry_shared(p, q):
+                return True
+    return False
+
+
+def _other_engaged(other_gid, d, group_patches):
+    """其它组是否有「不属于本组任何共享条目」的已打补丁条目 → 它仍依赖共享字节。
+
+    只按字节看共享条目本身无法区分是谁打的：把与本组任一补丁完全相同
+    （同符号同目标字节）的条目都排除，再看该组有没有自己的其它条目处于 new 状态。
+    """
+    for i, q in enumerate(_eff_patches(other_gid)):
+        if any(_entry_shared(gp, q) for gp in group_patches):
+            continue
+        cur = (d.get("bt", {}).get("%s_%d" % (other_gid, i)) or "").lower()
+        if cur == (q.get("new") or "").lower():
+            return True
+    return False
 
 
 def _file_sizes(vars_):
@@ -154,37 +274,48 @@ def _ensure_layout(gid, vars_, force=False):
     返回 (relocated_count, notes)。不动文件内容（只定位），真正的核对在 _probe 之后。
     force=True：忽略 layout.json 里的旧缓存重算（缓存过期，如固件又换回去了）。
     """
+    global _PROFILE
     g = BY_ID[gid]
     all_lay = dict(_layout())
     cur = all_lay.get(gid) or {}
     sizes = _file_sizes(vars_)
+    if sizes:
+        _PROFILE = detect_profile(sizes)
+    prof = _PROFILE
     if cur and cur.get("sz") == sizes and not force:
         return int(cur.get("n") or 0), []
     m = {}
     notes = []
     layc = {}
     for p in g["patches"]:
-        sym = p.get("sym")
+        e, _why = _entry_for_build(p, prof)
+        if e is None:
+            continue
+        sym = e.get("sym")
         if not sym:
             continue
-        var = p["var"]
+        var = e["var"]
         copy = FILES[var]["copy"]
         if var not in layc:
             layc[var] = mcu_mod._elf_layout(copy)
         lay = layc[var]
         if lay is None:
             continue
-        r, err = mcu_mod._sym_off(copy, lay, sym)
+        need = max(32, (len(e["old"]) + 1) // 2)
+        r, err = mcu_mod._sym_off(copy, lay, sym, n=need)
         if r is None:
             notes.append("%s: %s" % (sym, err))
             continue
-        if r["off"] == p["off"]:
+        if r["off"] == e["off"]:
             continue
-        old = (r["old"] or "")[:len(p["old"])]
-        # 只接受入口字节长度一致（_probe 只读 len(new) 字节做比对，old 太长会永不匹配）
-        if len(old) != len(p["old"]):
-            notes.append("%s: 入口字节不够长" % sym)
+        raw_old = (r["old"] or "")
+        # 只接受入口字节足够覆盖本条的 old（_probe 只读 len(new) 字节做比对，
+        # 读短了会永不匹配；同组不同条目 old 长度不同，按本条需要校验）
+        if len(raw_old) < len(e["old"]):
+            notes.append("%s: 入口字节不够长（需 %d 字节，实得 %d）"
+                         % (sym, len(e["old"]) // 2, len(raw_old) // 2))
             continue
+        old = raw_old[:len(e["old"])]
         m[_pkey(p)] = {"off": r["off"], "old": old}
     all_lay[gid] = {"sz": sizes, "n": len(m), "map": m}
     _save_layout(all_lay)
@@ -233,8 +364,10 @@ def _reloc_if_unknown(ids, d):
 
 # ---------------------------------------------------------------- 探测（一次 ssh 拿全）
 
-def _probe(ids):
+def _probe(ids, profile=None):
     """一次 ssh 取回所有组需要的字节与挂载状态。返回 (dict, err)。"""
+    global _PROFILE
+    prof = profile or _PROFILE
     lib_ids = [i for i in ids if KINDS[i] == "lib"]
     vars_ = sorted({p["var"] for i in lib_ids for p in BY_ID[i]["patches"]})
     lines = ["echo __B__"]
@@ -249,7 +382,7 @@ def _probe(ids):
     if lib_ids:
         lines.append("printf 'XP %%s\\n' \"$(cat %s 2>/dev/null || echo NA)\"" % XPIN)
     for gid in lib_ids:
-        for i, p in enumerate(_eff_patches(gid)):
+        for i, p in enumerate(_eff_patches(gid, prof)):
             n = len(p["new"]) // 2
             lines.append("printf 'BT %%s %%s %%s\\n' %s %d \"$(od -An -tx1 -j %d -N %d %s "
                          "2>/dev/null | tr -d ' \\n')\""
@@ -257,6 +390,8 @@ def _probe(ids):
     if "noelon" in ids:
         lines.append("printf 'NS %%s\\n' \"$(grep -l '%s' /etc/sv/*/run 2>/dev/null | wc -l "
                      "| tr -d ' ')\"" % NE_MARK)
+        lines.append("printf 'NT %%s\\n' \"$(for s in %s; do [ -f /etc/sv/$s/run ] "
+                     "&& echo x; done | wc -l | tr -d ' ')\"" % " ".join(NOELON_SVCS))
         lines.append("printf 'NK %%s\\n' \"$([ -f %s ] && echo 1)\"" % NE_STUB)
         for _, base, _o, new in ODIN_FILES:
             lines.append("printf 'NO %%s %%s %%s\\n' %s \"$(grep -c '%s' %s/%s 2>/dev/null)\" "
@@ -287,66 +422,97 @@ def _probe(ids):
             d["xpin"] = p[1]
         elif tag == "NS" and len(p) >= 2:
             d["n_stub"] = p[1]
+        elif tag == "NT" and len(p) >= 2:
+            d["n_target"] = p[1]
         elif tag == "NK" and len(p) >= 2:
             d["stub_file"] = p[1]
         elif tag == "NO" and len(p) >= 4:
             d["no"][p[1]] = (p[2], p[3])
+    if d["sz"]:
+        _PROFILE = detect_profile(d["sz"])
     return d, ""
 
 
 def _classify(g, d):
-    """off / on / staged / partial / unknown"""
-    news = olds = unk = 0
-    for i, p in enumerate(_eff_patches(g["id"])):
-        cur = (d["bt"].get("%s_%d" % (g["id"], i)) or "").lower()
-        if cur == p["new"].lower():
-            news += 1
-        elif cur == p["old"].lower():
-            olds += 1
-        else:
-            unk += 1
-    n = len(g["patches"])
-    if news == n:
-        return "on"
-    if olds == n:
+    """off / on / staged / partial / unknown
+
+    跨组共用同一条目（如 extras 与 drivemodes 重叠的牵引力/TLSSC 项）时，
+    共享字节在设备上只有一份，不能单独证明「本组已应用」：
+    先看本组的非共享条目；非共享条目全 old → off（共享字节是别的组打的，不误报 partial/on），
+    非共享条目有 new 再结合共享条目全 new 才算 on。
+    """
+    gid = g["id"]
+    pats = _eff_patches(gid)
+    if not pats:
         return "off"
-    if unk:
+    uniq, shared = [], []
+    for i, p in enumerate(pats):
+        cur = (d["bt"].get("%s_%d" % (gid, i)) or "").lower()
+        if cur == p["new"].lower():
+            st = "new"
+        elif cur == p["old"].lower():
+            st = "old"
+        else:
+            st = "unknown"
+        (shared if _entry_shared_with_other(gid, p) else uniq).append(st)
+    if "unknown" in uniq or "unknown" in shared:
         return "unknown"
-    return "partial"
+    if not uniq:
+        if shared and all(x == "new" for x in shared):
+            return "on"
+        if shared and all(x == "old" for x in shared):
+            return "off"
+        return "partial"
+    if all(x == "new" for x in uniq):
+        if shared and not all(x == "new" for x in shared):
+            return "partial"
+        return "on"
+    if any(x == "new" for x in uniq):
+        return "partial"
+    return "off"
 
 
 def _state_lib(gid, d):
     g = BY_ID[gid]
     st = _classify(g, d)
-    vars_ = sorted({p["var"] for p in g["patches"]})
+    eff = _eff_patches(gid)
+    skipped = _skipped_entries(gid)
+    vars_ = sorted({p["var"] for p in eff}) if eff else sorted({p["var"] for p in g["patches"]})
     mounted = all(bool(d["mt"].get(v)) for v in vars_)
     if st == "on" and not mounted:
         st = "staged"
-    return {"state": st, "patches": len(g["patches"]), "vars": vars_,
-            "mounted": mounted,
-            "xpin_off": d.get("xpin") in ("0", "NA")}  # NA = 无 xpin 模块，等同已关
+    out = {"state": st, "patches": len(eff), "total_patches": len(g["patches"]),
+           "vars": vars_, "mounted": mounted,
+           "xpin_off": d.get("xpin") in ("0", "NA")}  # NA = 无 xpin 模块，等同已关
+    if skipped:
+        out["skipped"] = skipped
+    return out
 
 
 def _state_noelon(d):
     n = int(d.get("n_stub") or 0)
+    total = int(d.get("n_target") or 0)
     odin_done = True
     for _, base, _o, _n in ODIN_FILES:
         cur, orig = d["no"].get(base, ("0", "0"))
         if (cur or "0") in ("0", ""):
             odin_done = False
-    if n >= 17 and odin_done:
+    if total > 0 and n >= total and odin_done:
         st = "on"
     elif n == 0 and not odin_done:
         st = "off"
     else:
         st = "partial"
-    return {"state": st, "patches": 17 + len(ODIN_FILES), "svc_stubbed": n,
-            "odin_patched": odin_done, "mounted": st == "on"}
+    return {"state": st, "patches": total + len(ODIN_FILES), "svc_stubbed": n,
+            "svc_total": total, "odin_patched": odin_done, "mounted": st == "on"}
 
 
 def status(ids):
     if not tunnel_up():
         return {"ok": False, "msg": "SSH 隧道未连通（先做① U 盘 Root，再启动服务）"}
+    lib_vars = sorted({p["var"] for i in ids if KINDS[i] == "lib" for p in BY_ID[i]["patches"]})
+    if lib_vars:
+        _refresh_profile(lib_vars)
     d, err = _probe(ids)
     if d is None:
         return {"ok": False, "msg": "读取车机状态失败：%s" % err}
@@ -395,11 +561,13 @@ def apply_lib(gid):
     if not ok:
         return {"ok": False, "msg": "复制副本失败：%s" % e, "steps": steps}
 
+    _refresh_profile(vars_)
     # 逐处核对：必须是「原版」或「已打过」之一；对不上说明换构建 → 按 .dynsym 重定位后再核对
     d, err = _probe([gid])
     if d is None:
         return {"ok": False, "msg": "读取副本失败：%s" % err, "steps": steps}
     pats = _eff_patches(gid)
+    skipped = _skipped_entries(gid)
 
     def _bad(ps):
         out = []
@@ -416,6 +584,7 @@ def apply_lib(gid):
         # （车机刷回原构建）→ 一律强制重算（.dynsym 已缓存，纯本地查询，很快）
         nrel, notes = _ensure_layout(gid, vars_, force=True)
         pats = _eff_patches(gid)
+        skipped = _skipped_entries(gid)
         d_new, _ = _probe([gid])
         if d_new is not None:
             d = d_new
@@ -432,6 +601,12 @@ def apply_lib(gid):
                 "checks": [{"id": k + 1, "expect": b, "got": "", "ok": False}
                            for k, b in enumerate(bad[:8])]}
 
+    if not pats:
+        return {"ok": False, "steps": steps,
+                "msg": "本构建下本组没有可应用的补丁条目（全部安全跳过），已中止"}
+    if skipped:
+        steps.append({"step": "本构建安全跳过 %d 项" % len(skipped), "ok": True,
+                      "detail": "；".join("%s（%s）" % (x["sub"], x["reason"]) for x in skipped)[:300]})
     cmds = [_hexdd(FILES[p["var"]]["copy"], p["off"], p["new"]) for p in pats]
     ok, o, e = ssh_ok(" && ".join(cmds), timeout=90)
     steps.append({"step": "写入补丁（%d 处）" % len(pats), "ok": ok,
@@ -473,9 +648,12 @@ def apply_lib(gid):
         steps.append({"step": "重启 %s" % svc, "ok": ok, "detail": (o or e).strip()})
 
     _note_group(gid, True)
-    return {"ok": True,
-            "msg": "已启用「%s」。车机重启后挂载失效，需回本页重跑。" % TITLES[gid],
-            "steps": steps, "checks": checks}
+    msg = "已启用「%s」。车机重启后挂载失效，需回本页重跑。" % TITLES[gid]
+    if skipped:
+        msg += " 本构建安全跳过 %d 项：%s" % (
+            len(skipped), "；".join(x["sub"] for x in skipped))
+    return {"ok": True, "msg": msg,
+            "steps": steps, "checks": checks, "skipped": skipped}
 
 
 # ---------------------------------------------------------------- 回滚（库组）
@@ -483,28 +661,51 @@ def apply_lib(gid):
 def revert_lib(gid):
     g = BY_ID[gid]
     steps = []
+    vars_ = sorted({p["var"] for p in g["patches"]})
+    _refresh_profile(vars_)
     d, err = _probe([gid])
     if d is None:
         return {"ok": False, "msg": "读取副本失败：%s" % err, "steps": steps}
     d, rnotes = _reloc_if_unknown([gid], d)   # 换构建 + 缓存丢失 → 补算后再认字节
     if rnotes:
         steps.append({"step": "按 .dynsym 重定位（换构建）", "ok": True, "detail": "；".join(rnotes)[:200]})
+    skipped = _skipped_entries(gid)
+    if skipped:
+        steps.append({"step": "本构建安全跳过 %d 项" % len(skipped), "ok": True,
+                      "detail": "；".join(x["sub"] for x in skipped)[:200]})
+
+    # 其它组的状态先探测（用于判断共享字节是否仍被别的组需要）
+    others = [x for x in ALL_IDS if KINDS[x] == "lib" and x != gid]
+    d2, _ = _probe(others) if others else ({"bt": {}}, "")
 
     cmds = []
-    for i, p in enumerate(_eff_patches(gid)):
+    kept = 0
+    pats = _eff_patches(gid)
+    for i, p in enumerate(pats):
         cur = (d["bt"].get("%s_%d" % (gid, i)) or "").lower()
-        if cur == p["new"].lower():
-            cmds.append(_hexdd(FILES[p["var"]]["copy"], p["off"], p["old"]))
+        if cur != p["new"].lower():
+            continue
+        # 跨组共用条目：只有「也共用这一处字节」的其它组才可能依赖它；
+        # 若该组还有自己的已打条目（它仍需要这处字节），保留不还原，
+        # 避免回滚 A 组时把 B 组的补丁一起抹掉
+        shared_others = [oid for oid in others
+                         if any(_entry_shared(p, q) for q in _eff_patches(oid))]
+        if shared_others and any(_other_engaged(oid, d2, pats) for oid in shared_others):
+            kept += 1
+            continue
+        cmds.append(_hexdd(FILES[p["var"]]["copy"], p["off"], p["old"]))
     if cmds:
         ok, o, e = ssh_ok(" && ".join(cmds), timeout=90)
         steps.append({"step": "还原原版字节（%d 处）" % len(cmds), "ok": ok,
                       "detail": (o or e).strip()[-200:]})
     else:
-        steps.append({"step": "还原原版字节", "ok": True, "detail": "已无本组补丁字节"})
+        steps.append({"step": "还原原版字节", "ok": True,
+                      "detail": "已无本组独立补丁字节" if not kept else "无"})
+    if kept:
+        steps.append({"step": "保留共用补丁字节（%d 处）" % kept, "ok": True,
+                      "detail": "仍被其它库补丁组使用，未还原"})
 
     # 还有别的组在用这份副本 → 保留挂载；没有 → 卸挂载 + 删副本
-    others = [x for x in ALL_IDS if KINDS[x] == "lib" and x != gid]
-    d2, _ = _probe(others) if others else ({"bt": {}}, "")
     gui_guard = mcu_mod.gui_guard_active()   # A 区哨兵回放的 GUI 守卫也在用 CG 副本
     wf = mcu_mod.webcam_full_active()        # 「能力全放开」也在用 CG/CV 副本
     for var in sorted({p["var"] for p in g["patches"]}):
@@ -564,12 +765,22 @@ def apply_noelon():
         "' /etc/sv/$s/run || { mount --bind " + NE_STUB + " /etc/sv/$s/run && "
         "mount -o remount,bind,exec /etc/sv/$s/run; } ); done; "
         "for s in " + svcs + "; do sv restart $s 2>/dev/null; done; "
-        "grep -l '" + NE_MARK + "' /etc/sv/*/run 2>/dev/null | wc -l"
+        "exp=$(for s in " + svcs + "; do [ -f /etc/sv/$s/run ] && echo x; done | wc -l | tr -d ' '); "
+        "stub=$(grep -l '" + NE_MARK + "' /etc/sv/*/run 2>/dev/null | wc -l | tr -d ' '); "
+        "echo __NE__ $exp $stub"
     )
     ok, o, e = ssh_ok("sh -c " + _q(script), timeout=180)
-    n = (o or "").strip().splitlines()[-1].strip() if ok and (o or "").strip() else "0"
-    steps.append({"step": "禁用 17 个后台服务（桩脚本）", "ok": ok and n == "17",
-                  "detail": "已桩化 %s 个" % n})
+    exp = stub = 0
+    if ok and o:
+        for line in reversed((o or "").strip().splitlines()):
+            parts = line.split()
+            if len(parts) >= 3 and parts[0] == "__NE__" and parts[1].isdigit() and parts[2].isdigit():
+                exp, stub = int(parts[1]), int(parts[2])
+                break
+    # 17 个目标服务里 fsd-cn 没有 data-upload-manager → 以实际存在的 /etc/sv/$s/run 数为准
+    ok_stub = bool(ok) and exp > 0 and stub == exp
+    steps.append({"step": "禁用后台服务（桩脚本）", "ok": ok_stub,
+                  "detail": "已桩化 %d/%d 个实际存在的目标服务" % (stub, exp)})
 
     ens = ["mkdir -p %s" % ODIN_W]
     for orig, base, old, new in ODIN_FILES:
@@ -593,7 +804,7 @@ def apply_noelon():
     if good:
         _note_group("noelon", True)
     return {"ok": good,
-            "msg": "已禁用 17 个后台服务并封堵 odin 远程执行面" if good
+            "msg": ("已禁用 %d 个后台服务并封堵 odin 远程执行面" % exp) if good
                    else "部分步骤未完成，请看明细",
             "steps": steps}
 
@@ -604,7 +815,7 @@ def revert_noelon():
     ok, o, e = ssh_ok("sh -c " + _q(
         "for s in %s; do umount /etc/sv/$s/run 2>/dev/null; sv restart $s 2>/dev/null; done; echo done"
         % svcs), timeout=180)
-    steps.append({"step": "恢复 17 个服务（卸桩并重启）", "ok": ok, "detail": (o or e).strip()[-80:]})
+    steps.append({"step": "恢复后台服务（卸桩并重启）", "ok": ok, "detail": (o or e).strip()[-80:]})
     cmds = ["umount %s 2>/dev/null" % orig for orig, _b, _o, _n in ODIN_FILES]
     cmds += ["rm -f %s/%s" % (ODIN_W, b) for _o2, b, _o, _n in ODIN_FILES]
     ok, o, e = ssh_ok("; ".join(cmds) + "; sv restart odin-engine 2>/dev/null; echo done",

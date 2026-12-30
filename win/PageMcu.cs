@@ -84,8 +84,9 @@ internal static class PageMcu
         gb.Height = 20 + pb.Height + 12;
         y += (gb.Height - 330);
 
-        var subB = Ui.Sub1("各库补丁组共用 /var/car-menu/libGUI.patch 等副本（偏移互不重叠），所以各自启用 / 回滚互不影响；"
-                         + "每次下发都是绝对目标字节，下发前先核对原版字节，不符即中止。");
+        var subB = Ui.Sub1("各库补丁组共用 /var/car-menu/libGUI.patch 等副本；同偏移共用条目（如 extras / drivemodes 重叠的函数）"
+                         + "按同一目标字节幂等处理，回滚时保留其它组仍在用的共用字节；每次下发都是绝对目标字节并先核对原版字节，"
+                         + "不符即中止；fsd-cn 下无法 100% 确认的条目安全跳过并在结果中列出。");
         subB.Location = new Point(0, 0); subB.MaximumSize = new Size(1040, 0); pb.Controls.Add(subB);
 
         var bCgStatus = Ui.Btn("读取现状", 100); bCgStatus.Location = new Point(0, 40); pb.Controls.Add(bCgStatus);
@@ -153,7 +154,8 @@ internal static class PageMcu
         var subC = Ui.Sub1("原理：libApVizGodot 打 18 处 dd 补丁 + 10 处 hook + 注入 lane_smooth 代码页（车道灰底稳定、"
                          + "标线平滑淡入淡出），ap_visualization.zip 改 shader 与三套配色（Type 4 横线修正）。"
                          + "在车机上原地构建（只回传 ELF 头 8 KB + zip 条目，几十 KB），apviz 全程照常跑，"
-                         + "仅最后换挂载那几秒是停的。路口鸟瞰另打 3 块代码（0x141b10 决策块 + 两处跳板）。");
+                         + "仅最后换挂载那几秒是停的。路口鸟瞰：原构建另打 3 块代码（0x141b10 决策块 + 两处跳板）；"
+                         + "fsd-cn 构建自动安全跳过路口鸟瞰（junc_supported=false），其余 SR 增强照常生效。");
         subC.Location = new Point(0, 0); subC.MaximumSize = new Size(1040, 0); pc.Controls.Add(subC);
 
         var sLib = Chip("lib 已挂载", 0, 40); pc.Controls.Add(sLib);
@@ -170,7 +172,8 @@ internal static class PageMcu
         sideBox.SelectedIndex = 1;
         pc.Controls.Add(sideBox);
         var sideHint = Ui.Sub1("左右车道数之和达该值、且停止线距离 0~25 m 时自动切 SR 鸟瞰视角（pose 0x13）");
-        sideHint.Location = new Point(560, 70); pc.Controls.Add(sideHint);
+        sideHint.Location = new Point(560, 70); sideHint.MaximumSize = new Size(480, 0); pc.Controls.Add(sideHint);
+        const string sideHintDefault = "左右车道数之和达该值、且停止线距离 0~25 m 时自动切 SR 鸟瞰视角（pose 0x13）";
 
         var bSrRefresh = Ui.Btn("读取现状", 100); bSrRefresh.Location = new Point(0, 78); pc.Controls.Add(bSrRefresh);
         var bSrApply = Ui.Primary("一键启用 SR 增强", 150); bSrApply.Location = new Point(108, 78); pc.Controls.Add(bSrApply);
@@ -473,7 +476,19 @@ internal static class PageMcu
                 ChipSet(sZip, "zip 已挂载", flags.GetValueOrDefault("md_zip"));
                 ChipSet(sSvc, "apviz 运行中", flags.GetValueOrDefault("svc"));
                 ChipSet(sXpin, "xpin 已关", flags.GetValueOrDefault("xpin_off"));
-                ChipSet(sJunc, "路口鸟瞰", flags.GetValueOrDefault("junc"));
+                bool juncSupported = flags.GetValueOrDefault("junc_supported");
+                if (juncSupported)
+                {
+                    ChipSet(sJunc, "路口鸟瞰", flags.GetValueOrDefault("junc"));
+                    sideHint.Text = sideHintDefault;
+                }
+                else
+                {
+                    sJunc.Text = "○ 路口鸟瞰（本构建跳过）";
+                    sJunc.ForeColor = Ui.Sub;
+                    sJunc.BackColor = Color.FromArgb(44, 45, 49);
+                    sideHint.Text = "当前构建（fsd-cn）不支持路口鸟瞰：启用 SR 增强时会自动安全跳过该部分，不影响其余 SR 增强，门限选择不生效";
+                }
             }
             SetBusy(bsC, cSpin, false);
         }
@@ -552,23 +567,23 @@ internal static class PageMcu
     private static IEnumerable<(string id, string title, string desc)> GroupSeed()
     {
         yield return ("vent", "副驾出风关闭 / 车辆欢迎动画",
-            "把 VehicleUtils::supportsVentShutoff() / supportsVehicleIntro() 改成恒 true，中国区也能关副驾出风、上车播欢迎动画。");
+            "把 VehicleUtils::supportsVentShutoff() 改成恒 true，中国区也能关副驾出风；supportsVehicleIntro() 仅原版构建可用（fsd-cn 已无该符号，安全跳过，不影响出风关闭）。");
         yield return ("theater", "剧场 / 全档位视频 / 剧场全屏 / 个性喇叭",
-            "放开剧场可点与全档位视频播放、挡内剧场全屏按钮、Boombox 个性喇叭的挡位/通话限制。");
+            "放开剧场可点与全档位视频播放、挡内剧场全屏按钮（符号定位，双构建通用）；Boombox 9 处目前仅原版构建可用，fsd-cn 自动安全跳过。");
         yield return ("drivemodes", "加速模式 / 牵引力控制 / TLSSC / 自动换挡 / AP 限速 / USS 十区",
-            "加速模式多一档、牵引力控制滑块恒显示、TLSSC 红绿灯（GUI+VAPI）、自动换挡、AP 速度限制、USS 十区显示。");
+            "牵引力滑块 / TLSSC（GUI+VAPI）/ 自动换挡（GUI+VAPI）/ AP 限速 / USS 十区（符号/双构建表适配）；加速模式 4 处与 TLSSC 国家位图在 fsd-cn 尚未 100% 定位，安全跳过。");
         yield return ("otahide", "关闭 OTA / 屏蔽更新弹窗与图标",
-            "canUpdate 恒返回 0（挡住倒计时与 gostaged），并屏蔽更新弹窗与状态栏更新图标。");
+            "canUpdate 恒返回 0（挡住倒计时与 gostaged）；ScheduleStatusBarItem::updateAvailableChanged / SoftwareUpdateStatusItem::updateIcon / SoftwareUpdateManager::gearChanged 入口置空（按 .dynsym 符号重定位，双构建通用）。");
         yield return ("summon", "智能召唤距离限值 1000m / 配置变化不自动重启",
-            "readDasSmartSummonMessage 把 Travel/Proximity 限值固定 1000.0f；配置变化触发器恒真，改配置不再重启 QtCar 进程。");
+            "readDasSmartSummonMessage 把 Travel/Proximity 限值固定 1000.0f；配置变化触发器恒真，改配置不再重启 QtCar 进程（fsd-cn 两处内部站点待适配，当前安全跳过）。");
         yield return ("fsd", "FSD 控制权 / FSD 全能力放开",
             "VehicleUtils / DasUtils 共 12 个 FSD 相关判定恒 true（GUI + VAPI 各 12 处，共 24 处）：FSD 控制权、批准区域、FSD 应用、允许 FSD 控制、允许自动启用 FSD、驻车启动 FSD、FSD 面板启动、驻车启动偏好、FSD 目的地行为、DAS 驻车启动、DAS 全自动驾驶、DAS 全自动驾驶启用。");
         yield return ("extras", "本车额外可用功能（符号定位）",
-            "按本车 fsd-cn 库符号表重定位：副驾出风关闭 / 牵引力控制滑块 / 智能换挡 / TLSSC 红绿灯 5 项 / 屏蔽 OTA 更新门控。");
+            "按 .dynsym 符号重定位（原版与 fsd-cn 双构建通用）：副驾出风关闭 / 牵引力控制滑块 / 智能换挡 / TLSSC 红绿灯 5 项 / 屏蔽 OTA 更新门控。");
         yield return ("media", "剧场核心 + OTA 图标隐藏（符号定位）",
-            "按本车 fsd-cn 库符号表定位：剧场可点 / 全挡位播放 / 挡内全屏 3 个判定恒 true；软件更新状态栏/图标更新 3 个 UI 方法置空。");
+            "按 .dynsym 符号定位（双构建通用）：剧场可点 / 全挡位播放 / 挡内全屏 3 个判定恒 true；软件更新状态栏/图标更新 3 个 UI 方法置空。");
         yield return ("noelon", "禁用后台服务 / 封堵远程执行面",
-            "把 17 个后台 / 日志 / 直播服务的 run 换成 sleep 桩，并改写 odin 三个网络脚本的参数名，让远程执行链失效。");
+            "把车机上实际存在的后台 / 日志 / 直播服务（原版 17 个，fsd-cn 16 个，缺 data-upload-manager）的 run 换成 sleep 桩，并改写 odin 三个网络脚本的参数名，让远程执行链失效。");
     }
 
     private static string StateText(string s) => s switch

@@ -10,8 +10,9 @@ namespace TeslaRootSSH;
 
 internal static class PageConfig
 {
-    private sealed record Row(string key, string kind, string module, string desc, string def);
+    private sealed record Row(string key, string kind, string module, string desc, string def, bool liveMissing);
     private static readonly List<Row> catalog = new();
+    private static int missingCount = 0;
 
     public static Control Build()
     {
@@ -75,8 +76,15 @@ internal static class PageConfig
                 (mod.SelectedIndex <= 0 || r.module == (string)mod.SelectedItem!) &&
                 (q == "" || r.key.ToLower().Contains(q) || r.desc.Contains(q) || r.module.Contains(q)));
             grid.Rows.Clear();
-            foreach (var r in rows) grid.Rows.Add("是", r.key, BoolText(r.def), r.desc, r.module);
-            countLbl.Text = $"显示 {grid.Rows.Count}/{catalog.Count}";
+            foreach (var r in rows)
+            {
+                int idx = grid.Rows.Add("是", r.key,
+                    r.liveMissing ? BoolText(r.def) + " [默认]" : BoolText(r.def),
+                    r.liveMissing ? r.desc + "（本构建无此键，显示默认值）" : r.desc,
+                    r.module);
+                grid.Rows[idx].Tag = r;
+            }
+            countLbl.Text = $"显示 {grid.Rows.Count}/{catalog.Count}" + (missingCount > 0 ? $"  本构建无 {missingCount}" : "");
         }
         search.TextChanged += (s, e) => Refresh();
         kind.SelectedIndexChanged += (s, e) => Refresh();
@@ -87,7 +95,7 @@ internal static class PageConfig
             status.Text = "读取中…";
             LoadCatalog(); Refresh();
             status.Text = ServiceMgr.PortUp(2200)
-                ? "已连通：当前值为车机真实值"
+                ? ("已连通：当前值为车机真实值" + (missingCount > 0 ? $"（本构建缺少 {missingCount} 个 catalog 键，显示为默认值）" : ""))
                 : "离线：内置配置表已载入，SSH 通道连通后自动读取车机当前值";
         };
         grid.SelectionChanged += (s, e) =>
@@ -96,6 +104,8 @@ internal static class PageConfig
             {
                 var r = grid.SelectedRows[0];
                 detail.Text = $"{r.Cells[1].Value}   [{r.Cells[4].Value}]   {r.Cells[3].Value}";
+                if (r.Tag is Row row && row.liveMissing)
+                    detail.Text += "\r\n⚠️ 本构建的 ldvs 没有此键：当前显示的是 catalog 默认值，并非车机实测值，写入可能无效。";
             }
         };
         void WriteSel(string value)
@@ -151,7 +161,8 @@ internal static class PageConfig
     private static void LoadCatalog()
     {
         catalog.Clear();
-        // 先试车机真实 dump（隧道连通时 current 为真机当前值）
+        missingCount = 0;
+        // 先试车机真实 dump（隧道连通时 current 为真机当前值；live_missing 标记本构建无此键）
         try
         {
             var (rc, o) = Backend.RunPython("car_config.py", "--dump");
@@ -161,9 +172,11 @@ internal static class PageConfig
                 foreach (var it in doc.RootElement.GetProperty("items").EnumerateArray())
                 {
                     string G(string k) => it.TryGetProperty(k, out var v) && v.ValueKind == System.Text.Json.JsonValueKind.String ? (v.GetString() ?? "") : "";
+                    bool missing = it.TryGetProperty("live_missing", out var lm) && lm.ValueKind == System.Text.Json.JsonValueKind.True;
                     var cur = G("current");
                     if (cur == "") cur = G("default");
-                    catalog.Add(new Row(G("key"), G("kind"), G("module"), G("desc"), cur));
+                    catalog.Add(new Row(G("key"), G("kind"), G("module"), G("desc"), cur, missing));
+                    if (missing) missingCount++;
                 }
                 if (catalog.Count > 0) return;
             }
@@ -186,7 +199,7 @@ internal static class PageConfig
                 if (string.IsNullOrWhiteSpace(line)) continue;
                 var a = line.Split('\t');
                 if (a.Length < 4) continue;
-                catalog.Add(new Row(a[0], a.Length > 1 ? a[1] : "", a.Length > 2 ? a[2] : "", a.Length > 3 ? a[3] : "", a.Length > 4 ? a[4] : "false"));
+                catalog.Add(new Row(a[0], a.Length > 1 ? a[1] : "", a.Length > 2 ? a[2] : "", a.Length > 3 ? a[3] : "", a.Length > 4 ? a[4] : "false", false));
             }
             break;
         }
