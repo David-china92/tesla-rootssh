@@ -322,15 +322,19 @@ class TestM2M3M6Fixes(unittest.TestCase):
     def test_restore_skips_duplicate_live_and_warns_noelon_conflict(self):
         called = []
         fake_state = {"mcu": 1, "live": 1, "groups": ["noelon"]}
+        restarted = []
         with mock.patch.object(restore.trs_state, "get", return_value=fake_state), \
                 mock.patch.object(restore.mcu_mod, "tunnel_up", return_value=True), \
                 mock.patch.object(restore, "_detect_custom", return_value={}), \
-                mock.patch.object(restore.mcu_mod, "apply", side_effect=lambda: (called.append("mcu") or {"ok": True, "msg": "ok"})), \
-                mock.patch.object(restore, "_live", side_effect=lambda: (called.append("live") or {"ok": True, "msg": "ok"})), \
-                mock.patch.object(restore.car_patch, "apply_noelon", side_effect=lambda: (called.append("noelon") or {"ok": True, "msg": "ok"})):
+                mock.patch.object(restore.mcu_mod, "apply", side_effect=lambda **kw: (called.append("mcu") or {"ok": True, "msg": "ok"})), \
+                mock.patch.object(restore, "_live", side_effect=lambda **kw: (called.append("live") or {"ok": True, "msg": "ok"})), \
+                mock.patch.object(restore.car_patch, "apply_noelon", side_effect=lambda: (called.append("noelon") or {"ok": True, "msg": "ok"})), \
+                mock.patch.object(restore, "_restart_services_once", side_effect=lambda svcs: (restarted.append(set(svcs)) or {"ok": True, "msg": "ok"})), \
+                mock.patch.object(restore, "_restore_post_restart", return_value={"ok": True, "msg": "ok"}):
             res = restore.restore()
 
-        self.assertEqual(called, ["mcu", "noelon"])
+        self.assertEqual(called, ["noelon", "mcu"])
+        self.assertEqual(restarted, [{"qtcar-carserver", "qtcar", "hermes-livestream"}])
         self.assertTrue(res["ok"])
         self.assertTrue(res.get("warnings"))
         self.assertIn("冲突提示", res["msg"])

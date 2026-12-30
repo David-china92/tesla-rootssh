@@ -3,11 +3,12 @@
 """车机重启后一键恢复已安装的补丁与自定义组件（bind-mount / xpin / 标志文件全丢）。
 
 读 /home/tesla/.trs_state.json（/home 重启保留），把记录里启用过的模块按序重放：
-  1) A 区 哨兵回放（mcu 或 live）
-  2) 摄像头能力全放开（webcam_full）
-  3) 不闪灯（noflash；A 区 apply 已在共享副本上补回，只有单开它时才单跑）
-  4) B 区 库补丁组（groups 里的每个 id，noelon 只做一次）
-  5) C 区 SR 增强（sr 门限值）
+  1) B 区 库补丁组（groups 里的每个 id，noelon 只做一次）——先只写补丁/挂载，不重启
+  2) A 区 哨兵回放（mcu 或 live）、摄像头能力全放开（webcam_full）、
+     不闪灯（noflash；A 区 apply 已在共享副本上补回，只有单开它时才单跑）
+  3) C 区 SR 增强（sr 门限值）
+  4) 所有 QtCar 补丁写完后，统一重启受影响服务一次（不再每组重启）
+  5) 重建录像标志文件 / 刷新摄像头开关（服务重启后）
   6) EAP 无模块（eap）
   7) 自定义组件（不写状态文件，按车机上是否存在自动恢复）：
      - Tailscale（/home/tailscale-kit）
@@ -27,6 +28,7 @@ import eap_mod  # noqa: E402
 import trs_state  # noqa: E402
 
 STEP_TIMEOUT_MS = None
+SERVICE_ORDER = ["qtcar-carserver", "qtcar-vehicle", "qtcar", "hermes-livestream"]
 
 
 def emit(o):
@@ -44,7 +46,7 @@ def _append_steps(steps, res):
 
 
 def _detect_custom():
-    """探测车机上已安装的自定义组件。resolved 只读，不动任何东西。"""
+    """探测车机上已安装的自定义组件。只读，不动任何东西。"""
     cmd = (
         "if [ -f /home/tailscale-kit/bin/tailscaled ]; then echo TAILSCALE=1; else echo TAILSCALE=0; fi; "
         "if [ -f /home/allplay-tesla/autostart.sh ]; then echo ALLPLAY=1; else echo ALLPLAY=0; fi; "
@@ -67,6 +69,72 @@ def _detect_custom():
 def _tail(out, err, n=180):
     s = (out or err or "").strip()
     return s[-n:] if s else ""
+
+
+def _ordered_services(services):
+    s = set(services)
+    return [x for x in SERVICE_ORDER if x in s] + sorted(s - set(SERVICE_ORDER))
+
+
+def _restart_services_once(services):
+    """所有补丁写入/挂载完成后，统一重启 QtCar 相关服务一次。"""
+    svcs = _ordered_services(services)
+    if not svcs:
+        return {"ok": True, "msg": "无需重启", "steps": []}
+    slist = " ".join(svcs)
+    cmd = (
+        "for s in %s; do sv restart $s 2>/dev/null || sv start $s 2>/dev/null; sleep 1; done; "
+        "sleep 8; "
+        "for s in %s; do printf 'SR %%s ' $s; sv status $s 2>/dev/null | head -1; done"
+    ) % (slist, slist)
+    _rc, out, err = mcu_mod.ssh(cmd, timeout=120)
+    by = {}
+    for line in (out or "").splitlines():
+        if line.startswith("SR "):
+            parts = line.split(None, 2)
+            if len(parts) >= 3:
+                by[parts[1]] = parts[2].strip()
+    ok = True
+    details = []
+    for s in svcs:
+        line = by.get(s, "")
+        ok = ok and line.startswith("run:")
+        details.append("%s=%s" % (s, line[:80] or "无状态"))
+    steps = [{"step": "统一重启 QtCar 服务（仅一次）", "ok": ok, "detail": "; ".join(details)[:400]}]
+    if ok and "qtcar" in svcs:
+        ready, det = _wait_qtcar_ready(45)
+        steps.append({"step": "等待 QtCar 显示就绪", "ok": ready, "detail": det})
+        ok = ok and ready
+    return {"ok": ok, "msg": "服务已统一重启并恢复" if ok else "统一重启后服务状态异常：" + "; ".join(details)[:300],
+            "steps": steps}
+
+
+def _restore_post_restart(has_mcu, has_live, webcam_full):
+    """服务重启后再写一次录像标志文件与摄像头 DataValue，避免被重启清理。"""
+    flags = []
+    if has_mcu or webcam_full:
+        flags.append(mcu_mod.FLAG)
+    if webcam_full:
+        flags.append(mcu_mod.FLAG_PHOTO)
+    cmds = []
+    if flags:
+        cmds.append("mkdir -p /tmp/dashcam")
+        for f in flags:
+            cmds.append("printf '\\n' > %s" % f)
+        cmds.append("chown tesla:tesla %s 2>/dev/null" % " ".join(flags))
+        cmds.append("chmod 770 %s 2>/dev/null" % " ".join(flags))
+    if has_mcu or webcam_full:
+        cmds.append("/usr/local/bin/sdv FEATURE_CamViewerServiceEnabled true")
+        cmds.append("/usr/local/bin/sdv GUI_CamViewerServiceEnabled true")
+    if has_mcu or has_live:
+        cmds.append("/usr/local/bin/sdv %s true" % mcu_mod.CAM_DV)
+    if not cmds:
+        return {"ok": True, "msg": "无需刷新摄像头标志", "steps": []}
+    cmds.append("echo POST_OK")
+    ok, out, err = mcu_mod.ssh_ok(" && ".join(cmds), timeout=60)
+    ok = ok and "POST_OK" in (out or "")
+    return {"ok": ok, "msg": "摄像头标志文件与开关已刷新" if ok else "刷新摄像头标志/开关失败：" + _tail(out, err),
+            "steps": [{"step": "刷新摄像头标志/开关", "ok": ok, "detail": _tail(out, err)}]}
 
 
 def _wait_qtcar_ready(timeout=60):
@@ -241,25 +309,46 @@ def restore():
         warnings.append(warn)
         steps.append({"step": "冲突检查（noelon 与实时哨兵）", "ok": True, "detail": warn})
 
-    plan = []
+    need_services = set()
     if has_mcu:
-        # mcu_mod.apply() 第 9 步已经调 apply_live()，live 不用再单独跑一遍
-        plan.append(("A区 哨兵回放", lambda: mcu_mod.apply()))
+        need_services.update(["qtcar-carserver", "qtcar", "hermes-livestream"])
     elif has_live:
-        plan.append(("A区 实时哨兵", lambda: _live()))
+        need_services.add("hermes-livestream")
     if st.get("webcam_full"):
-        plan.append(("摄像头能力全放开", lambda: mcu_mod.apply_webcam_full()))
+        need_services.update(["qtcar-carserver", "qtcar", "qtcar-vehicle"])
     if st.get("noflash") and not has_mcu:
-        # A 区 apply() 共享副本被重置时会自己补回不闪灯字节（第 4b 步），所以 mcu 在就不用单跑；
-        # 单开「能力全放开」/ 只单开不闪灯时，共享副本是新建的，得单独打一次。
-        plan.append(("不闪灯", lambda: mcu_mod.apply_noflash()))
+        need_services.add("qtcar-carserver")
+    for gid in groups:
+        if gid == "noelon" or gid not in car_patch.KINDS:
+            continue
+        for var in car_patch._group_vars(gid):
+            need_services.add(car_patch.FILES[var]["svc"])
+
+    plan = []
+    # 先批量写 B 区库补丁（restart=False），把整轮恢复的 QtCar 重启合并到最后一次
     for gid in groups:
         if gid == "noelon":
             plan.append(("B区 禁用后台服务", lambda: car_patch.apply_noelon()))
         elif gid in car_patch.KINDS:
-            plan.append(("B区 " + (_title(gid)), (lambda g=gid: car_patch.apply_lib(g))))
+            plan.append(("B区 " + (_title(gid)), (lambda g=gid: car_patch.apply_lib(g, restart=False))))
+    if has_mcu:
+        # mcu_mod.apply() 第 9 步已经调 apply_live()，live 不用再单独跑一遍
+        plan.append(("A区 哨兵回放", lambda: mcu_mod.apply(do_restart=False)))
+    elif has_live:
+        plan.append(("A区 实时哨兵", lambda: _live(do_restart=False)))
+    if st.get("webcam_full"):
+        plan.append(("摄像头能力全放开", lambda: mcu_mod.apply_webcam_full(do_restart=False)))
+    if st.get("noflash") and not has_mcu:
+        # A 区 apply() 共享副本被重置时会自己补回不闪灯字节（第 4b 步），所以 mcu 在就不用单跑；
+        # 单开「能力全放开」/ 只单开不闪灯时，共享副本是新建的，得单独打一次。
+        plan.append(("不闪灯", lambda: mcu_mod.apply_noflash(do_restart=False)))
     if st.get("sr"):
         plan.append(("C区 SR 增强", lambda: sr_enhance.apply(side=int(st["sr"]))))
+    if need_services:
+        plan.append(("统一重启 QtCar 服务", lambda: _restart_services_once(need_services)))
+    if has_mcu or has_live or st.get("webcam_full"):
+        plan.append(("刷新摄像头标志/开关",
+                     lambda: _restore_post_restart(has_mcu, has_live, bool(st.get("webcam_full")))))
     if st.get("eap"):
         plan.append(("EAP 无模块", lambda: eap_mod.apply()))
 
@@ -299,8 +388,8 @@ def restore():
             "modules": [n for n, _ in plan], "warnings": warnings}
 
 
-def _live():
-    st, ok = mcu_mod.apply_live()
+def _live(do_restart=True):
+    st, ok = mcu_mod.apply_live(do_restart=do_restart)
     return {"ok": ok, "steps": st, "msg": "实时哨兵已恢复" if ok else "实时哨兵恢复失败"}
 
 

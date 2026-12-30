@@ -1027,6 +1027,11 @@ def apply_live(do_restart=True):
         steps.append({"step": "启动 hermes-livestream", "ok": ok, "detail": (o or e).strip()})
 
     # 5) 打开摄像头的 DataValue（Debug 服务可能刚起，带重试）
+    # do_restart=False 时 hermes 尚未重启，这个值延后到调用方统一重启服务后再写。
+    if not do_restart:
+        steps.append({"step": "打开 %s（延后到统一重启后）" % CAM_DV, "ok": True,
+                      "detail": "deferred"})
+        return steps, True
     cmd = ("i=0; ok=0; while [ $i -lt 10 ]; do "
            "/usr/local/bin/sdv %s true >/dev/null 2>&1; sleep 1; "
            "v=$(/usr/local/bin/lv %s 2>/dev/null); case \"$v\" in *true*) ok=1; break;; esac; "
@@ -1155,7 +1160,7 @@ def apply_webcam_full(do_restart=True):
             steps.append({"step": "%s bind-mount" % label, "ok": mk and "mounted" in (mo2 or ""),
                           "detail": (mo2 or me).strip()})
             overall = overall and mk and ("mounted" in (mo2 or ""))
-        if do_restart or stopped_bin:
+        if do_restart:
             if stopped_bin:
                 rcmd = ("sv start %s 2>/dev/null || sv restart %s 2>/dev/null; sleep 3; "
                         "sv status %s 2>/dev/null | head -1" % (svc, svc, svc))
@@ -1389,9 +1394,6 @@ def apply_noflash(do_restart=True):
         ok, o, e = ssh_ok("sv restart %s 2>/dev/null || sv start %s 2>/dev/null; sleep 8; "
                           "sv status %s 2>/dev/null | head -1" % (SVC, SVC, SVC), timeout=90)
         steps.append({"step": "重启 QtCarServer", "ok": ok, "detail": (o or e).strip()})
-    else:
-        _resume()
-
     bad = [s for s in steps if not s["ok"]]
     if not bad:
         note_state("noflash", True)

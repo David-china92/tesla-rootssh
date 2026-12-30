@@ -75,6 +75,64 @@ class TestRestoreCustomPlan(unittest.TestCase):
         self.assertFalse(res["ok"])
         self.assertIn("没有已安装记录", res["msg"])
 
+    def test_restore_batches_lib_groups_and_restarts_once(self):
+        events = []
+        with mock.patch.object(restore.trs_state, "get",
+                               return_value={"groups": ["media", "summon"]}), \
+                mock.patch.object(restore.mcu_mod, "tunnel_up", return_value=True), \
+                mock.patch.object(restore, "_detect_custom", return_value={}), \
+                mock.patch.object(restore.car_patch, "apply_lib",
+                                  side_effect=lambda gid, restart=True: (
+                                      events.append(("apply", gid, restart))
+                                      or {"ok": True, "msg": gid, "steps": []})), \
+                mock.patch.object(restore, "_restart_services_once",
+                                  side_effect=lambda svcs: (
+                                      events.append(("restart", sorted(svcs)))
+                                      or {"ok": True, "msg": "restarted", "steps": []})):
+            res = restore.restore()
+        self.assertTrue(res["ok"], res)
+        self.assertEqual(events[:2], [("apply", "media", False), ("apply", "summon", False)])
+        self.assertEqual(events[2], ("restart", ["qtcar", "qtcar-vehicle"]))
+        self.assertEqual([e[0] for e in events], ["apply", "apply", "restart"])
+
+    def test_restore_defers_service_restarts_for_mcu_and_refreshes_flags(self):
+        events = []
+        with mock.patch.object(restore.trs_state, "get",
+                               return_value={"mcu": 1, "webcam_full": 1, "groups": ["media", "extras"]}), \
+                mock.patch.object(restore.mcu_mod, "tunnel_up", return_value=True), \
+                mock.patch.object(restore, "_detect_custom", return_value={}), \
+                mock.patch.object(restore.car_patch, "apply_lib",
+                                  side_effect=lambda gid, restart=True: (
+                                      events.append(("apply", gid, restart))
+                                      or {"ok": True, "msg": gid, "steps": []})), \
+                mock.patch.object(restore.mcu_mod, "apply",
+                                  side_effect=lambda **kw: (
+                                      events.append(("mcu", kw.get("do_restart")))
+                                      or {"ok": True, "msg": "mcu", "steps": []})), \
+                mock.patch.object(restore.mcu_mod, "apply_webcam_full",
+                                  side_effect=lambda **kw: (
+                                      events.append(("webcam", kw.get("do_restart")))
+                                      or {"ok": True, "msg": "webcam", "steps": []})), \
+                mock.patch.object(restore, "_restart_services_once",
+                                  side_effect=lambda svcs: (
+                                      events.append(("restart", sorted(svcs)))
+                                      or {"ok": True, "msg": "restarted", "steps": []})), \
+                mock.patch.object(restore, "_restore_post_restart",
+                                  side_effect=lambda *a: (
+                                      events.append(("post", a))
+                                      or {"ok": True, "msg": "post", "steps": []})):
+            res = restore.restore()
+        self.assertTrue(res["ok"], res)
+        self.assertIn(("mcu", False), events)
+        self.assertIn(("webcam", False), events)
+        rest = [e for e in events if e[0] == "restart"]
+        self.assertEqual(len(rest), 1)
+        self.assertEqual(rest[0][1], ["hermes-livestream", "qtcar", "qtcar-carserver", "qtcar-vehicle"])
+        idx_restart = events.index(rest[0])
+        self.assertTrue(all(e[0] in ("apply", "mcu", "webcam") for e in events[:idx_restart]))
+        idx_post = [i for i, e in enumerate(events) if e[0] == "post"][0]
+        self.assertGreater(idx_post, idx_restart)
+
 
 class TestRestoreTailscaleAllPlay(unittest.TestCase):
     def test_tailscale_ok(self):

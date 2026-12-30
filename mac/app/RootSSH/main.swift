@@ -1776,6 +1776,7 @@ struct MCUView: View {
                     VStack(alignment: .leading, spacing: 12) {
                         Text("车机重启后 bind-mount / xpin / 标志文件全丢，但 /home 保留：每次启用都会记进 "
                              + "/home/tesla/.trs_state.json，重启后点这里照单重放（哨兵回放 / 能力全放开 / 库补丁组 / SR / EAP）。"
+                             + "所有 QtCar 补丁写完后统一重启受影响服务一次，不再每个补丁组重启；"
                              + "自定义组件按车机上是否安装自动检测并恢复：Tailscale、车辆模型/全屏 UI、AllPlay。")
                             .font(.caption).foregroundStyle(.secondary)
                         HStack(spacing: 10) {

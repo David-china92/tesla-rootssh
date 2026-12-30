@@ -727,7 +727,7 @@ def status(ids):
 
 # ---------------------------------------------------------------- 启用（库组）
 
-def apply_lib(gid):
+def apply_lib(gid, restart=True):
     g = BY_ID[gid]
     steps = []
 
@@ -841,10 +841,11 @@ def apply_lib(gid):
             return {"ok": False, "msg": "bind-mount 失败（xpin 未关或只读）：%s" % e,
                     "steps": steps}
 
-    for svc in sorted({FILES[v]["svc"] for v in vars_}):
-        ok, o, e = ssh_ok("sv restart %s 2>/dev/null || sv start %s 2>/dev/null; sleep 6; "
-                          "sv status %s 2>/dev/null | head -1" % (svc, svc, svc), timeout=90)
-        steps.append({"step": "重启 %s" % svc, "ok": ok, "detail": (o or e).strip()})
+    if restart:
+        for svc in sorted({FILES[v]["svc"] for v in vars_}):
+            ok, o, e = ssh_ok("sv restart %s 2>/dev/null || sv start %s 2>/dev/null; sleep 6; "
+                              "sv status %s 2>/dev/null | head -1" % (svc, svc, svc), timeout=90)
+            steps.append({"step": "重启 %s" % svc, "ok": ok, "detail": (o or e).strip()})
 
     _note_group(gid, True)
     msg = "已启用「%s」。车机重启后挂载失效，需回本页重跑。" % TITLES[gid]
