@@ -50,7 +50,8 @@ class TestCarDiagFixes(unittest.TestCase):
             st = dict(base, XP=xp)
             with mock.patch.object(SR, "tunnel_up", return_value=True), \
                     mock.patch.object(SR, "_stat_raw", return_value=(st, "")), \
-                    mock.patch.object(SR, "_probe_patched_lib", return_value=True):
+                    mock.patch.object(SR, "_probe_patched_lib", return_value=True), \
+                    mock.patch.object(SR, "_junc_state", return_value=(0, "")):
                 r = SR.status()
             self.assertTrue(r["ok"])
             self.assertEqual(r["flags"]["xpin_off"], expect, f"XP={xp!r}")

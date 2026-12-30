@@ -3,7 +3,7 @@
 
 按原版 lib / zip 的 SHA-256 自动识别构建：
   · 2026.26.200.11（非 fsd-cn）
-  · 2026.26.200.11 fsd-cn（无 AVX/SSE4.1 代码页；路口鸟瞰暂未适配，自动跳过并提示）
+  · 2026.26.200.11 fsd-cn（无 AVX/SSE4.1 代码页；路口鸟瞰纯 SSE2 尾桩，保留 UICarModel 校验）
 不认识的哈希安全中止，不盲改。
 
 上游只发脚本不发产物。老做法是把 3 MB 的库和 155 MB 的资源包拉回本机、本机
@@ -70,7 +70,10 @@ FSD_CN_CODE_SIZE = LSD.FSD_CN_CODE_SIZE
 FSD_CN_STATE_SIZE = LSD.FSD_CN_STATE_SIZE
 FSD_CN_LIB_NEW_SIZE = FSD_CN_CODE + FSD_CN_CODE_SIZE
 FSD_CN_ZIP_NEW_SIZE = 125466891
+FSD_CN_LIB_JUNC_NEW_SIZE = FSD_CN_LIB_NEW_SIZE + LSD.FSD_CN_JUNC_SIZE  # 2 499 861
 FSD_CN_NEW_LIB = "67b33ce44ce2ed502bf35a9f725c759804360887af1fca46898005e7cd72a4e5"
+FSD_CN_NEW_LIB_SIDE2 = "e8d40a967aba6cb063e6d25b89b7e2e6a03703cf8054e673b56fa71baaf10c66"
+FSD_CN_NEW_LIB_SIDE3 = "d9376f392c5b74dcafc3a3cd2575139959022dab0629db941b0acb00b79f2f32"
 
 # 上游 _build_ca.py 的 dd 补丁（文件偏移 + 原字节 + 新字节）
 DDPATCH = [
@@ -175,6 +178,9 @@ def _mk_profile(**kw):
     return kw
 
 
+# 路口鸟瞰（side_min=2/3）的 4 处关键字节：原构建决策块头
+JUNC_KEYHEAD = "c341c685621b0000"
+
 PROFILE_ORIG = _mk_profile(
     id="orig", name="2026.26.200.11", label="2026.26.200.11（非 fsd-cn）",
     orig_lib=ORIG_LIB, orig_zip=ORIG_ZIP,
@@ -184,6 +190,12 @@ PROFILE_ORIG = _mk_profile(
     code_bytes=LSD.code_bytes, symbols=LSD.SYMBOLS,
     ddpatch=DDPATCH, hooks=HOOKS, keychecks=KEYCHECKS,
     junc=True, new_lib=NEW_LIB, new_zip=NEW_ZIP,
+    junc_hash=LSD.JUNC_HASH, junc_lo=LSD.JUNC_LO, junc_hi=LSD.JUNC_HI,
+    junc_keyhead=JUNC_KEYHEAD, junc_va=LSD.JUNC_VA, junc_off=LSD.JUNC_VA - 0x1000,
+    junc_imm=LSD.JUNC_IMM, junc_size=0, junc_tail=False,
+    junc_writes=LSD.junc_writes,
+    junc_trampolines=[(0x141992, "e97af1"), (0x14093b, "e928020000")],
+    junc_new_size=LIB_NEW_SIZE, junc_new_libs={},
 )
 PROFILE_FSD_CN = _mk_profile(
     id="fsd_cn", name="2026.26.200.11 fsd-cn", label="2026.26.200.11 fsd-cn",
@@ -193,7 +205,14 @@ PROFILE_FSD_CN = _mk_profile(
     lib_new_size=FSD_CN_LIB_NEW_SIZE, zip_new_size=FSD_CN_ZIP_NEW_SIZE,
     code_bytes=LSD.fsd_cn_code_bytes, symbols=LSD.FSD_CN_SYMBOLS,
     ddpatch=FSD_CN_DDPATCH, hooks=FSD_CN_HOOKS, keychecks=FSD_CN_KEYCHECKS,
-    junc=False, new_lib=FSD_CN_NEW_LIB, new_zip=None,
+    junc=True, new_lib=FSD_CN_NEW_LIB, new_zip=None,
+    junc_hash=LSD.FSD_CN_JUNC_HASH, junc_lo=LSD.FSD_CN_JUNC_LO, junc_hi=LSD.FSD_CN_JUNC_HI,
+    junc_keyhead=LSD.FSD_CN_JUNC_KEYHEAD, junc_va=LSD.FSD_CN_JUNC_VA, junc_off=LSD.FSD_CN_JUNC_VA,
+    junc_imm=LSD.FSD_CN_JUNC_IMM, junc_size=LSD.FSD_CN_JUNC_SIZE, junc_tail=True,
+    junc_writes=LSD.fsd_cn_junc_writes,
+    junc_trampolines=[(va - 0x1000, newhex) for va, _oldhex, newhex in LSD.FSD_CN_JUNC_TRAMPOLINES],
+    junc_new_size=FSD_CN_LIB_JUNC_NEW_SIZE,
+    junc_new_libs={2: FSD_CN_NEW_LIB_SIDE2, 3: FSD_CN_NEW_LIB_SIDE3},
 )
 PROFILES = {p["id"]: p for p in (PROFILE_ORIG, PROFILE_FSD_CN)}
 
@@ -235,7 +254,8 @@ def detect_build_info(lib_sha, zip_sha, lib_size, zip_size, probe_ok=None):
             lib_p, lib_state = p, "orig"
             break
     if lib_p is None and lib_size:
-        cands = [p for p in PROFILES.values() if p["lib_new_size"] == lib_size]
+        cands = [p for p in PROFILES.values()
+                 if lib_size in (p["lib_new_size"], p.get("junc_new_size"))]
         if len(cands) == 1 and (probe_ok is None or probe_ok(cands[0])):
             lib_p, lib_state = cands[0], "patched"
     zip_p, zip_state = None, "unknown"
@@ -268,20 +288,17 @@ def detect_build_info(lib_sha, zip_sha, lib_size, zip_size, probe_ok=None):
             "lib_profile": lib_p["id"], "zip_profile": zip_p["id"], "reason": ""}
 
 
-# 路口鸟瞰（side_min=2/3）的 4 处关键字节：决策块头、决策块里的立即数、两处跳板
-JUNC_KEYHEAD = "c341c685621b0000"
-
-
 def _keylist(side=2, profile=None):
     """基础 6 处 + 路口鸟瞰 4 处（side=0 或该构建未适配路口鸟瞰时不含）。"""
     p = _profile(profile)
     ks = list(p["keychecks"])
     if side and p["junc"]:
-        off = LSD.JUNC_VA - 0x1000
-        ks += [(off, 8, JUNC_KEYHEAD),
-               (off + LSD.JUNC_IMM, 1, "%02x" % side),
-               (0x141992, 3, "e97af1"),
-               (0x14093b, 5, "e928020000")]
+        off = p["junc_off"]
+        jhead = p["junc_keyhead"]
+        ks += [(off, len(jhead) // 2, jhead),
+               (off + p["junc_imm"], 1, "%02x" % side)]
+        for toff, thex in p["junc_trampolines"]:
+            ks.append((toff, len(thex) // 2, thex))
     return ks
 
 
@@ -332,12 +349,16 @@ def _records(profile=None):
     return recs
 
 
-def _elf_writes(head, size, profile=None):
+def _elf_writes(head, size, profile=None, side=0):
     """原版 ELF 头（≥8 KB）+ 文件长度 → 新段表 / 代码页写入 [(off, bytes)]。
-    约束与上游 smooth.py 的 build() 一致，不符就抛错（换固件时不会改坏文件）。"""
+    约束与上游 smooth.py 的 build() 一致，不符就抛错（换固件时不会改坏文件）。
+    side=2/3 且构建启用尾桩（junc_tail=True）时，同步扩大新代码页 PT_LOAD 的 filesz/memsz。"""
+    if side not in (0, 2, 3):
+        raise ValueError("side 只能是 0、2 或 3（实得 %r）" % (side,))
     p = _profile(profile)
     PH_, CODE_, STATE_ = p["ph"], p["code"], p["state"]
     CODE_SIZE_, STATE_SIZE_ = p["code_size"], p["state_size"]
+    tail_extra = p.get("junc_size", 0) if (side and p.get("junc") and p.get("junc_tail")) else 0
     code = p["code_bytes"]()
     if len(code) != CODE_SIZE_:
         raise ValueError("代码页长度不符：%d != %d" % (len(code), CODE_SIZE_))
@@ -354,6 +375,8 @@ def _elf_writes(head, size, profile=None):
     hsize = (e_phnum + 1) * ph.size
     if not (size < PH_ and PH_ + hsize <= CODE_ and 0 < STATE_SIZE_ <= PH_ - STATE_):
         raise ValueError("段表/代码页布局超出预期（文件 %d 字节）" % size)
+    if tail_extra and CODE_ + CODE_SIZE_ + tail_extra > ((CODE_ + CODE_SIZE_ + 0xFFF) & ~0xFFF):
+        raise ValueError("路口鸟瞰尾桩超出代码页末尾页界")
     headers[0][2:7] = [PH_, PH_, PH_, hsize, hsize]
     rw = [h for h in headers if h[0] == 1][-1]
     if rw[1] != 6:
@@ -361,8 +384,8 @@ def _elf_writes(head, size, profile=None):
     if rw[3] + rw[6] != STATE_:
         raise ValueError("RW 段尾 0x%x 与 .state 0x%x 不符" % (rw[3] + rw[6], STATE_))
     rw[6] += STATE_SIZE_
-    headers.append([1, 5, PH_, PH_, PH_, CODE_ + CODE_SIZE_ - PH_,
-                    CODE_ + CODE_SIZE_ - PH_, 4096])
+    code_span = CODE_ + CODE_SIZE_ + tail_extra - PH_
+    headers.append([1, 5, PH_, PH_, PH_, code_span, code_span, 4096])
     table = b"".join(ph.pack(*h) for h in headers)
     return [(32, struct.pack("<Q", PH_)),
             (56, struct.pack("<H", e_phnum + 1)),
@@ -370,9 +393,10 @@ def _elf_writes(head, size, profile=None):
             (CODE_, code)]
 
 
-def _junc_check_region(buf):
-    """原版相机区（0x140540..0x141caf）哈希必须等于上游 CAMERA_HASH。buf 是整库或该区字节。"""
-    return sha(buf) == LSD.JUNC_HASH
+def _junc_check_region(buf, profile=None):
+    """原版相机区哈希必须等于该构建基线哈希（orig 取自上游 CAMERA_HASH，fsd-cn 取自实测样本）。"""
+    p = _profile(profile)
+    return sha(buf) == p["junc_hash"]
 
 
 def build_lib(stock, side=2, profile=None):
@@ -391,10 +415,12 @@ def build_lib(stock, side=2, profile=None):
         if sha(stock) != p["orig_lib"]:
             raise ValueError("原版库哈希不符：本机 %s，%s 构建要求 %s…"
                              % (sha(stock)[:16], p["label"], p["orig_lib"][:16]))
+    if side not in (0, 2, 3):
+        raise ValueError("side 只能是 0、2 或 3（实得 %r）" % (side,))
     log = ["构建：%s" % p["label"]]
-    if p["junc"]:
-        lo, hi = LSD.JUNC_LO, LSD.JUNC_HI   # 上游是对字节数组切片：这是文件偏移，不减 0x1000
-        if not _junc_check_region(stock[lo:hi]):
+    if side and p["junc"]:
+        lo, hi = p["junc_lo"], p["junc_hi"]   # 文件偏移，不减 0x1000
+        if not _junc_check_region(stock[lo:hi], p):
             raise ValueError("原版相机区哈希不符（固件版本不对？）：%s" % sha(stock[lo:hi])[:16])
     d = bytearray(stock)
     for name, off, old, new in _records(p):
@@ -407,7 +433,7 @@ def build_lib(stock, side=2, profile=None):
                              % (name, off, old.hex(), cur.hex()))
         d[off:off + len(new)] = new
         log.append("%s ok" % name)
-    writes = _elf_writes(bytes(d[:8192]), len(d), p)
+    writes = _elf_writes(bytes(d[:8192]), len(d), p, side=side)
     need = max(o + len(b) for o, b in writes)
     if len(d) < need:
         d.extend(bytes(need - len(d)))
@@ -415,9 +441,13 @@ def build_lib(stock, side=2, profile=None):
         d[o:o + len(blob)] = blob
     if side:
         if p["junc"]:
-            for off, blob in LSD.junc_writes(side):
+            jw = p["junc_writes"](side)
+            jneed = max(o + len(b) for o, b in jw)
+            if len(d) < jneed:
+                d.extend(bytes(jneed - len(d)))
+            for off, blob in jw:
                 d[off:off + len(blob)] = blob
-            log.append("路口鸟瞰 side_min=%d（3 块）" % side)
+            log.append("路口鸟瞰 side_min=%d（%d 块）" % (side, len(jw)))
         else:
             log.append("路口鸟瞰：%s 暂未适配，已跳过（side=%d）" % (p["label"], side))
     log.append("代码页 %d 字节；hook %d 处；产物 %d 字节"
@@ -560,28 +590,38 @@ def build_zip(stock, profile=None):
 
 # ---------------------------------------------------------------- 车机侧：读
 
-def _junc_state():
-    """读决策块前 23 字节 + 两处跳板，判断路口鸟瞰是否打上（返回 (0/2/3, 原始串)）。"""
-    cmd = ("echo __J__; echo J0 $(od -An -tx1 -j %d -N 23 %s 2>/dev/null | tr -d ' \\n'); "
-           "echo J1 $(od -An -tx1 -j %d -N 7 %s 2>/dev/null | tr -d ' \\n'); "
-           "echo J2 $(od -An -tx1 -j %d -N 10 %s 2>/dev/null | tr -d ' \\n'); echo __E__"
-           % (LSD.JUNC_VA - 0x1000, LIB, 0x141992, LIB, 0x14093b, LIB))
+def _junc_state(profile=None):
+    """读决策块头+立即数与两处跳板，判断路口鸟瞰是否打上（返回 (0/2/3, 原始串)）。"""
+    p = _profile(profile)
+    if not p.get("junc"):
+        return 0, ""
+    joff = p["junc_off"]
+    jhead = p["junc_keyhead"]
+    jimm = p["junc_imm"]
+    j0_len = jimm + 1
+    (t1_off, t1_exp), (t2_off, t2_exp) = p["junc_trampolines"]
+    t1_len = max(len(t1_exp) // 2, 7)
+    t2_len = max(len(t2_exp) // 2, 10)
+    cmd = ("echo __J__; echo J0 $(od -An -tx1 -j %d -N %d %s 2>/dev/null | tr -d ' \\n'); "
+           "echo J1 $(od -An -tx1 -j %d -N %d %s 2>/dev/null | tr -d ' \\n'); "
+           "echo J2 $(od -An -tx1 -j %d -N %d %s 2>/dev/null | tr -d ' \\n'); echo __E__"
+           % (joff, j0_len, LIB, t1_off, t1_len, LIB, t2_off, t2_len, LIB))
     ok, o, e = ssh_ok(cmd, timeout=60)
     if not ok or "__J__" not in (o or ""):
         return 0, ""
     body = o.split("__J__", 1)[1].split("__E__", 1)[0]
     d = {}
     for line in body.splitlines():
-        p = line.split()
-        if len(p) == 2 and p[0] in ("J0", "J1", "J2"):
-            d[p[0]] = p[1].lower()
+        parts = line.split()
+        if len(parts) == 2 and parts[0] in ("J0", "J1", "J2"):
+            d[parts[0]] = parts[1].lower()
     j0 = d.get("J0", "")
-    if not j0.startswith(JUNC_KEYHEAD) or len(j0) < 2 * (LSD.JUNC_IMM + 1):
+    if not j0.startswith(jhead) or len(j0) < 2 * (jimm + 1):
         return 0, j0
-    if d.get("J1", "")[:6] != "e97af1" or d.get("J2", "")[:10] != "e928020000":
+    if d.get("J1", "")[:len(t1_exp)] != t1_exp or d.get("J2", "")[:len(t2_exp)] != t2_exp:
         return 0, j0
     try:
-        sm = int(j0[2 * LSD.JUNC_IMM:2 * LSD.JUNC_IMM + 2], 16)
+        sm = int(j0[2 * jimm:2 * jimm + 2], 16)
     except ValueError:
         return 0, j0
     return (sm if sm in (2, 3) else 0), j0
@@ -697,8 +737,8 @@ def status():
     info = detect_build_info(lib_sha, zip_sha, lib_size, zip_size, probe)
     prof = info.get("profile")
     jside = 0
-    if prof is not None and prof["junc"]:
-        jside, _jraw = _junc_state()
+    if prof is not None and prof["junc"] and info["lib_state"] == "patched":
+        jside, _jraw = _junc_state(prof)
     bits = []
     if lib_sha:
         bits.append("lib " + {"orig": "原版", "patched": "已打补丁"}.get(info["lib_state"], "未知"))
@@ -895,6 +935,8 @@ def _fail(steps, msg, restore=None):
 def apply(do_restart=True, side=2):
     """一键启用。**构建全程 apviz 照常跑**，只有最后换挂载那几秒是停的。
     side = 路口鸟瞰门限（左右车道数之和 2 或 3）；0 = 不开路口鸟瞰。"""
+    if side not in (0, 2, 3):
+        return {"ok": False, "msg": "路口鸟瞰门限无效：%r（只允许 0、2、3）" % (side,)}
     if not tunnel_up():
         return {"ok": False, "msg": "SSH 隧道未连通（先做① U 盘 Root，再启动服务）"}
     steps = []
@@ -974,24 +1016,25 @@ def apply(do_restart=True, side=2):
         if herr:
             step("读取 ELF 头", False, herr)
             return fail("读取 ELF 头失败：%s" % herr)
-        lib_w = _elf_writes(head, size, prof)
+        lib_w = _elf_writes(head, size, prof, side=side)
     except Exception as ex:
         step("解析 ELF 结构", False, ex)
         return fail("ELF 结构不符合预期：%s" % ex)
 
-    # 路口鸟瞰要改相机区（0x140540..0x141caf）——先回读这一小段（约 6 KB）核对
-    # 上游 CAMERA_HASH，不吻合就说明固件版本不对，此时还没动任何字节。
-    # fsd-cn 尚未适配路口鸟瞰：安全跳过并明确提示，绝不套用旧偏移。
+    # 路口鸟瞰要改相机区——先回读该构建对应区段（5~6 KB）核对基线哈希，
+    # 不吻合就说明固件版本不对，此时还没动任何字节。
     if side and prof["junc"]:
-        cam, cerr = _read(LIB, LSD.JUNC_LO, LSD.JUNC_HI - LSD.JUNC_LO, timeout=120)
+        jlo, jhi = prof["junc_lo"], prof["junc_hi"]
+        jlen = jhi - jlo
+        cam, cerr = _read(LIB, jlo, jlen, timeout=120)
         if cerr:
             step("回读相机区", False, cerr)
             return fail("回读相机区失败：%s" % cerr)
-        if len(cam) != LSD.JUNC_HI - LSD.JUNC_LO or not _junc_check_region(cam):
+        if len(cam) != jlen or not _junc_check_region(cam, prof):
             step("核对相机区哈希", False, sha(cam)[:16] if cam else "空")
             return fail("相机区哈希不符（期望 %s，实得 %s）—— 固件版本不对，未改任何字节"
-                                % (LSD.JUNC_HASH[:16], (sha(cam)[:16] if cam else "空")))
-        step("核对相机区哈希", True, "6 KB 与上游 CAMERA_HASH 一致")
+                                % (prof["junc_hash"][:16], (sha(cam)[:16] if cam else "空")))
+        step("核对相机区哈希", True, "%d B 与基线哈希一致" % jlen)
     elif side:
         step("路口鸟瞰", True, "%s 暂未适配路口鸟瞰，已安全跳过（side=%d 未应用）"
              % (prof["label"], side))
@@ -1043,7 +1086,7 @@ def apply(do_restart=True, side=2):
         return fail("写段表/代码页失败：%s" % det)
 
     if side and prof["junc"]:
-        jw = LSD.junc_writes(side)
+        jw = prof["junc_writes"](side)
         ok, det = _run_dd(NA, jw)
         step("dd 写路口鸟瞰 %d 块（side≥%d）" % (len(jw), side), ok, det)
         if not ok:
@@ -1061,11 +1104,12 @@ def apply(do_restart=True, side=2):
         step("校验副本尺寸", False, "取不到副本尺寸")
         return fail("取不到副本尺寸")
     lib_size, zip_size = int(p[1]), int(p[2])
-    if lib_size != prof["lib_new_size"] or zip_size != prof["zip_new_size"]:
+    expect_lib_size = prof["junc_new_size"] if (side and prof["junc"]) else prof["lib_new_size"]
+    if lib_size != expect_lib_size or zip_size != prof["zip_new_size"]:
         step("校验副本尺寸", False, "lib %d (期望 %d) / zip %d (期望 %d)"
-             % (lib_size, prof["lib_new_size"], zip_size, prof["zip_new_size"]))
+             % (lib_size, expect_lib_size, zip_size, prof["zip_new_size"]))
         return fail("副本尺寸不对：lib %d / zip %d（期望 %d / %d）"
-                           % (lib_size, zip_size, prof["lib_new_size"], prof["zip_new_size"]))
+                           % (lib_size, zip_size, expect_lib_size, prof["zip_new_size"]))
     step("校验副本尺寸", True, "lib %d B / zip %d B" % (lib_size, zip_size))
 
     kc_side = side if prof["junc"] else 0
@@ -1073,7 +1117,7 @@ def apply(do_restart=True, side=2):
     if not kc_ok:
         step("副本关键字节自检", False, "; ".join(kc_lines)[:180])
         return fail("副本关键字节自检没过（固件版本不对？）：%s" % "; ".join(kc_lines)[:200])
-    step("副本关键字节自检", True, "%d/%d 与上游一致%s" % (len(kc_lines), len(kc_lines), "（含路口鸟瞰 side≥%d）" % side if kc_side else ""))
+    step("副本关键字节自检", True, "%d/%d 与基线一致%s" % (len(kc_lines), len(kc_lines), "（含路口鸟瞰 side≥%d）" % side if kc_side else ""))
 
     # 6) 换挂载：apviz 唯一停着的一段
     ok, o, e = ssh_ok("mv -f %s %s && mv -f %s %s && chmod 644 %s %s && echo MOVED"
@@ -1121,7 +1165,7 @@ def apply(do_restart=True, side=2):
             trs_state.set_sr(int(side) or 0)
         except Exception:
             pass
-    expect_lib = prof.get("new_lib") or ""
+    expect_lib = ((prof.get("junc_new_libs") or {}).get(side) if (side and prof["junc"]) else None) or prof.get("new_lib") or ""
     msg = ("已启用 SR 显示增强（构建：%s；车机重启后挂载失效，需回本页重跑）" % prof["label"]
            if good else "挂载后校验不一致，请看明细")
     if good and side and not prof["junc"]:

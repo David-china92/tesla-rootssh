@@ -261,7 +261,7 @@ C 区 SR 显示增强（`sr_enhance.py` + `lane_smooth_data.py`）：**在车机
 
 **持久副本跨固件 OTA 校验与旧路径清理**：`/home` 重启保留，副本在固件 OTA 后仍会留在 `/home/tesla/car-menu`，所以 `orig_meta.json` 记录每个原厂库的 `size:mtime` 指纹；目标库未挂载且副本指纹与当前 `/usr` 原厂库不符（或没有记录）时，自动删除陈旧的 `lib*.patch` / `layout.json` / `gui_guard.json` / `noflash.off` 并按当前原厂库重建，构建识别在未挂载时也以原厂库尺寸为准（避免旧固件 `.so` 被挂到新固件上导致 QtCar 崩溃）。同时自动清理旧版本遗留的 `/var/car-menu`：先卸载来自该路径的挂载层（`umount` 失败 `-l` 兜底），无残留后删目录，释放 `/var` 空间并避免「写新副本、内核仍挂旧副本」错位。一键恢复把整轮 QtCar 补丁的 `sv restart` 合并为一次（只按实际成功写入/挂载的模块动态收集受影响服务），`noelon` 放在 A 区（`mcu`/`live`）之后避免污染 `/tmp/hl_run.orig` 备份；模型注册（`register.sh`）导致 QtCar 重启后自动补跑一次标志/开关刷新。
 
-C 区还有**路口鸟瞰**（上游 `junction_camera.py`）：左右车道数之和 ≥ 门限（`--side` 2 / 3，0 关）且停止线距离 0~25 m 时，自动切 SR 鸟瞰视角（camera pose 0x13），并绕开 3 s 视角锁定。实现是把上游 keystone 汇编的 3 块（0x141b10 的 129 B 决策块 + 0x142992 / 0x14193b 两处跳板）固化成数据写进 `lane_smooth_data.py`（`junc_code` / `junc_writes`），运行时不再需要 keystone；`--side` 只改代码块里那一个立即数字节。启用前先回读原版相机区 0x140540..0x141caf（约 6 KB）比对上游 `CAMERA_HASH`，不符即中止、不动任何字节；关键字节自检 6 → 10 处。
+C 区还有**路口鸟瞰**（上游 `junction_camera.py`）：左右车道数之和 ≥ 门限（`--side` 2 / 3，0 关）且停止线距离 0~25 m 时，自动切 SR 鸟瞰视角（camera pose 0x13），并绕开 3 s 视角锁定。实现固化在 `lane_smooth_data.py`（运行时不再需要 keystone）：原构建使用上游 129 B 决策块（`0x141b10`）+ `0x142992` / `0x14193b` 两处跳板；`2026.26.200.11 fsd-cn` 使用纯 SSE2 尾桩（`0x2624a0`，117 B，产物 `2,499,861 B`）+ `0x140b22` / `0x13fb22` 两处跳板（保留原厂 `UICarModel` 掩码 `0x109` 校验，覆盖 Model 3 / Y / Cybertruck；不碰 `xmm0` / `mPose+2`）；`--side` 只改代码块里那一个立即数字节。启用前先回读对应原版相机区（原构建 `0x140540..0x141caf`，`fsd-cn` `0x13e765..0x13fb55`）比对基线哈希，不符即中止、不动任何字节；关键字节自检 6 → 10 处。
 
 > 两组都**只在固件 `2026.26.200.11` 上验证过**；换固件前先在真机用「读取现状」比对哈希，不要盲点启用。
 

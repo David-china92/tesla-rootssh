@@ -141,6 +141,16 @@ class TestBuildProfiles(unittest.TestCase):
         self.assertTrue(info["supported"])
         self.assertEqual(info["profile"]["id"], "fsd_cn")
         self.assertEqual((info["lib_state"], info["zip_state"]), ("patched", "patched"))
+        # mounted patched fsd-cn with junction bird's-eye tail stub (side=2/3)
+        info = SR.detect_build_info("cc" * 32, "dd" * 32, SR.FSD_CN_LIB_JUNC_NEW_SIZE,
+                                    SR.FSD_CN_ZIP_NEW_SIZE,
+                                    probe_ok=lambda p: p["id"] == "fsd_cn")
+        self.assertTrue(info["supported"])
+        self.assertEqual(info["profile"]["id"], "fsd_cn")
+        self.assertEqual((info["lib_state"], info["zip_state"]), ("patched", "patched"))
+        info = SR.detect_build_info("cc" * 32, "dd" * 32, SR.FSD_CN_LIB_JUNC_NEW_SIZE,
+                                    SR.FSD_CN_ZIP_NEW_SIZE, probe_ok=lambda p: False)
+        self.assertFalse(info["supported"])
         # patched size but key bytes don't match -> reject
         info = SR.detect_build_info("cc" * 32, "dd" * 32, SR.FSD_CN_LIB_NEW_SIZE,
                                     SR.FSD_CN_ZIP_NEW_SIZE, probe_ok=lambda p: False)
@@ -193,8 +203,10 @@ class TestTablesAndCodePage(unittest.TestCase):
             b"\x48\x8d\xb4\x24\x80\x00\x00\x00"))
         self.assertTrue(code[LSD.FSD_CN_SYMBOLS["second"] - LSD.FSD_CN_CODE:].startswith(
             b"\x44\x0f\x29\x44\x24\x08"))
-        # fsd-cn has no junction_camera adaptation -> keylist never adds junc bytes
-        self.assertEqual(len(SR._keylist(2, SR.PROFILE_FSD_CN)), 6)
+        # both builds add 4 keychecks when junction bird's-eye is enabled
+        self.assertEqual(len(SR._keylist(0, SR.PROFILE_FSD_CN)), 6)
+        self.assertEqual(len(SR._keylist(2, SR.PROFILE_FSD_CN)), 10)
+        self.assertEqual(len(SR._keylist(3, SR.PROFILE_FSD_CN)), 10)
         self.assertEqual(len(SR._keylist(2, SR.PROFILE_ORIG)), 10)
 
     def test_fsd_code_page_zero_avx_and_ranges(self):
@@ -361,10 +373,10 @@ class TestOfflineFsdPatch(unittest.TestCase):
             raise unittest.SkipTest("fsd-cn lib sample hash mismatch")
 
     def test_build_lib_end_to_end_headers_patches_hooks(self):
-        out, log = SR.build_lib(self.stock, side=2)
+        out, log = SR.build_lib(self.stock, side=0)
         self.assertEqual(len(out), SR.FSD_CN_LIB_NEW_SIZE)
         self.assertEqual(_sha(out), SR.FSD_CN_NEW_LIB)
-        self.assertTrue(any("路口鸟瞰" in line and "跳过" in line for line in log))
+        self.assertFalse(any("路口鸟瞰" in line for line in log))
         # ELF header / program headers
         ph = struct.Struct("<IIQQQQQQ")
         e_phoff = struct.unpack_from("<Q", out, 32)[0]
@@ -409,6 +421,39 @@ class TestOfflineFsdPatch(unittest.TestCase):
         # injected code page matches embedded data
         self.assertEqual(out[SR.FSD_CN_CODE:SR.FSD_CN_CODE + SR.FSD_CN_CODE_SIZE],
                          LSD.fsd_cn_code_bytes())
+        # side=2/3 appends 117B pure-SSE2 junc stub & keeps UICarModel check intact
+        for side, exp_sha in ((2, SR.FSD_CN_NEW_LIB_SIDE2), (3, SR.FSD_CN_NEW_LIB_SIDE3)):
+            out_j, log_j = SR.build_lib(self.stock, side=side)
+            self.assertEqual(len(out_j), SR.FSD_CN_LIB_JUNC_NEW_SIZE)
+            self.assertEqual(_sha(out_j), exp_sha)
+            self.assertTrue(any("路口鸟瞰 side_min=%d" % side in ln for ln in log_j))
+            hs_j = [ph.unpack_from(out_j, e_phoff + i * 56) for i in range(12)]
+            last_j = hs_j[-1]
+            self.assertEqual(last_j[0], 1)
+            self.assertEqual(last_j[1], 5)
+            self.assertEqual(last_j[5], SR.FSD_CN_CODE + SR.FSD_CN_CODE_SIZE + LSD.FSD_CN_JUNC_SIZE - SR.FSD_CN_PH)
+            self.assertEqual(last_j[6], last_j[5])
+            segs_j = sorted(((h[3] & ~0xFFF), ((h[3] + h[6] + 0xFFF) & ~0xFFF))
+                            for h in hs_j if h[0] == 1)
+            for a, b in zip(segs_j, segs_j[1:]):
+                self.assertLessEqual(a[1], b[0])
+            self.assertEqual(out_j[LSD.FSD_CN_JUNC_VA:LSD.FSD_CN_JUNC_VA + LSD.FSD_CN_JUNC_SIZE],
+                             LSD.fsd_cn_junc_code(side))
+            u_off = LSD.FSD_CN_JUNC_UICAR_VA - 0x1000
+            u_len = len(LSD.FSD_CN_JUNC_UICAR_HEX) // 2
+            self.assertEqual(out_j[u_off:u_off + u_len].hex(), LSD.FSD_CN_JUNC_UICAR_HEX)
+            for va, _oldh, newh in LSD.FSD_CN_JUNC_TRAMPOLINES:
+                self.assertEqual(out_j[va - 0x1000:va - 0x1000 + len(newh) // 2].hex(), newh)
+            # keylist bytes match actual patched bytes for all 10 keychecks
+            for off, n, exp in SR._keylist(side, SR.PROFILE_FSD_CN):
+                self.assertEqual(out_j[off:off + n].hex(), exp, (side, hex(off)))
+        # reject invalid side and tampered camera region
+        with self.assertRaises(ValueError):
+            SR.build_lib(self.stock, side=4)
+        bad_prof = dict(SR.PROFILE_FSD_CN, junc_hash="0" * 64)
+        with self.assertRaises(ValueError) as cm:
+            SR.build_lib(self.stock, side=2, profile=bad_prof)
+        self.assertIn("相机区哈希不符", str(cm.exception))
         # patch/hook regions decode to complete instructions (no truncation)
         cmd = _objdump_cmd()
         if cmd:
@@ -448,28 +493,42 @@ class TestStatusRevertRuntime(unittest.TestCase):
             # stock fsd-cn
             with mock.patch.object(SR, "_stat_raw", return_value=self._st(
                     SR.FSD_CN_ORIG_LIB, SR.FSD_CN_ORIG_ZIP, 2288504, 125466891)), \
-                    mock.patch.object(SR, "_junc_state", side_effect=AssertionError("no junc for fsd-cn")):
+                    mock.patch.object(SR, "_junc_state", side_effect=AssertionError("stock skips junc probe")):
                 r = SR.status()
             self.assertTrue(r["ok"])
             self.assertTrue(r["build_supported"])
             self.assertIn("fsd-cn", r["build"])
             self.assertTrue(r["flags"]["orig_lib_exposed"])
             self.assertTrue(r["flags"]["orig_zip_exposed"])
-            self.assertFalse(r["flags"]["junc_supported"])
+            self.assertTrue(r["flags"]["junc_supported"])
+            self.assertFalse(r["flags"]["junc"])
             self.assertIn("已识别构建", r["msg"])
 
-            # patched/mounted fsd-cn (unknown new hashes, sizes match, probe ok)
+            # patched/mounted fsd-cn side=0
             with mock.patch.object(SR, "_stat_raw", return_value=self._st(
                     "aa" * 32, "bb" * 32, SR.FSD_CN_LIB_NEW_SIZE,
                     SR.FSD_CN_ZIP_NEW_SIZE, 1, 1)), \
                     mock.patch.object(SR, "_probe_patched_lib", return_value=True), \
-                    mock.patch.object(SR, "_junc_state", side_effect=AssertionError("no junc")):
+                    mock.patch.object(SR, "_junc_state", return_value=(0, "")):
                 r = SR.status()
             self.assertTrue(r["build_supported"])
             self.assertIn("fsd-cn", r["build"])
             self.assertTrue(r["flags"]["md_lib"] and r["flags"]["md_zip"])
             self.assertTrue(r["flags"]["lib_patched"] and r["flags"]["zip_patched"])
             self.assertFalse(r["flags"]["orig_lib_exposed"])
+            self.assertTrue(r["flags"]["junc_supported"])
+            self.assertFalse(r["flags"]["junc"])
+
+            # patched/mounted fsd-cn side=3
+            with mock.patch.object(SR, "_stat_raw", return_value=self._st(
+                    "aa" * 32, "bb" * 32, SR.FSD_CN_LIB_JUNC_NEW_SIZE,
+                    SR.FSD_CN_ZIP_NEW_SIZE, 1, 1)), \
+                    mock.patch.object(SR, "_probe_patched_lib", return_value=True), \
+                    mock.patch.object(SR, "_junc_state", return_value=(3, "raw")):
+                r = SR.status()
+            self.assertTrue(r["build_supported"])
+            self.assertTrue(r["flags"]["junc_supported"] and r["flags"]["junc"])
+            self.assertEqual(r["raw"]["junc_side"], 3)
 
             # patched/mounted original build
             with mock.patch.object(SR, "_stat_raw", return_value=self._st(
@@ -601,6 +660,138 @@ class TestStatusRevertRuntime(unittest.TestCase):
         self.assertFalse(r["steps"][-1]["ok"])
 
 
+    def test_junc_state_fsd_cn_parsing(self):
+        p = SR.PROFILE_FSD_CN
+        j0_2 = LSD.fsd_cn_junc_code(2)[:LSD.FSD_CN_JUNC_IMM + 1].hex()
+        j0_3 = LSD.fsd_cn_junc_code(3)[:LSD.FSD_CN_JUNC_IMM + 1].hex()
+        j0_bad_imm = bytearray(LSD.fsd_cn_junc_code(3)[:LSD.FSD_CN_JUNC_IMM + 1])
+        j0_bad_imm[LSD.FSD_CN_JUNC_IMM] = 4
+        t1 = LSD.FSD_CN_JUNC_TRAMPOLINES[0][2]
+        t2 = LSD.FSD_CN_JUNC_TRAMPOLINES[1][2]
+        cases = [
+            (j0_2, t1, t2, 2),
+            (j0_3, t1, t2, 3),
+            ("", t1, t2, 0),
+            (j0_3, "807c241700", t2, 0),
+            (j0_3, t1, "4d8da5f01b0000", 0),
+            ("00" * 28, t1, t2, 0),
+            (bytes(j0_bad_imm).hex(), t1, t2, 0),
+        ]
+        for j0, j1, j2, exp in cases:
+            resp = "__J__\nJ0 %s\nJ1 %s\nJ2 %s\n__E__\n" % (j0, j1, j2)
+            with mock.patch.object(SR, "ssh_ok", return_value=(True, resp, "")):
+                got, _raw = SR._junc_state(p)
+            self.assertEqual(got, exp, (j0[:16], j1, j2))
+
+    def test_apply_fsd_cn_side3_and_side0_and_camera_mismatch(self):
+        st = self._st(SR.FSD_CN_ORIG_LIB, SR.FSD_CN_ORIG_ZIP, 2288504, 125466891)[0]
+        # invalid side rejected before touching SSH
+        with mock.patch.object(SR, "tunnel_up", return_value=True), \
+                mock.patch.object(SR, "_stat_raw", side_effect=AssertionError("must not call")):
+            r = SR.apply(side=4)
+        self.assertFalse(r["ok"])
+        # camera-region mismatch aborts before writing
+        bad_cam = b"\x00" * (LSD.FSD_CN_JUNC_HI - LSD.FSD_CN_JUNC_LO)
+        with mock.patch.object(SR, "tunnel_up", return_value=True), \
+                mock.patch.object(SR, "_stat_raw", return_value=(st, "")), \
+                mock.patch.object(SR, "_clear_layers", return_value=(0, SR.FSD_CN_ORIG_LIB, SR.FSD_CN_ORIG_ZIP, "")), \
+                mock.patch.object(SR, "_read", side_effect=lambda path, off, n, timeout=300: (bad_cam if n == len(bad_cam) else b"\x7fELF" + b"\x00" * 8188, "")), \
+                mock.patch.object(SR, "_elf_writes", return_value=[]), \
+                mock.patch.object(SR, "_run_dd", side_effect=AssertionError("must not write")):
+            r = SR.apply(side=3)
+        self.assertFalse(r["ok"])
+        self.assertIn("相机区哈希不符", r["msg"])
+        # side=3 writes 3 junc blocks, verifies 2499861 size and 10 keychecks
+        if os.path.exists(SAMPLE_LIB):
+            with open(SAMPLE_LIB, "rb") as f:
+                stock = f.read()
+            cam_ok = stock[LSD.FSD_CN_JUNC_LO:LSD.FSD_CN_JUNC_HI]
+            dd_calls, kc_calls, elf_sides, sr_saved = [], [], [], []
+            st_mounted3 = self._st(SR.FSD_CN_NEW_LIB_SIDE3, "ee" * 32,
+                                   SR.FSD_CN_LIB_JUNC_NEW_SIZE, SR.FSD_CN_ZIP_NEW_SIZE,
+                                   mta=1, mtb=1)[0]
+            st_mounted0 = self._st(SR.FSD_CN_NEW_LIB, "ee" * 32,
+                                   SR.FSD_CN_LIB_NEW_SIZE, SR.FSD_CN_ZIP_NEW_SIZE,
+                                   mta=1, mtb=1)[0]
+
+            def fake_ssh(cmd, timeout=90):
+                if "__MI0__" in cmd:
+                    return True, "__MI0__\n__MI0E__\nLD 0\n", ""
+                if "rm -f" in cmd and SR.CA in cmd:
+                    return True, "CLEANED\n", ""
+                if "echo COPIED" in cmd:
+                    return True, "COPIED\n", ""
+                if "echo N " in cmd:
+                    return True, "N %d %d\n" % (SR.FSD_CN_LIB_JUNC_NEW_SIZE, SR.FSD_CN_ZIP_NEW_SIZE), ""
+                if "echo MOVED" in cmd:
+                    return True, "MOVED\n", ""
+                if "echo MOUNTED" in cmd:
+                    return True, "MOUNTED\n", ""
+                return True, "ok\n", ""
+
+            def fake_read(path, off, n, timeout=300):
+                if off == 0 and n == 8192:
+                    return stock[:8192], ""
+                if off == LSD.FSD_CN_JUNC_LO and n == len(cam_ok):
+                    return cam_ok, ""
+                return b"", ""
+
+            orig_ew = SR._elf_writes
+
+            def spy_ew(head, sz, prof=None, side=0):
+                elf_sides.append(side)
+                return orig_ew(head, sz, prof, side=side)
+
+            with mock.patch.object(SR, "tunnel_up", return_value=True), \
+                    mock.patch.object(SR, "_stat_raw", side_effect=[(st, ""), (st, ""), (st_mounted3, "")]), \
+                    mock.patch.object(SR, "_clear_layers", return_value=(0, SR.FSD_CN_ORIG_LIB, SR.FSD_CN_ORIG_ZIP, "")), \
+                    mock.patch.object(SR, "_read", side_effect=fake_read), \
+                    mock.patch.object(SR, "_elf_writes", side_effect=spy_ew), \
+                    mock.patch.object(SR, "_zip_plan", return_value=([], [], "")), \
+                    mock.patch.object(SR, "_run_dd", side_effect=lambda p, w: (dd_calls.append((p, len(w))) or (True, "ok"))), \
+                    mock.patch.object(SR, "_keycheck", side_effect=lambda p, s, prof: (kc_calls.append((p, s, len(SR._keylist(s, prof)))) or (True, ["ok"] * len(SR._keylist(s, prof))))), \
+                    mock.patch.object(SR, "_sha_of", side_effect=lambda p: SR.FSD_CN_NEW_LIB_SIDE3 if p == SR.CA else "ee" * 32), \
+                    mock.patch.object(SR, "_svc_status", return_value="run: apviz"), \
+                    mock.patch.object(SR, "ssh_ok", side_effect=fake_ssh), \
+                    mock.patch.object(SR.mcu_mod, "ssh_ok", side_effect=fake_ssh), \
+                    mock.patch("trs_state.set_sr", side_effect=sr_saved.append):
+                r = SR.apply(do_restart=False, side=3)
+            self.assertTrue(r["ok"], r)
+            self.assertEqual(elf_sides, [3])
+            self.assertEqual(dd_calls, [(SR.NA, 28), (SR.NA, 4), (SR.NA, 3), (SR.NZ, 0)])
+            self.assertEqual(kc_calls, [(SR.NA, 3, 10), (SR.LIB, 3, 10)])
+            self.assertEqual(sr_saved, [3])
+            self.assertIn(SR.FSD_CN_NEW_LIB_SIDE3[:16], r["note"])
+            self.assertNotIn("未应用", r["msg"])
+            # side=0 skips camera hash & junc dd, verifies 2499744 size and 6 keychecks
+            dd_calls.clear(); kc_calls.clear(); elf_sides.clear(); sr_saved.clear()
+
+            def fake_ssh0(cmd, timeout=90):
+                if "echo N " in cmd:
+                    return True, "N %d %d\n" % (SR.FSD_CN_LIB_NEW_SIZE, SR.FSD_CN_ZIP_NEW_SIZE), ""
+                return fake_ssh(cmd, timeout)
+
+            with mock.patch.object(SR, "tunnel_up", return_value=True), \
+                    mock.patch.object(SR, "_stat_raw", side_effect=[(st, ""), (st, ""), (st_mounted0, "")]), \
+                    mock.patch.object(SR, "_clear_layers", return_value=(0, SR.FSD_CN_ORIG_LIB, SR.FSD_CN_ORIG_ZIP, "")), \
+                    mock.patch.object(SR, "_read", side_effect=lambda path, off, n, timeout=300: (stock[:8192], "") if (off == 0 and n == 8192) else (_ for _ in ()).throw(AssertionError("must not read cam"))), \
+                    mock.patch.object(SR, "_elf_writes", side_effect=spy_ew), \
+                    mock.patch.object(SR, "_zip_plan", return_value=([], [], "")), \
+                    mock.patch.object(SR, "_run_dd", side_effect=lambda p, w: (dd_calls.append((p, len(w))) or (True, "ok"))), \
+                    mock.patch.object(SR, "_keycheck", side_effect=lambda p, s, prof: (kc_calls.append((p, s, len(SR._keylist(s, prof)))) or (True, ["ok"] * len(SR._keylist(s, prof))))), \
+                    mock.patch.object(SR, "_sha_of", side_effect=lambda p: SR.FSD_CN_NEW_LIB if p == SR.CA else "ee" * 32), \
+                    mock.patch.object(SR, "_svc_status", return_value="run: apviz"), \
+                    mock.patch.object(SR, "ssh_ok", side_effect=fake_ssh0), \
+                    mock.patch.object(SR.mcu_mod, "ssh_ok", side_effect=fake_ssh0), \
+                    mock.patch("trs_state.set_sr", side_effect=sr_saved.append):
+                r0 = SR.apply(do_restart=False, side=0)
+            self.assertTrue(r0["ok"], r0)
+            self.assertEqual(elf_sides, [0])
+            self.assertEqual(dd_calls, [(SR.NA, 28), (SR.NA, 4), (SR.NZ, 0)])
+            self.assertEqual(kc_calls, [(SR.NA, 0, 6), (SR.LIB, 0, 6)])
+            self.assertEqual(sr_saved, [0])
+            self.assertIn(SR.FSD_CN_NEW_LIB[:16], r0["note"])
+
 class TestJunctionCameraContract(unittest.TestCase):
     """锁定 orig 与 fsd-cn 的路口鸟瞰契约：防止误套用旧 SceneCamera 偏移破坏 mPose。"""
 
@@ -618,14 +809,23 @@ class TestJunctionCameraContract(unittest.TestCase):
         writes = LSD.junc_writes(2)
         self.assertEqual(len(writes), 3)
         self.assertEqual(writes[0], (LSD.JUNC_VA - 0x1000, c2))
-        # orig adds 4 keychecks when side != 0; fsd-cn currently disables junc
+        # both orig and fsd-cn add 4 keychecks when side != 0
         self.assertEqual(len(SR._keylist(0, SR.PROFILE_ORIG)), 6)
         self.assertEqual(len(SR._keylist(2, SR.PROFILE_ORIG)), 10)
         self.assertEqual(len(SR._keylist(3, SR.PROFILE_ORIG)), 10)
-        self.assertFalse(SR.PROFILE_FSD_CN["junc"])
+        self.assertTrue(SR.PROFILE_FSD_CN["junc"])
         self.assertEqual(len(SR._keylist(0, SR.PROFILE_FSD_CN)), 6)
-        self.assertEqual(len(SR._keylist(2, SR.PROFILE_FSD_CN)), 6)
-        self.assertEqual(len(SR._keylist(3, SR.PROFILE_FSD_CN)), 6)
+        self.assertEqual(len(SR._keylist(2, SR.PROFILE_FSD_CN)), 10)
+        self.assertEqual(len(SR._keylist(3, SR.PROFILE_FSD_CN)), 10)
+        # fsd-cn stub varies only at FSD_CN_JUNC_IMM (27) and stays SSE2-only
+        fc2 = LSD.fsd_cn_junc_code(2)
+        fc3 = LSD.fsd_cn_junc_code(3)
+        self.assertEqual(len(fc2), LSD.FSD_CN_JUNC_SIZE)
+        self.assertEqual([i for i in range(len(fc2)) if fc2[i] != fc3[i]], [LSD.FSD_CN_JUNC_IMM])
+        self.assertEqual((fc2[LSD.FSD_CN_JUNC_IMM], fc3[LSD.FSD_CN_JUNC_IMM]), (2, 3))
+        with self.assertRaises(ValueError):
+            LSD.fsd_cn_junc_code(4)
+        self.assertEqual(len(LSD.fsd_cn_junc_writes(2)), 3)
 
     def test_fsd_cn_code_page_free_tail_and_rel32(self):
         code_end = SR.FSD_CN_CODE + SR.FSD_CN_CODE_SIZE
@@ -693,16 +893,19 @@ class TestJunctionCameraContract(unittest.TestCase):
         self.assertEqual(_cstr(_lea_tgt(0x141686)), "cluster/min_time_between_driving_pose_ms")
         self.assertEqual(_lea_tgt(0x141692), 0x232640)
         self.assertEqual(_lea_tgt(0x13FC3D), 0x232640)
-        # build_lib on fsd-cn keeps identical output for side=0/2/3 while junc=False
+        # build_lib on fsd-cn verifies camera hash and emits distinct side=0/2/3 outputs
         out0, log0 = SR.build_lib(b, side=0)
         out2, log2 = SR.build_lib(b, side=2)
         out3, log3 = SR.build_lib(b, side=3)
+        self.assertEqual(_sha(b[LSD.FSD_CN_JUNC_LO:LSD.FSD_CN_JUNC_HI]), LSD.FSD_CN_JUNC_HASH)
         self.assertEqual(_sha(out0), SR.FSD_CN_NEW_LIB)
-        self.assertEqual(out0, out2)
-        self.assertEqual(out0, out3)
+        self.assertEqual(_sha(out2), SR.FSD_CN_NEW_LIB_SIDE2)
+        self.assertEqual(_sha(out3), SR.FSD_CN_NEW_LIB_SIDE3)
+        self.assertNotEqual(out0, out2)
+        self.assertNotEqual(out2, out3)
         self.assertFalse(any("路口鸟瞰" in ln for ln in log0))
-        self.assertTrue(any("跳过" in ln for ln in log2))
-        self.assertTrue(any("跳过" in ln for ln in log3))
+        self.assertTrue(any("side_min=2" in ln for ln in log2))
+        self.assertTrue(any("side_min=3" in ln for ln in log3))
 
     def test_orig_junc_code_disassembles_cleanly(self):
         text = _disasm_code_page(LSD.junc_code(2))
@@ -714,6 +917,56 @@ class TestJunctionCameraContract(unittest.TestCase):
         self.assertIn("0x41c80000", text)
         self.assertIn("mov\tesi, 0x13", text)
 
+    def test_fsd_cn_junc_code_disassembles_cleanly_and_no_avx(self):
+        cmd = _objdump_cmd()
+        if not cmd:
+            self.skipTest("llvm-objdump not available")
+        stub = LSD.fsd_cn_junc_code(3)
+        shstr = b"\x00.text\x00.shstrtab\x00"
+        text_off = 0x40
+        shstr_off = (text_off + len(stub) + 7) & ~7
+        shoff = (shstr_off + len(shstr) + 7) & ~7
+        ehdr = bytearray(64)
+        ehdr[0:4] = b"\x7fELF"
+        ehdr[4], ehdr[5], ehdr[6] = 2, 1, 1
+        struct.pack_into("<HHIQQQIHHHHHH", ehdr, 16, 2, 62, 1, LSD.FSD_CN_JUNC_VA, 0, shoff, 0, 64, 0, 0, 64, 3, 2)
+        def _sh(name, typ, fl, addr, off, sz, al):
+            return struct.pack("<IIQQQQIIQQ", name, typ, fl, addr, off, sz, 0, 0, al, 0)
+        shs = (_sh(0, 0, 0, 0, 0, 0, 0)
+               + _sh(1, 1, 0x6, LSD.FSD_CN_JUNC_VA, text_off, len(stub), 16)
+               + _sh(7, 3, 0, 0, shstr_off, len(shstr), 1))
+        blob = bytes(ehdr) + stub + b"\x00" * (shstr_off - text_off - len(stub)) + shstr + b"\x00" * (shoff - shstr_off - len(shstr)) + shs
+        with tempfile.TemporaryDirectory() as td:
+            p = os.path.join(td, "j.elf")
+            with open(p, "wb") as f:
+                f.write(blob)
+            r = subprocess.run(cmd + ["-d", "-z", "--x86-asm-syntax=intel", p], capture_output=True, text=True)
+        self.assertEqual(r.returncode, 0, r.stderr)
+        ins = _parse_disasm(r.stdout, LSD.FSD_CN_JUNC_VA)
+        self.assertTrue(ins)
+        self.assertEqual(sum(len(bs) for _a, bs, _t in ins), LSD.FSD_CN_JUNC_SIZE)
+        forbidden = re.compile(r"^(v[a-z0-9]+|andn|bextr|blsi|blsmsk|blsr|bzhi|mulx|pdep|pext|rorx|sarx|shlx|shrx|tzcnt|lzcnt|movbe)$")
+        for _a, _bs, txt in ins:
+            mnem = txt.split()[0]
+            self.assertIsNone(forbidden.match(mnem), txt)
+        self.assertNotIn("0x1b62", r.stdout)
+        self.assertIn("cmp\tbyte ptr [rax + 0x2bf4], 0x3", r.stdout)
+        self.assertIn("cmp\tdword ptr [rax + 0x2c84], 0x3", r.stdout)
+        self.assertIn("0x41c80000", r.stdout)
+        self.assertIn("mov\tesi, 0x13", r.stdout)
+        self.assertIn("cmp\tbyte ptr [rsp + 0x17], 0x0", r.stdout)
+        self.assertIn("cmp\tdword ptr [rsp + 0x1c], 0x13", r.stdout)
+        self.assertIn("cmp\tdword ptr [r13 + 0x1b60], 0x13", r.stdout)
+        # Check exact rel32 jump targets inside stub
+        targets = {0x2624e1: 0x140651, 0x2624eb: 0x140b27, 0x2624f5: 0x13f765, 0x262503: 0x13f765, 0x262510: 0x13fb29}
+        for va, bs, _txt in ins:
+            if va in targets:
+                if bs[0] == 0xE9:
+                    tgt = va + 5 + struct.unpack_from("<i", bs, 1)[0]
+                else:
+                    self.assertEqual(bs[:2], b"\x0f\x84", hex(va))
+                    tgt = va + 6 + struct.unpack_from("<i", bs, 2)[0]
+                self.assertEqual(tgt, targets[va], hex(va))
 
 class TestMacWinParity(unittest.TestCase):
     def test_sr_scripts_byte_identical(self):

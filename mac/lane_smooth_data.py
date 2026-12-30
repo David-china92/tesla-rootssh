@@ -364,3 +364,57 @@ def junc_writes(side_min=2):
     for va, hexb in JUNC_TRAMPOLINES:
         out.append((va - 0x1000, bytes.fromhex(hexb)))
     return out
+
+
+# ── fsd-cn 路口鸟瞰（纯 SSE2，不碰 xmm0 / 0x1b62，保留 UICarModel 0x68 校验）
+# 117 字节桩放在 PT_LOAD[11] 同页尾 0x2624a0..0x262515（剩余 2795 B）：
+#   · +0x00 (0x2624a0): junc_update_hook（hook 0x140b22，5B 等长 jmp，保留原厂
+#     [ctx+0x250] 非空与 UICarModel 掩码 0x109 = Model 3/Y/Cybertruck 过滤；
+#     用 xmm1/xmm2 保留 apActiveGlow() 的 xmm0；回退补执行 cmp byte [rsp+0x17], 0
+#     恢复 ZF 后 jmp 0x140b27；side_min 立即数位于偏移 27）
+#   · +0x50 (0x2624f0): junc_setpose_hook（hook 0x13fb22，7B jmp + 2 NOP；仅当
+#     tgt_pose == 0x13 或 cur_pose([r13+0x1b60]) == 0x13 时跳回 0x13f765 绕过
+#     QElapsedTimer 冷却，不读写 FSD_CN_STATE 或 mPose+2）
+FSD_CN_JUNC_HASH = "7c81aa79a523f2b76c7a695b6c90e804b565307be44c691da8a809f27c89aa66"
+FSD_CN_JUNC_LO = 0x13e765   # VA 0x13f765 - 0x1000
+FSD_CN_JUNC_HI = 0x13fb55   # VA 0x140b55 - 0x1000 (5104 B)
+FSD_CN_JUNC_KEYHEAD = "498b850807000048"
+FSD_CN_JUNC_VA = FSD_CN_CODE + FSD_CN_CODE_SIZE  # 0x2624a0
+FSD_CN_JUNC_IMM = 27
+FSD_CN_JUNC_SIZE = 117
+FSD_CN_JUNC_CODE_B64 = (
+    "SYuFCAcAAEiFwHQ6gLj0KwAAA3Uxg7iELAAAA3wo8w8QiCgsAAAPV9IPL8p2GLoAAMhBZg9u0g8v"
+    "ynMKvhMAAADpa+Ht/4B8JBcA6Tfm7f+DfCQcEw+EatLt/0GDvWAbAAATD4Rc0u3/TY2l8BsAAOkU"
+    "1u3/"
+)
+# (va, orig_hex, new_hex)
+FSD_CN_JUNC_TRAMPOLINES = [
+    (0x140b22, "807c241700", "e979191200"),
+    (0x13fb22, "4d8da5f01b0000", "e9c92912009090"),
+]
+# 0x140ae5..0x140b22 原厂 [ctx+0x250] 非空 + UICarModel (vtable 0x68, 掩码 0x109) 校验字节
+FSD_CN_JUNC_UICAR_VA = 0x140ae5
+FSD_CN_JUNC_UICAR_HEX = (
+    "4d85f60f84a90100004963164c89f04829d06683386876250fb740686685c0741c"
+    "410fb604063c080f8784010000ba09010000480fa3c20f8375010000"
+)
+
+
+def fsd_cn_junc_code(side_min=2):
+    """fsd-cn 路口鸟瞰决策桩字节（side_min=2/3 只改偏移 27 的立即数字节）。"""
+    import base64
+    if side_min not in (2, 3):
+        raise ValueError("side_min 只能是 2 或 3")
+    b = bytearray(base64.b64decode(FSD_CN_JUNC_CODE_B64))
+    if len(b) != FSD_CN_JUNC_SIZE:
+        raise ValueError("fsd-cn 路口鸟瞰代码长度不符：%d != %d" % (len(b), FSD_CN_JUNC_SIZE))
+    b[FSD_CN_JUNC_IMM] = side_min
+    return bytes(b)
+
+
+def fsd_cn_junc_writes(side_min=2):
+    """[(file_off, bytes)]：1 块尾桩（PT_LOAD[11] file_off == va）+ 2 处跳板（va - 0x1000）。"""
+    out = [(FSD_CN_JUNC_VA, fsd_cn_junc_code(side_min))]
+    for va, _oldhex, newhex in FSD_CN_JUNC_TRAMPOLINES:
+        out.append((va - 0x1000, bytes.fromhex(newhex)))
+    return out

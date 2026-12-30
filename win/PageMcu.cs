@@ -160,8 +160,9 @@ internal static class PageMcu
         var subC = Ui.Sub1("原理：libApVizGodot 打 18 处 dd 补丁 + 10 处 hook + 注入 lane_smooth 代码页（车道灰底稳定、"
                          + "标线平滑淡入淡出），ap_visualization.zip 改 shader 与三套配色（Type 4 横线修正）。"
                          + "在车机上原地构建（只回传 ELF 头 8 KB + zip 条目，几十 KB），apviz 全程照常跑，"
-                         + "仅最后换挂载那几秒是停的。路口鸟瞰：原构建另打 3 块代码（0x141b10 决策块 + 两处跳板）；"
-                          + "fsd-cn 构建自动安全跳过路口鸟瞰（junc_supported=false），其余 SR 增强照常生效。");
+                         + "仅最后换挂载那几秒是停的。路口鸟瞰：左右车道数之和 ≥ 门限且停止线距离 0~25 m 时切 SR 鸟瞰视角（pose 0x13）；"
+                         + "原构建打 3 块（0x141b10），fsd-cn 构建使用纯 SSE2 尾桩（0x2624a0，117 B，保留 UICarModel 校验，覆盖 Model 3 / Y / Cybertruck）；"
+                         + "其余不支持的构建（junc_supported=false）自动跳过。");
         subC.Location = new Point(0, 0); subC.MaximumSize = new Size(1040, 0); pc.Controls.Add(subC);
         int cTop = subC.PreferredHeight + 8;
 

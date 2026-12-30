@@ -1730,10 +1730,10 @@ struct MCUView: View {
                              + "改 shader 与三套配色（Type 4 横线修正）。上游只发脚本不发产物，"
                              + "所以在车机上原地构建（只回传几十 KB，不搬 155 MB 资源包）。"
                              + "构建全程 apviz 照常跑，仅最后换挂载那几秒是停的。"
-                             + "路口鸟瞰：原构建另打 3 块代码（0x141b10 决策块 + 两处跳板），"
-                             + "左右车道数之和 ≥ 门限且停止线距离 0~25 m 时切 SR 鸟瞰视角（pose 0x13）；"
-                             + "fsd-cn 构建没有对应站点，启用时自动安全跳过路口鸟瞰（junc_supported=false），"
-                             + "其余 SR 增强照常生效。")
+                             + "路口鸟瞰：左右车道数之和 ≥ 门限且停止线距离 0~25 m 时切 SR 鸟瞰视角（pose 0x13）；"
+                             + "原构建打 3 块代码（0x141b10 决策块 + 两处跳板），"
+                             + "fsd-cn 构建使用纯 SSE2 尾桩（0x2624a0，117 B + 两处跳板，保留 UICarModel 校验，覆盖 Model 3 / Y / Cybertruck）；"
+                             + "其余不支持该能力的构建（junc_supported=false）会自动跳过。")
                             .font(.caption).foregroundStyle(.secondary)
 
                         HStack(spacing: 8) {
