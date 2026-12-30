@@ -227,8 +227,9 @@ public static class UsbDisk
         public readonly List<string> Names = new();
         public string Err = "";
         public int CountOnDisk = 0;
-        // 枚举卷失败时 CountOnDisk 仍是 0，Count < CountOnDisk 判断会漏掉 Err —— 用这个兜底。
-        public bool Failed => Err.Length > 0 || Handles.Count < Math.Max(CountOnDisk, 1);
+        // 枚举卷失败（FindFirstVolumeW 失败）时 Err 非空而 CountOnDisk 仍是 0；
+        // 用 Err 兜底，同时不误拦 0 分区/已弹出的 U 盘（此时 Handles=0, CountOnDisk=0, Err 为空）。
+        public bool Failed => Err.Length > 0 || Handles.Count < CountOnDisk;
     }
 
     private static bool VolumeOnDisk(IntPtr vol, int diskIndex)
@@ -395,7 +396,7 @@ public static class UsbDisk
 
             // 0) 锁定并卸载该盘上所有卷（裸写落在已挂载卷的扇区会被 ERROR_ACCESS_DENIED 拒掉）
             vl = LockVolumesOnDisk(index);
-            if (vl.Handles.Count < vl.CountOnDisk || vl.Failed)
+            if (vl.Failed)
             {
                 r.Win32 = 5;
                 r.Msg = "写盘前无法卸载该盘上的卷：" + (vl.Err.Length > 0 ? vl.Err : "未知错误")
@@ -487,7 +488,7 @@ public static class UsbDisk
 
             // 锁定并卸载该盘上所有卷，否则裸写会被 ERROR_ACCESS_DENIED 拒掉
             vl = LockVolumesOnDisk(index);
-            if (vl.Handles.Count < vl.CountOnDisk || vl.Failed)
+            if (vl.Failed)
             {
                 r.Win32 = 5;
                 r.Msg = "恢复前无法卸载该盘上的卷：" + (vl.Err.Length > 0 ? vl.Err : "未知错误")

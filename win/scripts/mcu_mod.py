@@ -1577,6 +1577,11 @@ def apply(patches=None, do_restart=True):
             _ok, og, _ = ssh_ok("od -An -v -tx1 -j %d -N 3 %s 2>/dev/null | tr -d ' \\n'"
                                 % (loc["off"], PATCHED), timeout=30)
             gotn = (og or "").strip().lower()
+            if gotn == HEADLIGHT_NEW:
+                # 记下入口偏移：重启后 restore.py 只跑 apply()（4b 步补回字节），
+                # status 的 _noflash_ready() 要靠这个文件回读 3 字节
+                ssh_ok("mkdir -p /var/car-menu && printf '%%s' '%d' > %s"
+                       % (loc["off"], NOFLASH_OFF), timeout=30)
             checks.append({"id": 7, "expect": HEADLIGHT_NEW, "got": gotn, "ok": gotn == HEADLIGHT_NEW})
             steps.append({"step": "补回不闪灯入口短路（共享副本被重置）", "ok": gotn == HEADLIGHT_NEW,
                           "detail": "headlightTimerTick@0x%X → %s" % (loc["off"], gotn or "?")})

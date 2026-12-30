@@ -210,9 +210,15 @@ def _reloc_if_unknown(ids, d):
         if _classify(g, d) != "unknown":
             continue
         cur = lay.get(gid) or {}
-        # 只有「缓存缺失」或「缓存的文件尺寸和现在对不上（换了构建）」才重算；
+        vars_ = sorted({p["var"] for p in g["patches"]})
+        cur_sz = {v: d["sz"][v] for v in vars_ if d["sz"].get(v)}
+        # 副本还没建齐（stat 读不到尺寸）时不重定位：否则 _ensure_layout 会落一个
+        # sz 为空的缓存，把后续真正的重定位锁死
+        if len(cur_sz) != len(vars_):
+            continue
+        # 只有「缓存缺失」或「本组各库尺寸和现在对不上（换了构建）」才重算；
         # 缓存有效时 unknown 说明真的是别的构建/被改过，别每次 status 都重算拖时间
-        if not cur or (cur.get("sz") and d.get("sz") and cur["sz"] != d["sz"]):
+        if not cur or cur.get("sz") != cur_sz:
             todo.append(gid)
     if not todo:
         return d, []

@@ -551,16 +551,18 @@ extension Backend {
         mcuBusy = true; mcuMsg = "正在关掉开摄像头时的闪灯（短路 headlightTimerTick 入口）…"
         defer { mcuBusy = false }
         let (_, o) = await pyScript("mcu_mod.py", ["--noflash"])
-        mcuMsg = Backend.mcuFriendly(o)
+        let result = Backend.mcuFriendly(o)
         await mcuRefresh()
+        mcuMsg = result
     }
 
     func mcuNoflashRevert() async {
         mcuBusy = true; mcuMsg = "正在回滚不闪灯…"
         defer { mcuBusy = false }
         let (_, o) = await pyScript("mcu_mod.py", ["--noflash-revert"])
-        mcuMsg = Backend.mcuFriendly(o)
+        let result = Backend.mcuFriendly(o)
         await mcuRefresh()
+        mcuMsg = result
     }
 
     // MARK: EAP（eap_mod.py）

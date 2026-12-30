@@ -40,7 +40,7 @@ GROUPS = [
         "desc": '放开剧场可点与全档位视频播放、挡内剧场全屏按钮、Boombox 个性喇叭的挡位/通话限制。',
         "patches": [
             {"sub": '剧场可点 + 全档播放', "var": 'CG', "off": 47288112, "old": '415455534883ec2064488b2c2528', "sym": '_ZN14TheaterManager14theaterAllowedEi', "new": 'b001c39090909090909090909090'},
-            {"sub": '剧场可点 + 全档播放', "var": 'CG', "off": 53530928, "old": '4156534883ec', "sym": '_ZN14TheaterManager14theaterAllowedEi', "new": 'b801000000c3'},
+            {"sub": '剧场可点 + 全档播放', "var": 'CG', "off": 53530928, "old": '4156534883ec', "sym": '_ZN12VideoManager28allowVideoPlaybackInAllGearsEv', "new": 'b801000000c3'},
             {"sub": '剧场挡内全屏（左上角全屏/还原按钮）', "var": 'CG', "off": 63853440, "old": '4156534883ec', "sym": '_ZN12VehicleUtils27fullscreenAppsInGearAllowedEv', "new": 'b001c3909090'},
             {"sub": '个性喇叭 Boombox（9 处：5 立即数 / 2 恒 0 / 1 跳转 / 1 换调用）', "var": 'CG', "off": 48202226, "old": 'e879e655ff', "new": 'b801000000'},
             {"sub": '个性喇叭 Boombox（9 处：5 立即数 / 2 恒 0 / 1 跳转 / 1 换调用）', "var": 'CG', "off": 48202363, "old": 'e8f0e555ff', "new": 'b801000000'},

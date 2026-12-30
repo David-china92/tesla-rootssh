@@ -430,6 +430,128 @@ class TestM2M3M6Fixes(unittest.TestCase):
                 if "sym" in p:
                     self.assertTrue(p["sym"].startswith("_Z"))
 
+class TestAgyReviewFixes(unittest.TestCase):
+    """回归：agy 复核 f71f0f1 发现的 4 项阻塞 + 2 项顺手小修。"""
+
+    def test_usbdisk_failed_does_not_misblock_empty_disk(self):
+        with open(os.path.join(ROOT, "win", "UsbDisk.cs"), encoding="utf-8") as f:
+            src = f.read()
+        self.assertIn("public bool Failed => Err.Length > 0 || Handles.Count < CountOnDisk;", src)
+        self.assertNotIn("Math.Max(CountOnDisk, 1)", src)
+        # 两处调用点都简化为只用 vl.Failed（含 FindFirstVolumeW 失败与部分卷卸载失败）
+        self.assertEqual(src.count("if (vl.Failed)"), 2)
+        self.assertNotIn("vl.Handles.Count < vl.CountOnDisk", src)
+
+    def test_tesla_groups_sym_unique_and_theater_second_entry(self):
+        import tesla_groups
+        by_id = {g["id"]: g for g in tesla_groups.GROUPS}
+        for g in tesla_groups.GROUPS:
+            seen = {}
+            for p in g["patches"]:
+                sym = p.get("sym")
+                if not sym:
+                    continue
+                key = (p["var"], sym)
+                self.assertNotIn(key, seen, "duplicate (var, sym) in %s @off %s" % (g["id"], p["off"]))
+                seen[key] = p
+        self.assertEqual(by_id["theater"]["patches"][1]["sym"],
+                         "_ZN12VideoManager28allowVideoPlaybackInAllGearsEv")
+        self.assertEqual(by_id["theater"]["patches"][1]["off"], 53530928)
+        with open(os.path.join(MAC_DIR, "tesla_groups.py"), "rb") as fm, \
+                open(os.path.join(WIN_DIR, "tesla_groups.py"), "rb") as fw:
+            self.assertEqual(fm.read(), fw.read())
+
+    def test_apply_4b_writes_noflash_offset_when_reapplied(self):
+        cmds = []
+        loc = {"off": 4660, "old3": mcu_mod.HEADLIGHT_OLD, "size": 64}
+
+        def fake_ssh_ok(cmd, timeout=90):
+            cmds.append(cmd)
+            if "od -An -v -tx1 -j 4660 -N 3" in cmd:
+                return True, mcu_mod.HEADLIGHT_NEW, ""
+            if cmd.startswith("dd if="):
+                return True, "b001c39090\n", ""
+            if "mount --bind" in cmd:
+                return True, "mounted\n", ""
+            if "FEATURE_CamViewerServiceEnabled" in cmd:
+                return True, "sdv_ok\n", ""
+            if "created" in cmd:
+                return True, "created\n", ""
+            return True, "ok\n", ""
+
+        patches = [{"id": 1, "offset": 16, "new": "b001c39090"}]
+        with mock.patch.object(mcu_mod, "tunnel_up", return_value=True), \
+                mock.patch.object(mcu_mod, "xpin_off", return_value=(True, "ok", False)), \
+                mock.patch.object(mcu_mod, "_state_flag", side_effect=lambda k: k == "noflash"), \
+                mock.patch.object(mcu_mod, "_hl_locate", return_value=(loc, None)), \
+                mock.patch.object(mcu_mod, "_is_mounted", return_value=False), \
+                mock.patch.object(mcu_mod, "apply_gui", return_value=([], [], True)), \
+                mock.patch.object(mcu_mod, "apply_live", return_value=([], True)), \
+                mock.patch.object(mcu_mod, "ssh_ok", side_effect=fake_ssh_ok), \
+                mock.patch.object(mcu_mod, "note_state"):
+            res = mcu_mod.apply(patches=patches)
+
+        self.assertTrue(res["ok"], res)
+        want = "mkdir -p /var/car-menu && printf '%%s' '4660' > %s" % mcu_mod.NOFLASH_OFF
+        self.assertTrue(any(want in c for c in cmds), cmds)
+
+    def test_reloc_if_unknown_skips_missing_copy_and_hits_cache(self):
+        # 缺副本（d["sz"] 里缺某个库）→ 不调用 _ensure_layout，也不落空缓存
+        d_missing = {"sz": {"CG": "100"}, "bt": {}, "og": {}, "mt": {}, "no": {}}
+        with mock.patch.object(car_patch, "_layout", return_value={}), \
+                mock.patch.object(car_patch, "_classify", return_value="unknown"), \
+                mock.patch.object(car_patch, "_ensure_layout") as mock_ens, \
+                mock.patch.object(car_patch, "_save_layout") as mock_save, \
+                mock.patch.object(car_patch, "_probe", return_value=(d_missing, "")) as mock_probe:
+            d2, notes = car_patch._reloc_if_unknown(["fsd"], d_missing)
+        self.assertIs(d2, d_missing)
+        self.assertEqual(notes, [])
+        mock_ens.assert_not_called()
+        mock_save.assert_not_called()
+        mock_probe.assert_not_called()
+
+        # 单库组(vent=CG)与多库组(fsd=CG+CV)共存：缓存命中，不重复拉 .dynsym
+        lay = {
+            "vent": {"sz": {"CG": "100"}, "n": 2, "map": {}},
+            "fsd": {"sz": {"CG": "100", "CV": "200"}, "n": 4, "map": {}},
+        }
+        d_both = {"sz": {"CG": "100", "CV": "200"}, "bt": {}, "og": {}, "mt": {}, "no": {}}
+        with mock.patch.object(car_patch, "_layout", return_value=lay), \
+                mock.patch.object(car_patch, "_classify", return_value="unknown"), \
+                mock.patch.object(car_patch, "_ensure_layout") as mock_ens, \
+                mock.patch.object(car_patch, "_probe", return_value=(d_both, "")) as mock_probe:
+            d3, notes3 = car_patch._reloc_if_unknown(["vent", "fsd"], d_both)
+        self.assertIs(d3, d_both)
+        self.assertEqual(notes3, [])
+        mock_ens.assert_not_called()
+        mock_probe.assert_not_called()
+
+        # 尺寸对不上（换了构建）才触发重算
+        d_changed = {"sz": {"CG": "999", "CV": "200"}, "bt": {}, "og": {}, "mt": {}, "no": {}}
+        with mock.patch.object(car_patch, "_layout", return_value=lay), \
+                mock.patch.object(car_patch, "_classify", return_value="unknown"), \
+                mock.patch.object(car_patch, "_ensure_layout", return_value=(1, [])) as mock_ens, \
+                mock.patch.object(car_patch, "_probe", return_value=(d_changed, "")):
+            d4, notes4 = car_patch._reloc_if_unknown(["vent"], d_changed)
+        mock_ens.assert_called_once()
+        self.assertEqual(len(notes4), 1)
+
+    def test_swift_noflash_methods_preserve_result_and_servicemgr_checks_exe(self):
+        with open(os.path.join(MAC_DIR, "app", "RootSSH", "main.swift"), encoding="utf-8") as f:
+            sw = f.read()
+        for script in ("--noflash", "--noflash-revert"):
+            call = 'pyScript("mcu_mod.py", ["%s"])' % script
+            i = sw.index(call)
+            tail = sw[i:i + 260]
+            self.assertIn("let result = Backend.mcuFriendly(o)", tail, script)
+            self.assertLess(tail.index("await mcuRefresh()"), tail.index("mcuMsg = result"), script)
+        with open(os.path.join(ROOT, "win", "ServiceMgr.cs"), encoding="utf-8") as f:
+            cs = f.read()
+        self.assertIn("p.MainModule", cs)
+        self.assertIn("Backend.PythonExe", cs)
+        self.assertIn("StringComparison.OrdinalIgnoreCase", cs)
+
+
     def test_agent_server_log_swallows_errors(self):
         with mock.patch.object(agent_server, "LOG", mock.Mock(open=mock.Mock(side_effect=OSError("disk full")))):
             # Should not raise
