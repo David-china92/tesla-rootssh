@@ -134,6 +134,12 @@ WEBCAM_SYMS = [
 ]
 # 仅 GUI 有的设置页可用性判断
 GUI_EXTRA_SYMS = [("WebCamSettings::isAvailable", "_ZN14WebCamSettings11isAvailableEv")]
+# 可选的恒假能力函数（有符号则打成 b000c39090，缺符号时安全跳过不中止）：
+# webcamInteriorOnlyMode 必须 false，否则退化成「只准看车内」
+WEBCAM_OPT_FALSE_SYMS = [
+    ("webcamInteriorOnlyMode", "_ZN12VehicleUtils22webcamInteriorOnlyModeEv"),
+]
+WEBCAM_OPT_FALSE_NAMES = frozenset(n for n, _s in WEBCAM_OPT_FALSE_SYMS)
 
 
 def emit(o):
@@ -515,6 +521,9 @@ def _patch_sym_entries(path, targets, skip_names=frozenset(), false_names=frozen
             continue
         r, err = _sym_off(path, lay, sym)
         if r is None:
+            if name in WEBCAM_OPT_FALSE_NAMES:
+                plan.append((name, None, None, "skip(optional)"))
+                continue
             plan.append((name, None, None, "miss: " + err))
             missing.append({"name": name, "sym": sym, "error": err})
             continue
@@ -530,7 +539,8 @@ def _patch_sym_entries(path, targets, skip_names=frozenset(), false_names=frozen
         else:
             plan.append((name, r["off"], tgt, "write"))
 
-    skipped = [{"name": n, "status": st} for (n, off, tgt, st) in plan if st == "skip(guard)" or st.startswith("miss")]
+    skipped = [{"name": n, "status": st} for (n, off, tgt, st) in plan
+               if st in ("skip(guard)", "skip(optional)") or st.startswith("miss")]
     if missing:
         # 有符号缺失：整份文件一处都不写，避免把半成品挂到车机
         return {"ok": False, "written": [], "skipped": skipped, "missing": missing,
@@ -1121,11 +1131,14 @@ def apply_webcam_full(do_restart=True, defer_restart=False):
             return _done({"ok": False, "msg": "清理陈旧副本失败：%s"
                           % (sc.get("detail") or ""), "steps": steps})
     files = [
-        ("QtCarServer", BINPATH, PATCHED, SVC, WEBCAM_SYMS, frozenset(), frozenset()),
-        ("libQtCarGUI", GUI_LIB, GUI_COPY, GUI_SVC, WEBCAM_SYMS + GUI_EXTRA_SYMS,
-         frozenset({"hasMobileDashcamViewer", "mobileDashcamViewerEnabled"}), frozenset()),
-        ("libQtCarVAPI", VAPI_LIB, VAPI_COPY, VAPI_SVC, WEBCAM_SYMS, frozenset(),
-         frozenset({"webcamInteriorOnlyMode"})),
+        ("QtCarServer", BINPATH, PATCHED, SVC, WEBCAM_SYMS + WEBCAM_OPT_FALSE_SYMS,
+         frozenset(), WEBCAM_OPT_FALSE_NAMES),
+        ("libQtCarGUI", GUI_LIB, GUI_COPY, GUI_SVC,
+         WEBCAM_SYMS + GUI_EXTRA_SYMS + WEBCAM_OPT_FALSE_SYMS,
+         frozenset({"hasMobileDashcamViewer", "mobileDashcamViewerEnabled"}),
+         WEBCAM_OPT_FALSE_NAMES),
+        ("libQtCarVAPI", VAPI_LIB, VAPI_COPY, VAPI_SVC, WEBCAM_SYMS + WEBCAM_OPT_FALSE_SYMS,
+         frozenset(), WEBCAM_OPT_FALSE_NAMES),
     ]
     overall = True
     stopped_bins = []
@@ -1183,9 +1196,12 @@ def apply_webcam_full(do_restart=True, defer_restart=False):
             misslist = [{"name": s["name"]} for s in pr["skipped"] if s["status"].startswith("miss")]
         n_miss = len(misslist)
         guardnames = ",".join(s["name"] for s in pr["skipped"] if s["status"] == "skip(guard)")
+        optnames = ",".join(s["name"] for s in pr["skipped"] if s["status"] == "skip(optional)")
         detail = "定位+写入 %d 处通过" % n_ok
         if guardnames:
             detail += "；守卫已覆盖跳过：" + guardnames
+        if optnames:
+            detail += "；可选符号缺失跳过：" + optnames
         if n_miss:
             detail += "；%d 个符号缺失：%s" % (n_miss, ", ".join(
                 (x.get("name") or "?") for x in misslist))
@@ -2118,6 +2134,19 @@ def apply(patches=None, do_restart=True, defer_restart=False):
             steps.append({"step": "补回不闪灯入口短路（共享副本被重置）", "ok": gotn == HEADLIGHT_NEW,
                           "detail": "headlightTimerTick@0x%X → %s" % (loc["off"], gotn or "?")})
 
+    # 4c) 共享副本刚被整份 cp 重置过 → 若已启用「能力全放开」，把其余 7 处（+ webcamInteriorOnlyMode）
+    #     一并补回，避免独立重跑 A 区 apply() 时冲掉 QtCarServer 的全能力补丁（restore 延迟模式会紧接着跑 apply_webcam_full）
+    if not deferred and _state_flag("webcam_full"):
+        pr, werr = _patch_sym_entries(PATCHED, WEBCAM_SYMS + WEBCAM_OPT_FALSE_SYMS,
+                                      false_names=WEBCAM_OPT_FALSE_NAMES)
+        if pr is None:
+            steps.append({"step": "补回摄像头全能力补丁（共享副本被重置）", "ok": False,
+                          "detail": str(werr or "定位/写入失败")[:200]})
+        else:
+            n_ok = sum(1 for x in pr["written"] if x["ok"])
+            steps.append({"step": "补回摄像头全能力补丁（共享副本被重置）", "ok": bool(pr["ok"]),
+                          "detail": "QtCarServer 全能力 %d/%d 处通过" % (n_ok, len(pr["written"]))})
+
     # 5) bind-mount（挂之前再确认没有残留层）
     ok, o, e = ssh_ok("mount --bind %s %s && awk '$2==\"%s\"{print \"mounted\"}' /proc/mounts"
                       % (PATCHED, BINPATH, BINPATH), timeout=40)
@@ -2154,9 +2183,15 @@ def apply(patches=None, do_restart=True, defer_restart=False):
                       "steps": steps, "checks": checks})
 
     # 7) 标志文件必须在服务起来之后建，否则被重启清掉
-    ok, o, e = ssh_ok(
-        "mkdir -p /tmp/dashcam && printf '\\n' > %s && chown tesla:tesla %s "
-        "&& chmod 770 %s && echo created" % (FLAG, FLAG, FLAG), timeout=30)
+    if not deferred and _state_flag("webcam_full"):
+        ok, o, e = ssh_ok(
+            "mkdir -p /tmp/dashcam && printf '\\n' > %s && printf '\\n' > %s "
+            "&& chown tesla:tesla %s %s && chmod 770 %s %s && echo created"
+            % (FLAG, FLAG_PHOTO, FLAG, FLAG_PHOTO, FLAG, FLAG_PHOTO), timeout=30)
+    else:
+        ok, o, e = ssh_ok(
+            "mkdir -p /tmp/dashcam && printf '\\n' > %s && chown tesla:tesla %s "
+            "&& chmod 770 %s && echo created" % (FLAG, FLAG, FLAG), timeout=30)
     steps.append({"step": "创建远程录像标志文件", "ok": ok and "created" in o,
                   "detail": (o or e).strip()})
 

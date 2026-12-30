@@ -174,6 +174,150 @@ class TestCarDiagFixes(unittest.TestCase):
         self.assertNotIn("car_config.py --write", txt)
         self.assertNotIn("--id fsd", txt)
 
+    def test_webcam_full_includes_webcam_interior_only_mode_false(self):
+        calls = []
+
+        def fake_patch(copy, syms, skip_names=frozenset(), false_names=frozenset()):
+            calls.append((copy, [n for n, _ in syms], set(skip_names), set(false_names)))
+            return {"ok": True, "written": [{"name": "x", "off": 0, "ok": True, "bytes": "b001c39090"}],
+                    "skipped": [], "missing": []}, None
+
+        def fake_ssh_ok(cmd, timeout=90):
+            if "__MI0__" in cmd:
+                return True, "__MI0__\n1 1 0:1 / / rw - ext4 /dev/root rw\n__MI0E__\nLD 0\n", ""
+            if "__CM__" in cmd:
+                return True, "__CM__\n__MB__\n{}\n__ME__\n__CE__\n", ""
+            if cmd.startswith("test -f "):
+                return True, "ok\n", ""
+            if "awk -v t=" in cmd and "{print 1}" in cmd:
+                return True, "", ""
+            if "sv status " in cmd and "sv start" not in cmd and "sv restart" not in cmd:
+                return True, "down: svc\n", ""
+            if "mkdir -p /home/tesla/car-menu" in cmd:
+                return True, "ok\n", ""
+            if "mount --bind" in cmd:
+                return True, "mounted\n", ""
+            if "remote_photobooth_enabled" in cmd:
+                return True, "created\n", ""
+            if "/usr/local/bin/sdv" in cmd:
+                return True, "sdv_ok\n", ""
+            return True, "ok\n", ""
+
+        with mock.patch.object(mcu_mod, "tunnel_up", return_value=True), \
+                mock.patch.object(mcu_mod, "xpin_off", return_value=(True, "ok", True)), \
+                mock.patch.object(mcu_mod, "ssh_ok", side_effect=fake_ssh_ok), \
+                mock.patch.object(mcu_mod, "_patch_sym_entries", side_effect=fake_patch), \
+                mock.patch.object(mcu_mod, "note_state"):
+            res = mcu_mod.apply_webcam_full(do_restart=False, defer_restart=True)
+
+        self.assertTrue(res["ok"], res)
+        self.assertEqual(len(calls), 3)
+        for copy, names, _skip, falses in calls:
+            self.assertIn("webcamInteriorOnlyMode", names, copy)
+            self.assertIn("webcamInteriorOnlyMode", falses, copy)
+
+    def test_patch_sym_entries_writes_false_and_skips_missing_optional_only(self):
+        writes = []
+
+        def fake_sym_off(_path, _lay, sym, n=32):
+            if sym == "_ZN12VehicleUtils21hasWebcamCapabilitiesEv":
+                return {"off": 0x100, "old": "5553488d6424", "size": 32}, None
+            if sym == "_ZN12VehicleUtils22webcamInteriorOnlyModeEv":
+                return {"off": 0x200, "old": "41545553488d", "size": 32}, None
+            return None, "not found"
+
+        def fake_ssh_ok(cmd, timeout=90):
+            if "dd of=" in cmd:
+                writes.append(cmd)
+                return True, "", ""
+            if "echo P0" in cmd:
+                return True, "P0 b001c39090\nP1 b000c39090\n", ""
+            return True, "", ""
+
+        targets = [
+            ("hasWebcamCapabilities", "_ZN12VehicleUtils21hasWebcamCapabilitiesEv"),
+            ("webcamInteriorOnlyMode", "_ZN12VehicleUtils22webcamInteriorOnlyModeEv"),
+        ]
+        with mock.patch.object(mcu_mod, "_elf_layout", return_value={"segs": [], "secs": {}}), \
+                mock.patch.object(mcu_mod, "_sym_off", side_effect=fake_sym_off), \
+                mock.patch.object(mcu_mod, "ssh_ok", side_effect=fake_ssh_ok):
+            pr, err = mcu_mod._patch_sym_entries("/tmp/bin", targets,
+                                                 false_names=mcu_mod.WEBCAM_OPT_FALSE_NAMES)
+        self.assertIsNone(err)
+        self.assertTrue(pr["ok"], pr)
+        self.assertIn("\\xb0\\x01\\xc3\\x90\\x90", writes[0])
+        self.assertIn("\\xb0\\x00\\xc3\\x90\\x90", writes[0])
+
+        # 可选符号 webcamInteriorOnlyMode 缺失时跳过不中止
+        def fake_sym_missing_opt(_path, _lay, sym, n=32):
+            if sym == "_ZN12VehicleUtils21hasWebcamCapabilitiesEv":
+                return {"off": 0x100, "old": "5553488d6424", "size": 32}, None
+            return None, "missing opt"
+
+        def fake_ssh_opt(cmd, timeout=90):
+            if "echo P0" in cmd:
+                return True, "P0 b001c39090\n", ""
+            return True, "", ""
+
+        with mock.patch.object(mcu_mod, "_elf_layout", return_value={"segs": [], "secs": {}}), \
+                mock.patch.object(mcu_mod, "_sym_off", side_effect=fake_sym_missing_opt), \
+                mock.patch.object(mcu_mod, "ssh_ok", side_effect=fake_ssh_opt):
+            pr2, err2 = mcu_mod._patch_sym_entries("/tmp/bin", targets,
+                                                   false_names=mcu_mod.WEBCAM_OPT_FALSE_NAMES)
+        self.assertIsNone(err2)
+        self.assertTrue(pr2["ok"], pr2)
+        self.assertEqual(pr2["missing"], [])
+        self.assertEqual(pr2["skipped"], [{"name": "webcamInteriorOnlyMode", "status": "skip(optional)"}])
+
+    def test_apply_restores_webcam_full_on_patched_qtcarserver(self):
+        cmds = []
+        patches = [{"id": 1, "what": "x", "offset": 0, "old": "00", "new": "b001c39090"}]
+        patch_calls = []
+
+        def fake_ssh_ok(cmd, timeout=90):
+            cmds.append(cmd)
+            if "awk -v t=" in cmd and "{print 1}" in cmd:
+                return True, "", ""
+            if "od -An -tx1" in cmd and "dd if=" in cmd:
+                return True, "b001c39090\n", ""
+            if "remote_dashcam_enabled" in cmd:
+                return True, "created\n", ""
+            if "/usr/local/bin/sdv" in cmd:
+                return True, "sdv_ok\n", ""
+            if "sv status" in cmd or "sv stop" in cmd:
+                return True, "run: ok\n", ""
+            if "mount --bind" in cmd:
+                return True, "mounted\n", ""
+            return True, "ok\n", ""
+
+        def fake_patch(path, targets, skip_names=frozenset(), false_names=frozenset()):
+            patch_calls.append((path, [n for n, _ in targets], set(false_names)))
+            return {"ok": True, "written": [{"name": "a", "off": 1, "ok": True, "bytes": "b001c39090"}],
+                    "skipped": [], "missing": []}, None
+
+        def fake_state_flag(k):
+            return k == "webcam_full"
+
+        with mock.patch.object(mcu_mod, "tunnel_up", return_value=True), \
+                mock.patch.object(mcu_mod, "legacy_cleanup", return_value={"ok": True, "mounts": [], "removed": False}), \
+                mock.patch.object(mcu_mod, "ssh_ok", side_effect=fake_ssh_ok), \
+                mock.patch.object(mcu_mod, "xpin_off", return_value=(True, "ok", True)), \
+                mock.patch.object(mcu_mod, "apply_gui", return_value=([{"step": "GUI", "ok": True}], [], True)), \
+                mock.patch.object(mcu_mod, "apply_live", return_value=([{"step": "Live", "ok": True}], True)), \
+                mock.patch.object(mcu_mod, "_state_flag", side_effect=fake_state_flag), \
+                mock.patch.object(mcu_mod, "_patch_sym_entries", side_effect=fake_patch), \
+                mock.patch.object(mcu_mod, "note_state"):
+            res = mcu_mod.apply(patches=patches, do_restart=False, defer_restart=False)
+
+        self.assertTrue(res["ok"], res)
+        self.assertEqual(len(patch_calls), 1)
+        self.assertEqual(patch_calls[0][0], mcu_mod.PATCHED)
+        self.assertIn("hasWebcamCapabilities", patch_calls[0][1])
+        self.assertIn("webcamSupportsSummon", patch_calls[0][1])
+        self.assertIn("webcamInteriorOnlyMode", patch_calls[0][1])
+        self.assertIn("webcamInteriorOnlyMode", patch_calls[0][2])
+        self.assertTrue(any("remote_photobooth_enabled" in c for c in cmds), cmds)
+
     def test_modified_shared_scripts_byte_identical_mac_win(self):
         for rel in (
             "sr_enhance.py",
