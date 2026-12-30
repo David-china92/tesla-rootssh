@@ -83,6 +83,10 @@ final class Backend: ObservableObject {
     @Published var usbMsg = ""
     @Published var busy = false
 
+    // 300.12 LVM 触发链（整盘 128 MiB，会清空 U 盘）
+    @Published var lvmMsg = ""
+    @Published var lvmBusy = false
+
     // 配置页
     @Published var cfg: CfgDump?
     @Published var cfgLoading = false
@@ -304,6 +308,51 @@ extension Backend {
         let osa = "do shell script \(Backend.osaq(script)) with administrator privileges"
         let (_, o) = Backend.run("osascript -e \(Backend.q(osa))")
         usbMsg = "恢复原扇区：\n" + o
+    }
+
+    // MARK: 300.12（LVM 触发链，整盘 128 MiB，会清空 U 盘）
+    /// ① 用当前选中的网卡 IP 生成 128 MiB LVM 镜像（lvm_usb.py --build，含 REV_HOSTS）
+    /// ② 以 App 自身身份 osascript 提权整盘写入（TCC 归属同 createUSB）。
+    func createLVMUSB() async {
+        guard !selectedDisk.isEmpty else { lvmMsg = "⚠️ 先选择 U 盘（点“刷新 U 盘”）"; return }
+        let ip = selectedNic.isEmpty ? (nics.first?.ip ?? "") : selectedNic
+        guard !ip.isEmpty else { lvmMsg = "⚠️ 未探测到电脑 IP，请检查网络"; return }
+        lvmBusy = true
+        lvmMsg = "① 准备后台服务（HTTP 8000 / 反向 SSH 2222）…"
+        // 和 200.x 的「一键制作」一样先起服务：root 代理会来 HTTP 8000 拉 fixip.sh（EAP 开机自启用它），
+        // 隧道也要靠本机的 rev_ssh_server 2222 接车机反连。
+        await startServices(silent: true)
+        lvmMsg = "② 生成 128 MiB LVM 镜像（REV_HOSTS=\(ip)）…"
+        // 选中的网卡 IP 排最前（revwatch 先试它），其余 IP 依次兜底
+        var ipArgs = [ip]
+        for n in nics where !n.ip.isEmpty && !ipArgs.contains(n.ip) { ipArgs.append(n.ip) }
+        let (brc, bo) = await pyScript("lvm_usb.py", ["--build", "--ips", ipArgs.joined(separator: " ")])
+        guard brc == 0, let bd = bo.data(using: .utf8),
+              let bj = try? JSONSerialization.jsonObject(with: bd) as? [String: Any],
+              let img = bj["path"] as? String else {
+            lvmBusy = false
+            lvmMsg = "❌ 生成镜像失败：\n\(bo)"
+            return
+        }
+        lvmMsg = "③ 整盘写入 128 MiB 到 \(selectedDisk)（会清空该 U 盘），请输入系统密码…"
+        let exe = Bundle.main.executablePath ?? Paths.scriptsDir + "/../MacOS/RootSSH"
+        let inner = "\(Backend.q(exe)) --write-lvm \(Backend.q(selectedDisk)) \(Backend.q(img))"
+        let osa = "do shell script \(Backend.osaq(inner)) with administrator privileges"
+        let (rc, o) = Backend.run("osascript -e \(Backend.q(osa))")
+        lvmBusy = false
+        if o.contains("-128") { lvmMsg = "已取消写入。"; return }
+        if rc == 0 && o.contains("\"ok\": true") {
+            lvmMsg = "✅ 300.12 LVM 触发盘制作成功：整盘 128 MiB，会清空 U 盘原有数据。"
+                  + "\n插到车机 USB 口，等 5~10 秒再拔掉。"
+        } else {
+            lvmMsg = "❌ LVM 写盘失败：\n\(Backend.friendly(o))"
+        }
+    }
+
+    func inspectLVM() async {
+        guard !selectedDisk.isEmpty else { lvmMsg = "⚠️ 先选择 U 盘"; return }
+        let (_, o) = await pyScript("lvm_usb.py", ["--inspect", selectedDisk])
+        lvmMsg = "LVM 盘检查：\n" + o
     }
 
     // MARK: Root SSH
@@ -934,6 +983,30 @@ struct HomeView: View {
                 } label: { Label("2. 专用 U 盘（只写末尾 N-2 扇区，不会清空现有文件）", systemImage: "sdcard") }
 
                 GroupBox {
+                    VStack(alignment: .leading, spacing: 8) {
+                        Text("2026.26.300.12 车机走 LVM 触发链（B_66030 恶意 PV 元数据 → LBA0 加载器 → LBA 131072 root 代理），"
+                             + "与上面 200.x 的 REMOVE_CMD 末扇区链是两条独立的路。")
+                            .font(.caption).foregroundStyle(.secondary)
+                        Text("整盘写入 128 MiB 镜像，会清空该 U 盘的原有文件（专用 U 盘，≥ 128 MiB）。"
+                             + "镜像里的 REV_HOSTS 用当前选中的网卡 IP（换 Wi-Fi 要重做）。")
+                            .font(.caption).foregroundStyle(.secondary)
+                        HStack(spacing: 10) {
+                            Button {
+                                Task { await backend.createLVMUSB() }
+                            } label: { Label("制作 300.12 LVM 触发盘（整盘写）", systemImage: "externaldrive.badge.plus").frame(minWidth: 220) }
+                            .buttonStyle(.borderedProminent).controlSize(.large)
+                            .disabled(backend.lvmBusy || backend.selectedDisk.isEmpty || backend.busy)
+                            Button("LVM 盘检查") { Task { await backend.inspectLVM() } }.controlSize(.large)
+                            if backend.lvmBusy { ProgressView().controlSize(.small) }
+                        }
+                        if !backend.lvmMsg.isEmpty {
+                            Text(backend.lvmMsg).font(.callout).foregroundStyle(.secondary)
+                                .textSelection(.enabled).frame(maxWidth: .infinity, alignment: .leading)
+                        }
+                    }.padding(4)
+                } label: { Label("2b. 300.12 车机：LVM 触发盘（整盘 128 MiB，会清空 U 盘）", systemImage: "internaldrive") }
+
+                GroupBox {
                     VStack(alignment: .leading, spacing: 10) {
                         HStack(spacing: 10) {
                             Button {
@@ -967,7 +1040,8 @@ struct HomeView: View {
                     }.padding(4)
                 } label: { Label("3. 一键操作", systemImage: "gearshape.2") }
 
-                Text("用法：插好专用 U 盘 → 点「一键制作」→ 把 U 盘插到车机等 3~5 秒再拔掉 → 通道连通后自动读取配置。电脑和车机必须在同一个可互通的 Wi-Fi；换 Wi-Fi 后要重新制作一次 U 盘。")
+                Text("用法：插好专用 U 盘 → 点「一键制作」→ 把 U 盘插到车机等 3~5 秒再拔掉 → 通道连通后自动读取配置。电脑和车机必须在同一个可互通的 Wi-Fi；换 Wi-Fi 后要重新制作一次 U 盘。"
+                     + "300.12 车机：点 2b 区「制作 300.12 LVM 触发盘（整盘写）」（会清空 U 盘），插车机等 5~10 秒再拔。")
                     .font(.caption).foregroundStyle(.secondary)
             }
             .padding(22)
@@ -1992,6 +2066,11 @@ struct RootSSHApp: App {
         if a.count >= 3, a[1] == "--write-tail" {
             let ips = a.count >= 4 ? a[3] : ""
             print(DiskWriter.runJSON(dev: a[2], cmd: RootSSHApp.triggerCmd(ips)))
+            exit(0)
+        }
+        // 300.12 LVM 触发盘：整盘写 128 MiB 镜像（由 lvm_usb.py --build 生成，含 REV_HOSTS）
+        if a.count >= 4, a[1] == "--write-lvm" {
+            print(DiskWriter.runLVMJSON(dev: a[2], img: a[3]))
             exit(0)
         }
         if a.count >= 2, a[1] == "--write-probe" {
