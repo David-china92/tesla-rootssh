@@ -485,6 +485,15 @@ extension Backend {
         if let missing = j["missing"] as? [String], !missing.isEmpty {
             out += "\n⚠️ " + missing.joined(separator: "；")
         }
+        if let groups = j["groups"] as? [String: Any] {
+            for gid in groups.keys.sorted() {
+                guard let g = groups[gid] as? [String: Any],
+                      let sk = g["skipped"] as? [[String: Any]], !sk.isEmpty else { continue }
+                let subs = sk.compactMap { $0["sub"] as? String }.filter { !$0.isEmpty }
+                let line = "⚠️ \(gid) 安全跳过 \(sk.count) 项" + (subs.isEmpty ? "" : "：" + subs.joined(separator: "；"))
+                out += (out.isEmpty ? "" : "\n") + line
+            }
+        }
         return out.isEmpty ? "（未返回内容）" : out
     }
 
@@ -1655,7 +1664,7 @@ struct MCUView: View {
                         }
 
                         if !(srFlags["junc_supported"] as? Bool ?? true) {
-                            Text("当前构建（fsd-cn）不支持路口鸟瞰：启用 SR 增强时会自动安全跳过该部分，"
+                            Text("当前构建不支持路口鸟瞰：启用 SR 增强时会自动安全跳过该部分，"
                                  + "只应用 18 处补丁 / hook / 代码页与资源包；路口鸟瞰门限选择不会生效。")
                                 .font(.caption).foregroundStyle(.orange)
                         }

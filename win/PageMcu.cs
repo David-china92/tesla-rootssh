@@ -78,22 +78,21 @@ internal static class PageMcu
         // ═══════════════ B. 库补丁组 ═══════════════
         var groupList = LoadGroups();
         var gb = MakeGroup("B. 库补丁组（GUI / VAPI / Utils + 服务桩）", ref y); Add(gb);
-        var pb = new Panel { Location = new Point(8, 20), Width = 1060, Height = 80 + groupList.Count * 74 + 150 };
+        var pb = new Panel { Location = new Point(8, 20), Width = 1060, Height = 200 };
         gb.Controls.Add(pb);
-        // MakeGroup 默认 330 高只够 3 行 → 按实际组数动态撑开
-        gb.Height = 20 + pb.Height + 12;
-        y += (gb.Height - 330);
 
         var subB = Ui.Sub1("各库补丁组共用 /var/car-menu/libGUI.patch 等副本；同偏移共用条目（如 extras / drivemodes 重叠的函数）"
                          + "按同一目标字节幂等处理，回滚时保留其它组仍在用的共用字节；每次下发都是绝对目标字节并先核对原版字节，"
                          + "不符即中止；fsd-cn 下无法 100% 确认的条目安全跳过并在结果中列出。");
         subB.Location = new Point(0, 0); subB.MaximumSize = new Size(1040, 0); pb.Controls.Add(subB);
+        int subBH = subB.PreferredHeight;
+        int bStatusY = subBH + 8;
 
-        var bCgStatus = Ui.Btn("读取现状", 100); bCgStatus.Location = new Point(0, 40); pb.Controls.Add(bCgStatus);
-        var cgSpin = Spin(112, 48); pb.Controls.Add(cgSpin);
+        var bCgStatus = Ui.Btn("读取现状", 100); bCgStatus.Location = new Point(0, bStatusY); pb.Controls.Add(bCgStatus);
+        var cgSpin = Spin(112, bStatusY + 8); pb.Controls.Add(cgSpin);
 
         var rows = new List<GroupRow>();
-        int ry = 80;
+        int ry = bStatusY + 40;
         foreach (var (id, title, desc) in groupList)
         {
             var row = new GroupRow { Id = id, Title = title, Desc = desc };
@@ -145,42 +144,53 @@ internal static class PageMcu
 
         var cgOut = OutBox(new Point(0, ry + 6), 1044, 130, true);
         pb.Controls.Add(cgOut);
+        // 文案行数 + 组数决定实际高度，动态撑开避免纵向遮挡
+        pb.Height = ry + 6 + 130 + 14;
+        gb.Height = 20 + pb.Height + 12;
+        y += (gb.Height - 330);
 
         // ═══════════════ C. SR 显示增强 ═══════════════
         var gc = MakeGroup("C. SR 显示增强（libApVizGodot + ap_visualization）", ref y); Add(gc);
-        var pc = new Panel { Location = new Point(8, 20), Width = 1060, Height = 260 };
+        var pc = new Panel { Location = new Point(8, 20), Width = 1060, Height = 360 };
         gc.Controls.Add(pc);
 
         var subC = Ui.Sub1("原理：libApVizGodot 打 18 处 dd 补丁 + 10 处 hook + 注入 lane_smooth 代码页（车道灰底稳定、"
                          + "标线平滑淡入淡出），ap_visualization.zip 改 shader 与三套配色（Type 4 横线修正）。"
                          + "在车机上原地构建（只回传 ELF 头 8 KB + zip 条目，几十 KB），apviz 全程照常跑，"
                          + "仅最后换挂载那几秒是停的。路口鸟瞰：原构建另打 3 块代码（0x141b10 决策块 + 两处跳板）；"
-                         + "fsd-cn 构建自动安全跳过路口鸟瞰（junc_supported=false），其余 SR 增强照常生效。");
+                          + "fsd-cn 构建自动安全跳过路口鸟瞰（junc_supported=false），其余 SR 增强照常生效。");
         subC.Location = new Point(0, 0); subC.MaximumSize = new Size(1040, 0); pc.Controls.Add(subC);
+        int cTop = subC.PreferredHeight + 8;
 
-        var sLib = Chip("lib 已挂载", 0, 40); pc.Controls.Add(sLib);
-        var sZip = Chip("zip 已挂载", 110, 40); pc.Controls.Add(sZip);
-        var sSvc = Chip("apviz 运行中", 220, 40); pc.Controls.Add(sSvc);
-        var sXpin = Chip("xpin 已关", 340, 40); pc.Controls.Add(sXpin);
-        var sJunc = Chip("路口鸟瞰", 460, 40); pc.Controls.Add(sJunc);
+        var sLib = Chip("lib 已挂载", 0, cTop); pc.Controls.Add(sLib);
+        var sZip = Chip("zip 已挂载", 110, cTop); pc.Controls.Add(sZip);
+        var sSvc = Chip("apviz 运行中", 220, cTop); pc.Controls.Add(sSvc);
+        var sXpin = Chip("xpin 已关", 340, cTop); pc.Controls.Add(sXpin);
+        var sJunc = Chip("路口鸟瞰", 460, cTop); pc.Controls.Add(sJunc);
 
-        var sideLabel = Ui.Text("路口鸟瞰门限"); sideLabel.Location = new Point(560, 40); pc.Controls.Add(sideLabel);
+        int cRowY = cTop + 30;
+        var sideLabel = Ui.Text("路口鸟瞰门限"); sideLabel.Location = new Point(0, cRowY); pc.Controls.Add(sideLabel);
         var sideBox = new ComboBox { DropDownStyle = ComboBoxStyle.DropDownList, Width = 130,
-            Location = new Point(664, 38), BackColor = Color.FromArgb(58, 60, 66), ForeColor = Color.White,
+            Location = new Point(110, cRowY - 3), BackColor = Color.FromArgb(58, 60, 66), ForeColor = Color.White,
             FlatStyle = FlatStyle.Flat };
         sideBox.Items.AddRange(new object[] { "关闭", "≥ 2 条", "≥ 3 条" });
         sideBox.SelectedIndex = 1;
         pc.Controls.Add(sideBox);
         var sideHint = Ui.Sub1("左右车道数之和达该值、且停止线距离 0~25 m 时自动切 SR 鸟瞰视角（pose 0x13）");
-        sideHint.Location = new Point(560, 70); sideHint.MaximumSize = new Size(480, 0); pc.Controls.Add(sideHint);
+        sideHint.Location = new Point(260, cRowY); sideHint.MaximumSize = new Size(780, 0); pc.Controls.Add(sideHint);
         const string sideHintDefault = "左右车道数之和达该值、且停止线距离 0~25 m 时自动切 SR 鸟瞰视角（pose 0x13）";
 
-        var bSrRefresh = Ui.Btn("读取现状", 100); bSrRefresh.Location = new Point(0, 78); pc.Controls.Add(bSrRefresh);
-        var bSrApply = Ui.Primary("一键启用 SR 增强", 150); bSrApply.Location = new Point(108, 78); pc.Controls.Add(bSrApply);
-        var bSrRevert = Ui.Btn("回滚到原版", 110); bSrRevert.Location = new Point(266, 78); pc.Controls.Add(bSrRevert);
-        var cSpin = Spin(386, 86); pc.Controls.Add(cSpin);
+        // 预留两行提示高度，避免 sideHint 换行后遮挡按钮
+        int cBtnY = cRowY + 42;
+        var bSrRefresh = Ui.Btn("读取现状", 100); bSrRefresh.Location = new Point(0, cBtnY); pc.Controls.Add(bSrRefresh);
+        var bSrApply = Ui.Primary("一键启用 SR 增强", 150); bSrApply.Location = new Point(108, cBtnY); pc.Controls.Add(bSrApply);
+        var bSrRevert = Ui.Btn("回滚到原版", 110); bSrRevert.Location = new Point(266, cBtnY); pc.Controls.Add(bSrRevert);
+        var cSpin = Spin(386, cBtnY + 8); pc.Controls.Add(cSpin);
 
-        var srOut = OutBox(new Point(0, 120), 1044, 120, true); pc.Controls.Add(srOut);
+        var srOut = OutBox(new Point(0, cBtnY + 42), 1044, 120, true); pc.Controls.Add(srOut);
+        pc.Height = cBtnY + 42 + 120 + 12;
+        gc.Height = 20 + pc.Height + 12;
+        y += (gc.Height - 330);
 
         // ═══════════════ D. EAP 无模块（sdv 开关法） ═══════════════
         var gd = MakeGroup("D. EAP 无模块（sdv 开关法）", ref y); Add(gd);
@@ -476,7 +486,9 @@ internal static class PageMcu
                 ChipSet(sZip, "zip 已挂载", flags.GetValueOrDefault("md_zip"));
                 ChipSet(sSvc, "apviz 运行中", flags.GetValueOrDefault("svc"));
                 ChipSet(sXpin, "xpin 已关", flags.GetValueOrDefault("xpin_off"));
-                bool juncSupported = flags.GetValueOrDefault("junc_supported");
+                // 缺键默认 true，与 macOS 的 `?? true` 一致
+                bool juncSupported = !flags.TryGetValue("junc_supported", out var js) || js;
+                sideBox.Enabled = juncSupported;
                 if (juncSupported)
                 {
                     ChipSet(sJunc, "路口鸟瞰", flags.GetValueOrDefault("junc"));
@@ -487,7 +499,7 @@ internal static class PageMcu
                     sJunc.Text = "○ 路口鸟瞰（本构建跳过）";
                     sJunc.ForeColor = Ui.Sub;
                     sJunc.BackColor = Color.FromArgb(44, 45, 49);
-                    sideHint.Text = "当前构建（fsd-cn）不支持路口鸟瞰：启用 SR 增强时会自动安全跳过该部分，不影响其余 SR 增强，门限选择不生效";
+                    sideHint.Text = "当前构建不支持路口鸟瞰：启用 SR 增强时会自动安全跳过该部分，不影响其余 SR 增强，门限选择不生效";
                 }
             }
             SetBusy(bsC, cSpin, false);
@@ -573,7 +585,7 @@ internal static class PageMcu
         yield return ("drivemodes", "加速模式 / 牵引力控制 / TLSSC / 自动换挡 / AP 限速 / USS 十区",
             "牵引力滑块 / TLSSC（GUI+VAPI）/ 自动换挡（GUI+VAPI）/ AP 限速 / USS 十区（符号/双构建表适配）；加速模式 4 处与 TLSSC 国家位图在 fsd-cn 尚未 100% 定位，安全跳过。");
         yield return ("otahide", "关闭 OTA / 屏蔽更新弹窗与图标",
-            "canUpdate 恒返回 0（挡住倒计时与 gostaged）；ScheduleStatusBarItem::updateAvailableChanged / SoftwareUpdateStatusItem::updateIcon / SoftwareUpdateManager::gearChanged 入口置空（按 .dynsym 符号重定位，双构建通用）。");
+            "canUpdate 恒返回 0（挡住倒计时与 gostaged）；fsd-cn 4 处按 .dynsym 符号重定位，原版后 3 处为函数内站点（ScheduleStatusBarItem::updateAvailableChanged / SoftwareUpdateStatusItem::updateIcon / SoftwareUpdateManager::gearChanged）。");
         yield return ("summon", "智能召唤距离限值 1000m / 配置变化不自动重启",
             "readDasSmartSummonMessage 把 Travel/Proximity 限值固定 1000.0f；配置变化触发器恒真，改配置不再重启 QtCar 进程（fsd-cn 两处内部站点待适配，当前安全跳过）。");
         yield return ("fsd", "FSD 控制权 / FSD 全能力放开",
@@ -727,6 +739,25 @@ internal static class PageMcu
                 var items = new List<string>();
                 foreach (var x in miss.EnumerateArray()) items.Add(x.GetString() ?? "");
                 if (items.Count > 0) sb.Append("\n⚠️ ").Append(string.Join("；", items));
+            }
+            if (r.TryGetProperty("groups", out var groups) && groups.ValueKind == JsonValueKind.Object)
+            {
+                foreach (var gp in groups.EnumerateObject())
+                {
+                    if (gp.Value.ValueKind != JsonValueKind.Object
+                        || !gp.Value.TryGetProperty("skipped", out var sk)
+                        || sk.ValueKind != JsonValueKind.Array) continue;
+                    var subs = new List<string>();
+                    foreach (var x in sk.EnumerateArray())
+                    {
+                        string sub = x.TryGetProperty("sub", out var sv) ? sv.GetString() ?? "" : "";
+                        if (sub != "") subs.Add(sub);
+                    }
+                    if (subs.Count == 0) continue;
+                    if (sb.Length > 0) sb.Append('\n');
+                    sb.Append("⚠️ ").Append(gp.Name).Append(" 安全跳过 ").Append(subs.Count).Append(" 项");
+                    sb.Append("：").Append(string.Join("；", subs));
+                }
             }
             var s = sb.ToString();
             return s == "" ? "（未返回内容）" : s;

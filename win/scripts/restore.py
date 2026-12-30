@@ -83,7 +83,7 @@ def restore():
         ok = bool(r.get("ok"))
         d = r.get("msg") or ""
         # 构建下整组安全跳过（例如 fsd-cn 的 summon 全部条目未适配）不算恢复失败
-        if not ok and ("没有可应用的补丁条目" in d or "全部安全跳过" in d):
+        if not ok and r.get("all_skipped"):
             steps.append({"step": name, "ok": True, "detail": ("本构建安全跳过：" + d)[:200]})
             warnings.append("%s 在当前构建安全跳过（未写入）" % name)
             results.append(r)

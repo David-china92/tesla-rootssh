@@ -34,14 +34,6 @@ KNOWN = {
     }
 }
 
-# 已知的 fsd-cn 构建（原厂库哈希），缺少依赖时用于给出明确提示，而不是套用非 fsd-cn 偏移
-FSD_CN_LIB_SHA256 = {
-    "b8a42a8b26f25570ff956c13b3e4ec3e09d75e1d6ce9e91dfd0a30f2aab6f755": "libQtCarGUI.so.1.0.0",
-    "d52430e8b04bf95ffdd68369e8a2b25f45f62deb72f5a84129b39b985883a377": "libQtCarVAPI.so.1.0.0",
-    "6303842dba0919c71e59d0d2ac254556703830b10ca30986b63cec4428e48385": "libQtCarUtils.so.1.0.0",
-}
-
-
 def _sha256(data):
     return hashlib.sha256(data).hexdigest()
 
@@ -196,12 +188,6 @@ def locate(path):
                 r.update({"ok": True, "sha256": sha,
                           "note": "未安装 capstone/pyelftools，使用内置偏移（仅适用 %s）" % k.get("build", "2026.26.200.11")})
                 return r
-            if sha in FSD_CN_LIB_SHA256:
-                return {"ok": False, "sha256": sha,
-                        "msg": ("缺少 capstone/pyelftools（%s）；这是 fsd-cn 构建（%s），"
-                                "内置偏移只对应非 fsd-cn 构建，不能套用。实际补丁已由 "
-                                "mcu_mod 按 .dynsym 符号自动定位；本工具请先 pip install capstone pyelftools"
-                                % (e, FSD_CN_LIB_SHA256[sha]))}
             return {"ok": False, "sha256": sha,
                     "msg": ("缺少 capstone/pyelftools（%s），且此文件（sha256=%s）在内置偏移 @0x%X 处"
                             "既不是已知原字节（%s）也不是已知补丁字节（%s），不能套用非 fsd-cn 内置偏移；"

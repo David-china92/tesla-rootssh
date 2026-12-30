@@ -237,7 +237,7 @@ def dump():
             else:
                 src = "offline"
         ini = initial.get(k, None)
-        is_changed = (ini is not None and cur != "" and not _bool_same(cur, ini)
+        is_changed = (ini is not None and not missing and cur != "" and not _bool_same(cur, ini)
                       and str(cur).strip() != str(ini).strip())
         if is_changed:
             changed += 1

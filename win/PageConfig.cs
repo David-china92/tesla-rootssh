@@ -211,9 +211,12 @@ internal static class PageConfig
         if (sfd.ShowDialog() == DialogResult.OK)
         {
             using var w = new StreamWriter(sfd.FileName, false, new UTF8Encoding(true));
-            w.WriteLine("可改,原始键名,当前值,中文说明,模块");
+            w.WriteLine("可改,原始键名,当前值,中文说明,模块,车机是否有此键");
             foreach (DataGridViewRow r in grid.Rows)
-                w.WriteLine($"{r.Cells[0].Value},{r.Cells[1].Value},{r.Cells[2].Value},{r.Cells[3].Value},{r.Cells[4].Value}");
+            {
+                string src = r.Tag is Row row && row.liveMissing ? "含默认值（本构建无此键）" : "是";
+                w.WriteLine($"{r.Cells[0].Value},{r.Cells[1].Value},{r.Cells[2].Value},{r.Cells[3].Value},{r.Cells[4].Value},{src}");
+            }
             Msg("已导出：" + sfd.FileName);
         }
     }

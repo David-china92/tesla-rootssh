@@ -166,8 +166,10 @@ class TestB3RevertMounts(unittest.TestCase):
     def test_car_patch_revert_lib_preserves_cg_cv_when_webcam_full_active(self):
         gid = "fsd"
         fake_d = {"bt": {f"{gid}_{i}": p["new"] for i, p in enumerate(car_patch.BY_ID[gid]["patches"])}}
-        with mock.patch.object(car_patch, "_probe", side_effect=[(fake_d, ""), ({"bt": {}}, "")]), \
+        with mock.patch.object(car_patch, "_probe", side_effect=[
+                (fake_d, ""), ({"bt": {}}, ""), ({"bt": {}}, "")]), \
                 mock.patch.object(car_patch, "ssh_ok", return_value=(True, "ok", "")), \
+                mock.patch.object(car_patch, "_enabled_groups_state", return_value=set()), \
                 mock.patch.object(car_patch.mcu_mod, "gui_guard_active", return_value=False), \
                 mock.patch.object(car_patch.mcu_mod, "webcam_full_active", return_value=True), \
                 mock.patch.object(car_patch.mcu_mod, "_umount_all") as mock_umount, \

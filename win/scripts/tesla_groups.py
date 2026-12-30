@@ -46,9 +46,9 @@ GROUPS = [
         "title": '剧场 / 全档位视频 / 剧场全屏 / 个性喇叭',
         "desc": '放开剧场可点与全档位视频播放、挡内剧场全屏按钮（符号定位，双构建通用）；Boombox 9 处目前仅原版构建可用，fsd-cn 自动安全跳过。',
         "patches": [
-            {"sub": '剧场可点 + 全档播放', "var": 'CG', "off": 47288112, "old": '4154555348', "sym": '_ZN14TheaterManager14theaterAllowedEi', "new": 'b001c39090', "per_build": {'fsd-cn': {'off': 44200640, 'old': '5389f3e858'}}},
-            {"sub": '剧场可点 + 全档播放', "var": 'CG', "off": 53530928, "old": '4156534883', "sym": '_ZN12VideoManager28allowVideoPlaybackInAllGearsEv', "new": 'b001c39090', "per_build": {'fsd-cn': {'off': 49444928, 'old': '415653488d'}}},
-            {"sub": '剧场挡内全屏（左上角全屏/还原按钮）', "var": 'CG', "off": 63853440, "old": '4156534883', "sym": '_ZN12VehicleUtils27fullscreenAppsInGearAllowedEv', "new": 'b001c39090', "per_build": {'fsd-cn': {'off': 57838912, 'old': '415653488d'}}},
+            {"sub": '剧场可点 + 全档播放', "var": 'CG', "off": 47288112, "old": '415455534883ec2064488b2c2528', "sym": '_ZN14TheaterManager14theaterAllowedEi', "new": 'b001c39090909090909090909090', "per_build": {'fsd-cn': {'off': 44200640, 'old': '5389f3e858', 'new': 'b001c39090'}}},
+            {"sub": '剧场可点 + 全档播放', "var": 'CG', "off": 53530928, "old": '4156534883ec', "sym": '_ZN12VideoManager28allowVideoPlaybackInAllGearsEv', "new": 'b801000000c3', "per_build": {'fsd-cn': {'off': 49444928, 'old': '415653488d', 'new': 'b001c39090'}}},
+            {"sub": '剧场挡内全屏（左上角全屏/还原按钮）', "var": 'CG', "off": 63853440, "old": '4156534883ec', "sym": '_ZN12VehicleUtils27fullscreenAppsInGearAllowedEv', "new": 'b001c3909090', "per_build": {'fsd-cn': {'off': 57838912, 'old': '415653488d', 'new': 'b001c39090'}}},
             {"sub": '个性喇叭 Boombox（9 处：5 立即数 / 2 恒 0 / 1 跳转 / 1 换调用）', "var": 'CG', "off": 48202226, "old": 'e879e655ff', "new": 'b801000000', "skip_builds": ['fsd-cn'], "skip_reason": 'fsd-cn GUI 离线代码样本未取得，ExternalSpeakerSettings/Boombox 9 处等价站点尚未 100% 确认，安全跳过'},
             {"sub": '个性喇叭 Boombox（9 处：5 立即数 / 2 恒 0 / 1 跳转 / 1 换调用）', "var": 'CG', "off": 48202363, "old": 'e8f0e555ff', "new": 'b801000000', "skip_builds": ['fsd-cn'], "skip_reason": 'fsd-cn GUI 离线代码样本未取得，ExternalSpeakerSettings/Boombox 9 处等价站点尚未 100% 确认，安全跳过'},
             {"sub": '个性喇叭 Boombox（9 处：5 立即数 / 2 恒 0 / 1 跳转 / 1 换调用）', "var": 'CG', "off": 48202385, "old": 'e8dae555ff', "new": 'b801000000', "skip_builds": ['fsd-cn'], "skip_reason": 'fsd-cn GUI 离线代码样本未取得，ExternalSpeakerSettings/Boombox 9 处等价站点尚未 100% 确认，安全跳过'},
@@ -70,7 +70,7 @@ GROUPS = [
             {"sub": '加速模式多档位（4 处）', "var": 'CG', "off": 66641082, "old": 'be03000000', "new": 'be02000000', "skip_builds": ['fsd-cn'], "skip_reason": 'fsd-cn GUI AccelerationSwitch 离线代码样本未取得，等价站点尚未 100% 确认，安全跳过'},
             {"sub": '加速模式多档位（4 处）', "var": 'CG', "off": 66641136, "old": '400fb6f68d4602c3', "new": 'b8020000009090c3', "skip_builds": ['fsd-cn'], "skip_reason": 'fsd-cn GUI AccelerationSwitch 离线代码样本未取得，等价站点尚未 100% 确认，安全跳过'},
             {"sub": '牵引力控制滑块恒显示（2 处）', "var": 'CG', "off": 68907263, "old": 'e89c1b1afe', "new": 'b801000000', "per_build": {'fsd-cn': {'off': 57924880, 'old': '488d6424f8', 'sym': '_ZN12VehicleUtils24hasTractionControlSliderEv', 'new': 'b001c39090'}}},
-            {"sub": '牵引力控制滑块恒显示（2 处）', "var": 'CG', "off": 68910466, "old": 'e8190f1afe', "new": 'b801000000', "per_build": {'fsd-cn': {'off': 7291440, 'old': '488d6424f8', 'sym': '_ZN12VehicleUtils24hasTractionControlSliderEv', 'new': 'b001c39090'}}},
+            {"sub": '牵引力控制滑块恒显示（2 处）', "var": 'CG', "off": 68910466, "old": 'e8190f1afe', "new": 'b801000000', "per_build": {'fsd-cn': {'var': 'CV', 'off': 7291440, 'old': '488d6424f8', 'sym': '_ZN12VehicleUtils24hasTractionControlSliderEv', 'new': 'b001c39090'}}},
             {"sub": 'TLSSC · GUI 侧（5 处，含国家位图加 CN）', "var": 'CG', "off": 63998624, "old": '55534883ec28', "new": 'b001c3909090', "per_build": {'fsd-cn': {'off': 57970000, 'old': '5553488d64', 'sym': '_ZN12VehicleUtils18hasFSDStopsControlEv', 'new': 'b001c39090'}}},
             {"sub": 'TLSSC · GUI 侧（5 处，含国家位图加 CN）', "var": 'CG', "off": 63998800, "old": '415455534883ec20', "new": 'b001c39090909090', "per_build": {'fsd-cn': {'off': 57970160, 'old': '4154555348', 'sym': '_ZN12VehicleUtils23hasFSDFollowCipvOnGreenEv', 'new': 'b001c39090'}}},
             {"sub": 'TLSSC · GUI 侧（5 处，含国家位图加 CN）', "var": 'CG', "off": 63998976, "old": '4883ec08', "new": 'b001c390', "per_build": {'fsd-cn': {'off': 57970336, 'old': '488d6424f8', 'sym': '_ZN12VehicleUtils24isFSDStopsControlAllowedEv', 'new': 'b001c39090'}}},
@@ -94,9 +94,9 @@ GROUPS = [
     {
         "id": 'otahide',
         "title": '关闭 OTA / 屏蔽更新弹窗与图标',
-        "desc": 'canUpdate 恒返回 0（挡住倒计时与 gostaged）；ScheduleStatusBarItem::updateAvailableChanged / SoftwareUpdateStatusItem::updateIcon / SoftwareUpdateManager::gearChanged 入口置空（按 .dynsym 符号重定位，双构建通用）。',
+        "desc": 'canUpdate 恒返回 0（挡住倒计时与 gostaged）；fsd-cn 4 处按 .dynsym 符号重定位，原版后 3 处为函数内站点（ScheduleStatusBarItem::updateAvailableChanged / SoftwareUpdateStatusItem::updateIcon / SoftwareUpdateManager::gearChanged）。',
         "patches": [
-            {"sub": 'SoftwareInstallPopup::canUpdate 恒 0（唯一门控点）', "var": 'CG', "off": 40052272, "old": '41564155', "new": '31c0c390', "per_build": {'fsd-cn': {'off': 37540960, 'old': '41564155', 'sym': '_ZN20SoftwareInstallPopup9canUpdateEv', 'new': '31c0c390'}}},
+            {"sub": 'SoftwareInstallPopup::canUpdate 恒 0（唯一门控点）', "var": 'CG', "off": 40052272, "old": '41564155', "sym": '_ZN20SoftwareInstallPopup9canUpdateEv', "new": '31c0c390', "per_build": {'fsd-cn': {'off': 37540960, 'old': '41564155', 'sym': '_ZN20SoftwareInstallPopup9canUpdateEv', 'new': '31c0c390'}}},
             {"sub": '屏蔽更新弹窗与状态栏图标（3 处）', "var": 'CG', "off": 40704503, "old": '0f95c2', "new": '31d290', "per_build": {'fsd-cn': {'off': 38158704, 'old': '4157415641', 'sym': '_ZN21ScheduleStatusBarItem22updateAvailableChangedEv', 'new': 'c390909090'}}},
             {"sub": '屏蔽更新弹窗与状态栏图标（3 处）', "var": 'CG', "off": 55252345, "old": '400f9fc6', "new": '31f69090', "per_build": {'fsd-cn': {'off': 50403312, 'old': '55534889fb', 'sym': '_ZN24SoftwareUpdateStatusItem10updateIconEv', 'new': 'c390909090'}}},
             {"sub": '屏蔽更新弹窗与状态栏图标（3 处）', "var": 'CG', "off": 44677392, "old": '41554154', "new": 'c3909090', "per_build": {'fsd-cn': {'off': 41744304, 'old': '4155415455', 'sym': '_ZN21SoftwareUpdateManager11gearChangedEv', 'new': 'c390909090'}}},

@@ -5,6 +5,7 @@ import hashlib
 import importlib.util
 import json
 import os
+import re
 import struct
 import sys
 import tempfile
@@ -33,6 +34,59 @@ def _sym_lay():
             ".dynsym": {"off": 400, "size": 48},
         },
     }
+
+
+class _FakeLibDevice:
+    """离线模拟 /var/car-menu/lib*.patch 及其字节（供 apply/revert 共享回滚测试）。"""
+
+    def __init__(self, applied=()):
+        self.overlay = {}
+        self.enabled = set(applied)
+        self.cmds = []
+        self.umount_calls = []
+        for gid in applied:
+            for p in car_patch._eff_patches(gid):
+                self.overlay[(p["var"], int(p["off"]))] = p["new"].lower()
+
+    def probe(self, ids, profile=None):
+        bt = {}
+        for gid in ids:
+            if car_patch.KINDS[gid] != "lib":
+                continue
+            for i, p in enumerate(car_patch._eff_patches(gid)):
+                k = (p["var"], int(p["off"]))
+                bt["%s_%d" % (gid, i)] = self.overlay.get(k, p["old"]).lower()
+        return {"bt": bt}, ""
+
+    def ssh(self, cmd, timeout=90):
+        self.cmds.append(cmd)
+        for m in re.finditer(
+                r"printf '((?:\\x[0-9a-fA-F]{2})*)' \| dd of=(\S+) bs=1 seek=(\d+) conv=notrunc",
+                cmd):
+            data = bytes.fromhex(m.group(1).replace("\\x", ""))
+            path, off = m.group(2), int(m.group(3))
+            var = next(v for v, f in car_patch.FILES.items() if f["copy"] == path)
+            self.overlay[(var, off)] = data.hex()
+        if "echo cleaned" in cmd:
+            return True, "cleaned\n", ""
+        if "sv restart" in cmd or "sv status" in cmd or cmd.startswith("sv stop"):
+            return True, "run: ok\n", ""
+        if "mount --bind" in cmd:
+            return True, "mounted\n", ""
+        return True, "ok\n", ""
+
+    def state(self):
+        return set(self.enabled)
+
+    def note(self, gid, on):
+        if on:
+            self.enabled.add(gid)
+        else:
+            self.enabled.discard(gid)
+
+    def umount(self, target):
+        self.umount_calls.append(target)
+        return True, "left=0"
 
 
 class TestPhase1Noelon(unittest.TestCase):
@@ -244,7 +298,58 @@ class TestPhase1SymsAndReloc(unittest.TestCase):
         self.assertEqual(len(pr["missing"]), 1)
         self.assertEqual(pr["missing"][0]["name"], "bar")
         self.assertTrue(any(s["name"] == "bar" and s["status"].startswith("miss") for s in pr["skipped"]))
-        self.assertTrue(pr["written"][0]["ok"])
+        # 有符号缺失时一处都不写（不能把半成品挂到车机）
+        self.assertEqual(pr["written"], [])
+        self.assertFalse(any("dd of=" in c for c in cmds))
+
+    def test_gui_locate_and_qcs_reject_short_entry_reads(self):
+        r_short = {"off": 16, "old": "4157", "size": 10, "vaddr": 0x20, "sym": "_Zfoo"}
+        with mock.patch.object(mcu_mod, "_elf_layout", return_value={"segs": [], "secs": {}}), \
+                mock.patch.object(mcu_mod, "_sym_off", return_value=(r_short, None)):
+            r = mcu_mod._gui_locate()
+        self.assertFalse(r["ok"])
+        self.assertIn("不足 6 字节", r["msg"])
+        with mock.patch.object(mcu_mod, "_elf_layout", return_value={"segs": [], "secs": {}}), \
+                mock.patch.object(mcu_mod, "_sym_off", return_value=(r_short, None)):
+            patches, err = mcu_mod._locate_qcs_patches()
+        self.assertIsNone(patches)
+        self.assertIn("不足 6 字节", err)
+
+    def test_apply_webcam_full_missing_symbol_aborts_without_mount(self):
+        cmds = []
+
+        def fake_ssh_ok(cmd, timeout=90):
+            cmds.append(cmd)
+            if "echo __NO_XPIN__" in cmd:
+                return True, "__NO_XPIN__\n", ""
+            if cmd.startswith("test -f "):
+                return True, "ok\n", ""
+            if "awk -v t=" in cmd and "{print 1}" in cmd:
+                return True, ("1\n" if mcu_mod.BINPATH in cmd else ""), ""
+            if "sv status " in cmd:
+                return True, "run: qtcar-carserver: (pid 1) 2s\n", ""
+            if "sv stop " in cmd:
+                return True, "stopped\n", ""
+            if "mkdir -p /var/car-menu" in cmd:
+                return True, "ok\n", ""
+            if "sv start " in cmd or "sv restart " in cmd:
+                return True, "run: ok\n", ""
+            return True, "ok\n", ""
+
+        pr = {"ok": False, "written": [],
+              "skipped": [{"name": "x", "status": "miss: nope"}],
+              "missing": [{"name": "x", "sym": "_Zx", "error": "nope"}]}
+        with mock.patch.object(mcu_mod, "tunnel_up", return_value=True), \
+                mock.patch.object(mcu_mod, "ssh_ok", side_effect=fake_ssh_ok), \
+                mock.patch.object(mcu_mod, "_patch_sym_entries", return_value=(pr, None)), \
+                mock.patch.object(mcu_mod, "note_state"):
+            res = mcu_mod.apply_webcam_full(do_restart=True)
+        self.assertFalse(res["ok"])
+        self.assertFalse(any("mount --bind" in c for c in cmds))
+        self.assertFalse(any("remote_photobooth_enabled" in c for c in cmds))
+        self.assertFalse(any("FEATURE_CamViewerServiceEnabled" in c for c in cmds))
+        # 停过的 qtcar-carserver 必须拉回来
+        self.assertTrue(any("sv start qtcar-carserver" in c for c in cmds))
 
 
 class TestPhase1LocateAndConfig(unittest.TestCase):
@@ -284,14 +389,8 @@ class TestPhase1LocateAndConfig(unittest.TestCase):
             self.assertFalse(r2["ok"])
             self.assertIn("缺少 capstone/pyelftools", r2["msg"])
             self.assertIn("不能套用", r2["msg"])
+            self.assertIn("fsd-cn", r2["msg"])
             self.assertEqual(r2["sha256"], sha2)
-            # 已知 fsd-cn 哈希时给明确提示
-            with mock.patch.object(qtcarserver, "FSD_CN_LIB_SHA256",
-                                   {sha2: "libQtCarGUI.so.1.0.0"}):
-                r3 = qtcarserver.locate(path2)
-            self.assertFalse(r3["ok"])
-            self.assertIn("fsd-cn", r3["msg"])
-            self.assertIn("libQtCarGUI", r3["msg"])
         finally:
             os.unlink(path2)
 
@@ -340,6 +439,18 @@ class TestPhase1LocateAndConfig(unittest.TestCase):
         self.assertEqual(d["live_missing"], 0)
         self.assertFalse(d["items"][0]["live_missing"])
         self.assertEqual(d["items"][0]["source"], "offline")
+
+    def test_car_config_missing_key_not_marked_changed(self):
+        catalog = [{"key": "K_MISSING", "kind": "Bool", "module": "M", "desc": "d", "default": "true"}]
+        with mock.patch.object(car_config, "load_catalog", return_value=catalog), \
+                mock.patch.object(car_config, "tunnel_up", return_value=True), \
+                mock.patch.object(car_config, "read_live", return_value=({"OTHER": "x"}, None)), \
+                mock.patch.object(car_config, "save_initial"), \
+                mock.patch.object(car_config, "load_initial", return_value={"K_MISSING": "false"}):
+            d = car_config.dump()
+        it = d["items"][0]
+        self.assertTrue(it["live_missing"])
+        self.assertFalse(it["changed"])
 
 
 class TestPhase2DataAndProfiles(unittest.TestCase):
@@ -471,12 +582,14 @@ class TestPhase2DataAndProfiles(unittest.TestCase):
             shared_others = [oid for oid in others
                              if any(car_patch._entry_shared(p, q)
                                     for q in car_patch._eff_patches(oid, "fsd-cn"))]
-            if shared_others and any(car_patch._other_engaged(oid, d_other, eff)
+            if shared_others and any(car_patch._other_uses_shared(oid, d_other, eff, set())
                                      for oid in shared_others):
                 kept_expected += 1
         with mock.patch.object(car_patch, "_layout", return_value={}), \
-                mock.patch.object(car_patch, "_probe", side_effect=[(d_self, ""), ({"bt": bt_others}, "")]), \
+                mock.patch.object(car_patch, "_probe", side_effect=[
+                    (d_self, ""), ({"bt": bt_others}, ""), ({"bt": bt_others}, "")]), \
                 mock.patch.object(car_patch, "ssh_ok", side_effect=fake_ssh), \
+                mock.patch.object(car_patch, "_enabled_groups_state", return_value=set()), \
                 mock.patch.object(car_patch.mcu_mod, "gui_guard_active", return_value=False), \
                 mock.patch.object(car_patch.mcu_mod, "webcam_full_active", return_value=False), \
                 mock.patch.object(car_patch.mcu_mod, "_umount_all", return_value=(True, "left=0")), \
@@ -491,6 +604,282 @@ class TestPhase2DataAndProfiles(unittest.TestCase):
         self.assertTrue(kept_steps)
         self.assertIn("（%d 处）" % kept_expected, kept_steps[0]["step"])
 
+    def test_sym_and_offset_consistency(self):
+        for prof in ("fsd-cn", "default"):
+            sym_positions = {}
+            for g in tesla_groups.GROUPS:
+                gid = g["id"]
+                gvars = set(car_patch._group_vars(gid))
+                within_off, within_sym = {}, {}
+                for p in car_patch._eff_patches(gid, prof):
+                    self.assertIn(p["var"], gvars, (prof, gid, p))
+                    koff = (p["var"], int(p["off"]))
+                    self.assertNotIn(koff, within_off, (prof, gid, p))
+                    within_off[koff] = p
+                    if p.get("sym"):
+                        ksym = (p["var"], p["sym"])
+                        # 同组内不允许同 (var, sym) 出现两处不同偏移（B1）
+                        self.assertNotIn(ksym, within_sym, (prof, gid, p, within_sym.get(ksym)))
+                        within_sym[ksym] = p
+                        prev = sym_positions.get(ksym)
+                        cur = (int(p["off"]), p["old"].lower(), p["new"].lower())
+                        if prev is None:
+                            sym_positions[ksym] = cur
+                        elif prof == "fsd-cn":
+                            # fsd-cn 下跨组同 (var, sym) 必须落在同一偏移且字节一致
+                            # （原版构建的 extras/media 为 fsd-cn 布局条目，靠符号重定位适配，不在此列）
+                            self.assertEqual(cur, prev, (prof, gid, ksym, p))
+
+    def test_theater_base_bytes_preserved_and_fsd_cn_five_bytes(self):
+        t = tesla_groups.BY_ID["theater"]["patches"]
+        self.assertEqual((t[0]["off"], t[0]["old"], t[0]["new"]),
+                         (47288112, "415455534883ec2064488b2c2528",
+                          "b001c39090909090909090909090"))
+        self.assertEqual((t[1]["off"], t[1]["old"], t[1]["new"]),
+                         (53530928, "4156534883ec", "b801000000c3"))
+        self.assertEqual((t[2]["off"], t[2]["old"], t[2]["new"]),
+                         (63853440, "4156534883ec", "b001c3909090"))
+        ed = car_patch._eff_patches("theater", "default")[:3]
+        self.assertEqual([x["new"] for x in ed], [t[0]["new"], t[1]["new"], t[2]["new"]])
+        ef = car_patch._eff_patches("theater", "fsd-cn")[:3]
+        em = car_patch._eff_patches("media", "fsd-cn")[:3]
+        for a, b in zip(ef, em):
+            self.assertEqual((a["var"], a["off"], a["old"], a["new"], a["sym"]),
+                             (b["var"], b["off"], b["old"], b["new"], b["sym"]))
+            self.assertEqual(len(a["new"]) // 2, 5)
+
+    def test_file_sizes_falls_back_to_original_when_copy_missing(self):
+        cmds = []
+
+        def fake_ssh(cmd, timeout=90):
+            cmds.append(cmd)
+            return True, "CG 79864856\n", ""
+
+        with mock.patch.object(car_patch, "ssh_ok", side_effect=fake_ssh):
+            sz = car_patch._file_sizes(["CG"])
+        self.assertEqual(sz, {"CG": "79864856"})
+        self.assertIn(car_patch.FILES["CG"]["copy"], cmds[0])
+        self.assertIn(car_patch.FILES["CG"]["path"], cmds[0])
+        self.assertIn("||", cmds[0])
+        with mock.patch.object(car_patch, "_file_sizes", return_value={"CG": "79864856"}):
+            self.assertEqual(car_patch._refresh_profile(["CG"]), "fsd-cn")
+
+    def test_probe_detects_profile_from_og_and_reprobes(self):
+        calls = []
+        eff_f = car_patch._eff_patches("otahide", "fsd-cn")
+
+        def fake_ssh(cmd, timeout=90):
+            calls.append(cmd)
+            body = ["echo __B__", "SZ CG ", "OG CG 79864856", "MT CG ", "XP NA"]
+            if len(calls) > 1:
+                for i, p in enumerate(eff_f):
+                    body.append("BT otahide %d %s" % (i, p["old"]))
+            body.append("echo __E__")
+            return True, "\n".join(body) + "\n", ""
+
+        car_patch._PROFILE = "default"
+        with mock.patch.object(car_patch, "ssh_ok", side_effect=fake_ssh), \
+                mock.patch.object(car_patch, "_layout", return_value={}):
+            d, err = car_patch._probe(["otahide"])
+        self.assertEqual(err, "")
+        self.assertEqual(len(calls), 2)
+        self.assertIn("40052272", calls[0])   # 第一次按旧 default profile 生成的默认偏移
+        self.assertIn("37540960", calls[1])   # 识别到 fsd-cn 后按符号表偏移重探
+        self.assertEqual(car_patch._PROFILE, "fsd-cn")
+        self.assertEqual(d["bt"]["otahide_0"], eff_f[0]["old"])
+
+    def test_status_without_copy_recognizes_fsd_cn(self):
+        cmds = []
+
+        def fake_ssh(cmd, timeout=90):
+            cmds.append(cmd)
+            if "echo __B__" in cmd:
+                body = ["echo __B__", "OG CG 79864856", "OG CU 5391480",
+                        "SZ CG ", "SZ CU ", "MT CG ", "MT CU ", "XP NA", "echo __E__"]
+                return True, "\n".join(body) + "\n", ""
+            if "stat -c %s" in cmd:
+                return True, "CG 79864856\nCU 5391480\n", ""
+            return True, "ok\n", ""
+
+        with mock.patch.object(car_patch, "tunnel_up", return_value=True), \
+                mock.patch.object(car_patch, "ssh_ok", side_effect=fake_ssh), \
+                mock.patch.object(car_patch, "_layout", return_value={}):
+            st = car_patch.status(["summon"])
+        self.assertTrue(st["ok"], st)
+        self.assertEqual(car_patch._PROFILE, "fsd-cn")
+        g = st["groups"]["summon"]
+        self.assertEqual(g["state"], "off")
+        self.assertEqual(g["patches"], 0)
+        self.assertEqual(g["total_patches"], 3)
+        self.assertEqual(len(g.get("skipped") or []), 3)
+        # 无副本时也命中原厂库尺寸（回退 stat 原路径）
+        self.assertTrue(any(car_patch.FILES["CG"]["path"] in c for c in cmds))
+
+    def test_apply_lib_all_skipped_returns_before_copy_and_xpin(self):
+        with mock.patch.object(car_patch, "_refresh_profile", return_value="fsd-cn"), \
+                mock.patch.object(car_patch, "_layout", return_value={}), \
+                mock.patch.object(car_patch, "ssh_ok") as ms, \
+                mock.patch.object(car_patch.mcu_mod, "xpin_off") as mx:
+            res = car_patch.apply_lib("summon")
+        self.assertFalse(res["ok"])
+        self.assertTrue(res.get("all_skipped"))
+        self.assertEqual(len(res.get("skipped") or []), 3)
+        ms.assert_not_called()
+        mx.assert_not_called()
+
+    def test_lib_patches_in_use_refreshes_profile_before_probe(self):
+        order = []
+
+        def fake_refresh(vars_):
+            order.append(("refresh", list(vars_)))
+            car_patch._PROFILE = "fsd-cn"
+            return "fsd-cn"
+
+        def fake_probe(ids, profile=None):
+            order.append(("probe", car_patch._PROFILE))
+            bt = {}
+            for gid in ids:
+                for i, p in enumerate(car_patch._eff_patches(gid)):
+                    bt["%s_%d" % (gid, i)] = (p["new"].lower()
+                                              if (gid == "extras" and i == 0)
+                                              else p["old"].lower())
+            return {"bt": bt}, ""
+
+        car_patch._PROFILE = "default"
+        with mock.patch.object(car_patch, "_refresh_profile", side_effect=fake_refresh), \
+                mock.patch.object(car_patch, "_probe", side_effect=fake_probe), \
+                mock.patch.object(car_patch, "_layout", return_value={}):
+            inuse = mcu_mod._lib_patches_in_use("CG")
+        self.assertTrue(inuse)
+        self.assertEqual(order[0][0], "refresh")
+        self.assertEqual(order[1], ("probe", "fsd-cn"))
+
+    def test_reloc_if_unknown_triggers_for_per_build_syms(self):
+        self.assertEqual(tesla_groups.BY_ID["otahide"]["patches"][0].get("sym"),
+                         "_ZN20SoftwareInstallPopup9canUpdateEv")
+        for gid, sz in (("drivemodes", {"CG": "79864856", "CV": "13733768"}),
+                        ("otahide", {"CG": "79864856"})):
+            eff = car_patch._eff_patches(gid, "fsd-cn")
+            self.assertTrue(any(p.get("sym") for p in eff), gid)
+            d = {"bt": {"%s_%d" % (gid, i): "" for i in range(len(eff))}, "sz": sz}
+            with mock.patch.object(car_patch, "_layout", return_value={}), \
+                    mock.patch.object(car_patch, "_ensure_layout", return_value=(1, [])) as me, \
+                    mock.patch.object(car_patch, "_probe", return_value=(d, "")):
+                _d, notes = car_patch._reloc_if_unknown([gid], d)
+            self.assertTrue(me.called, gid)
+            self.assertEqual(me.call_args.args[0], gid)
+            self.assertTrue(notes)
+
+    def test_apply_lib_relocation_uses_effective_syms(self):
+        for gid in ("drivemodes", "otahide"):
+            eff = car_patch._eff_patches(gid, "fsd-cn")
+            bad = {"bt": {"%s_%d" % (gid, i): "deadbeef" for i in range(len(eff))}}
+            with mock.patch.object(car_patch, "_refresh_profile", return_value="fsd-cn"), \
+                    mock.patch.object(car_patch, "_layout", return_value={}), \
+                    mock.patch.object(car_patch, "_probe", return_value=(bad, "")), \
+                    mock.patch.object(car_patch, "_ensure_layout", return_value=(0, ["x"])) as me, \
+                    mock.patch.object(car_patch, "ssh_ok", return_value=(True, "ok", "")), \
+                    mock.patch.object(car_patch.mcu_mod, "xpin_off", return_value=(True, "ok", [])):
+                res = car_patch.apply_lib(gid)
+            self.assertTrue(me.called, gid)
+            self.assertFalse(res["ok"], gid)
+            self.assertTrue(any("按 .dynsym 重定位" in s["step"] for s in res["steps"]), (gid, res))
+
+    def _revert_ctx(self, dev):
+        return [
+            mock.patch.object(car_patch, "_layout", return_value={}),
+            mock.patch.object(car_patch, "_probe", side_effect=dev.probe),
+            mock.patch.object(car_patch, "ssh_ok", side_effect=dev.ssh),
+            mock.patch.object(car_patch, "_enabled_groups_state", side_effect=dev.state),
+            mock.patch.object(car_patch.mcu_mod, "gui_guard_active", return_value=False),
+            mock.patch.object(car_patch.mcu_mod, "webcam_full_active", return_value=False),
+            mock.patch.object(car_patch.mcu_mod, "_umount_all", side_effect=dev.umount),
+            mock.patch.object(car_patch, "_note_group", side_effect=dev.note),
+        ]
+
+    def _lib_ctx(self, dev):
+        return self._revert_ctx(dev) + [
+            mock.patch.object(car_patch, "_refresh_profile", return_value="fsd-cn"),
+            mock.patch.object(car_patch.mcu_mod, "xpin_off", return_value=(True, "ok", [])),
+        ]
+
+    def _with_ctx(self, ctxs, fn):
+        from contextlib import ExitStack
+        with ExitStack() as stack:
+            for c in ctxs:
+                stack.enter_context(c)
+            return fn()
+
+    def test_single_group_revert_unmounts_and_cleans_copy(self):
+        for gid in ("vent", "theater", "drivemodes", "otahide", "extras", "media"):
+            dev = _FakeLibDevice(applied=[gid])
+            res = self._with_ctx(self._revert_ctx(dev), lambda: car_patch.revert_lib(gid))
+            self.assertTrue(res["ok"], (gid, res))
+            eff = car_patch._eff_patches(gid, "fsd-cn")
+            for p in eff:
+                self.assertEqual(dev.overlay[(p["var"], int(p["off"]))],
+                                 p["old"].lower(), (gid, p))
+            vars_ = car_patch._group_vars(gid)
+            self.assertEqual(sorted(dev.umount_calls),
+                             sorted(car_patch.FILES[v]["path"] for v in vars_), gid)
+            for v in vars_:
+                self.assertTrue(any(("rm -f %s" % car_patch.FILES[v]["copy"]) in c
+                                    for c in dev.cmds), (gid, v))
+            self.assertNotIn(gid, dev.enabled)
+
+    def test_theater_otahide_dual_enable_reverts_without_media_deadlock(self):
+        dev = _FakeLibDevice()
+        ctx1 = self._lib_ctx(dev)
+        a1 = self._with_ctx(ctx1, lambda: car_patch.apply_lib("theater"))
+        self.assertTrue(a1["ok"], a1)
+        ctx2 = self._lib_ctx(dev)
+        a2 = self._with_ctx(ctx2, lambda: car_patch.apply_lib("otahide"))
+        self.assertTrue(a2["ok"], a2)
+        r1 = self._with_ctx(self._revert_ctx(dev), lambda: car_patch.revert_lib("theater"))
+        self.assertTrue(r1["ok"], r1)
+        for p in car_patch._eff_patches("theater", "fsd-cn"):
+            self.assertEqual(dev.overlay[(p["var"], int(p["off"]))], p["old"].lower())
+        self.assertEqual(dev.umount_calls, [])
+        for p in car_patch._eff_patches("otahide", "fsd-cn"):
+            self.assertEqual(dev.overlay[(p["var"], int(p["off"]))], p["new"].lower())
+        r2 = self._with_ctx(self._revert_ctx(dev), lambda: car_patch.revert_lib("otahide"))
+        self.assertTrue(r2["ok"], r2)
+        for gid in ("theater", "otahide", "media"):
+            for p in car_patch._eff_patches(gid, "fsd-cn"):
+                self.assertEqual(dev.overlay[(p["var"], int(p["off"]))],
+                                 p["old"].lower(), (gid, p))
+        self.assertEqual(dev.umount_calls, [car_patch.FILES["CG"]["path"]])
+        self.assertTrue(any(("rm -f %s" % car_patch.FILES["CG"]["copy"]) in c
+                            for c in dev.cmds))
+
+    def test_apply_then_revert_roundtrip_fsd_cn_groups(self):
+        for gid in ("vent", "theater", "drivemodes", "otahide", "fsd", "extras", "media"):
+            dev = _FakeLibDevice()
+            res = self._with_ctx(self._lib_ctx(dev), lambda: car_patch.apply_lib(gid))
+            self.assertTrue(res["ok"], (gid, res))
+            eff = car_patch._eff_patches(gid, "fsd-cn")
+            for p in eff:
+                self.assertEqual(dev.overlay[(p["var"], int(p["off"]))],
+                                 p["new"].lower(), (gid, p))
+            self.assertIn(gid, dev.enabled)
+            rev = self._with_ctx(self._revert_ctx(dev), lambda: car_patch.revert_lib(gid))
+            self.assertTrue(rev["ok"], (gid, rev))
+            for p in eff:
+                self.assertEqual(dev.overlay[(p["var"], int(p["off"]))],
+                                 p["old"].lower(), (gid, p))
+            self.assertNotIn(gid, dev.enabled)
+            self.assertTrue(dev.umount_calls, gid)
+
+    def test_pure_union_media_enabled_keeps_shared_bytes(self):
+        dev = _FakeLibDevice(applied=["media", "theater"])
+        res = self._with_ctx(self._revert_ctx(dev), lambda: car_patch.revert_lib("theater"))
+        self.assertTrue(res["ok"], res)
+        # media 明确在 trs_state 里启用 → 它的 3 处共享字节必须保留，避免破坏 media
+        for p in car_patch._eff_patches("theater", "fsd-cn"):
+            self.assertEqual(dev.overlay[(p["var"], int(p["off"]))], p["new"].lower())
+        self.assertTrue(any(s["step"].startswith("保留共用补丁字节（3 处）")
+                            for s in res["steps"]), res["steps"])
+
     def test_ui_copy_and_platform_parity(self):
         with open(os.path.join(MAC_DIR, "app", "RootSSH", "main.swift"), encoding="utf-8") as f:
             sw = f.read()
@@ -498,17 +887,24 @@ class TestPhase2DataAndProfiles(unittest.TestCase):
         self.assertIn("本构建跳过", sw)
         self.assertIn("本构建无此键", sw)
         self.assertIn("同偏移共用条目", sw)
+        self.assertNotIn("当前构建（fsd-cn）不支持路口鸟瞰", sw)
+        self.assertIn('g["skipped"]', sw)
         with open(os.path.join(ROOT, "win", "PageMcu.cs"), encoding="utf-8") as f:
             cs = f.read()
         self.assertIn("junc_supported", cs)
         self.assertIn("路口鸟瞰（本构建跳过）", cs)
         self.assertIn("同偏移共用条目", cs)
+        self.assertIn('TryGetValue("junc_supported", out var js) || js', cs)
+        self.assertNotIn("当前构建（fsd-cn）不支持路口鸟瞰", cs)
+        self.assertIn("PreferredHeight", cs)
+        self.assertIn('TryGetProperty("skipped"', cs)
         for gid in ("vent", "theater", "drivemodes", "otahide", "summon"):
             self.assertIn(tesla_groups.BY_ID[gid]["title"], cs)
         with open(os.path.join(ROOT, "win", "PageConfig.cs"), encoding="utf-8") as f:
             pc = f.read()
         self.assertIn("live_missing", pc)
         self.assertIn("本构建无此键", pc)
+        self.assertIn("车机是否有此键", pc)
         # 除 car_config 平台差异外共享 Python 文件逐字节一致
         for fn in ("tesla_groups.py", "car_patch.py", "mcu_mod.py", "qtcarserver.py", "restore.py"):
             with open(os.path.join(MAC_DIR, fn), "rb") as f:
@@ -526,7 +922,8 @@ class TestRestoreSkipped(unittest.TestCase):
         def fake_apply(gid):
             calls.append(gid)
             if gid == "summon":
-                return {"ok": False, "msg": "本构建下本组没有可应用的补丁条目（全部安全跳过），已中止"}
+                return {"ok": False, "all_skipped": True,
+                        "msg": "本构建下本组没有可应用的补丁条目（全部安全跳过），已中止"}
             return {"ok": True, "msg": "已启用 extras", "steps": [],
                     "skipped": [{"sub": "x", "reason": "r"}]}
 
