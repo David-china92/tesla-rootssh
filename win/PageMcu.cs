@@ -224,7 +224,8 @@ internal static class PageMcu
         ge.Controls.Add(pe);
 
         var subE = Ui.Sub1("车机重启后 bind-mount / xpin / 标志文件全丢，但 /home 保留：本页每次启用都会记进 "
-                         + "/home/tesla/.trs_state.json，重启后点这里照单重放（哨兵回放 / 能力全放开 / 库补丁组 / SR / EAP）。");
+                         + "/home/tesla/.trs_state.json，重启后点这里照单重放（哨兵回放 / 能力全放开 / 库补丁组 / SR / EAP）。"
+                         + "自定义组件按车机上是否安装自动检测并恢复：Tailscale、车辆模型/全屏 UI、AllPlay。");
         subE.Location = new Point(0, 0); subE.MaximumSize = new Size(1040, 0); pe.Controls.Add(subE);
 
         var bRestoreStat = Ui.Btn("查看记录", 100); bRestoreStat.Location = new Point(0, 48); pe.Controls.Add(bRestoreStat);

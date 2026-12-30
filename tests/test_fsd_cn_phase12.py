@@ -1127,6 +1127,7 @@ class TestRestoreSkipped(unittest.TestCase):
         with mock.patch.object(restore.trs_state, "get",
                                return_value={"groups": ["summon", "extras"]}), \
                 mock.patch.object(restore.mcu_mod, "tunnel_up", return_value=True), \
+                mock.patch.object(restore, "_detect_custom", return_value={}), \
                 mock.patch.object(restore.car_patch, "apply_lib", side_effect=fake_apply):
             res = restore.restore()
         self.assertTrue(res["ok"], res)

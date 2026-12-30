@@ -634,7 +634,7 @@ extension Backend {
     }
 
     func restoreRun() async {
-        restoreBusy = true; restoreMsg = "正在按记录重放已装补丁…"
+        restoreBusy = true; restoreMsg = "正在按记录重放已装补丁并恢复自定义组件（全屏模型可能需约 1 分钟）…"
         defer { restoreBusy = false }
         let (_, o) = await pyScript("restore.py", ["--restore"])
         restoreMsg = Backend.mcuFriendly(o)
@@ -642,6 +642,7 @@ extension Backend {
         await cgRefresh()
         await srRefresh()
         await eapRefresh()
+        await mmRefresh()
     }
 
     /// 拉车机上的 QtCarServer 到本机并重新定位补丁偏移（换固件后用）。
@@ -1774,7 +1775,8 @@ struct MCUView: View {
                 GroupBox {
                     VStack(alignment: .leading, spacing: 12) {
                         Text("车机重启后 bind-mount / xpin / 标志文件全丢，但 /home 保留：每次启用都会记进 "
-                             + "/home/tesla/.trs_state.json，重启后点这里照单重放（哨兵回放 / 能力全放开 / 库补丁组 / SR / EAP）。")
+                             + "/home/tesla/.trs_state.json，重启后点这里照单重放（哨兵回放 / 能力全放开 / 库补丁组 / SR / EAP）。"
+                             + "自定义组件按车机上是否安装自动检测并恢复：Tailscale、车辆模型/全屏 UI、AllPlay。")
                             .font(.caption).foregroundStyle(.secondary)
                         HStack(spacing: 10) {
                             Button { Task { await backend.restoreShow() } } label: {
