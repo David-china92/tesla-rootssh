@@ -519,6 +519,71 @@ class TestStatusRevertRuntime(unittest.TestCase):
         self.assertFalse(r["ok"])
         self.assertIn("不属于任何已支持构建", r["msg"])
 
+    def test_apply_restores_apviz_when_clear_layers_fails(self):
+        st = self._st("11" * 32, "22" * 32, 2288504, 125466891, mta=1, mtb=1)[0]
+        events = []
+
+        def ssh(cmd, timeout=90):
+            events.append(cmd)
+            if "sv stop" in cmd:
+                return True, "STOPPED\n", ""
+            if "sv start" in cmd:
+                return True, "run: apviz: (pid 2) 1s\n", ""
+            return True, "ok\n", ""
+
+        def clear():
+            events.append("__CLEAR__")
+            return -1, "", "", "umount failed: EBUSY"
+
+        with mock.patch.object(SR, "tunnel_up", return_value=True), \
+                mock.patch.object(SR, "_stat_raw", return_value=(st, "")), \
+                mock.patch.object(SR, "ssh_ok", side_effect=ssh), \
+                mock.patch.object(SR, "_clear_layers", side_effect=clear):
+            r = SR.apply(side=2)
+        self.assertFalse(r["ok"])
+        self.assertIn("清旧挂载失败", r["msg"])
+        stop_i = next(i for i, c in enumerate(events) if "sv stop apviz" in c)
+        clear_i = events.index("__CLEAR__")
+        starts = [i for i, c in enumerate(events)
+                  if "sv start apviz" in c and "sv restart apviz" in c]
+        self.assertEqual(len(starts), 1, events)
+        self.assertLess(stop_i, clear_i)
+        self.assertLess(clear_i, starts[0])
+        self.assertTrue(any(s["step"] == "拉回 apviz" and s["ok"] for s in r["steps"]))
+
+    def test_apply_restores_apviz_before_unknown_hash_abort_after_clear(self):
+        st = self._st("11" * 32, "22" * 32, 2288504, 125466891, mta=1, mtb=1)[0]
+        events = []
+
+        def ssh(cmd, timeout=90):
+            events.append(cmd)
+            if "sv stop" in cmd:
+                return True, "STOPPED\n", ""
+            if "sv start" in cmd:
+                return True, "run: apviz: (pid 2) 1s\n", ""
+            return True, "ok\n", ""
+
+        def clear():
+            events.append("__CLEAR__")
+            return 0, "aa" * 32, "bb" * 32, ""
+
+        with mock.patch.object(SR, "tunnel_up", return_value=True), \
+                mock.patch.object(SR, "_stat_raw", return_value=(st, "")), \
+                mock.patch.object(SR, "ssh_ok", side_effect=ssh), \
+                mock.patch.object(SR, "_clear_layers", side_effect=clear):
+            r = SR.apply(side=2)
+        self.assertFalse(r["ok"])
+        self.assertIn("不属于任何已支持构建", r["msg"])
+        stop_i = next(i for i, c in enumerate(events) if "sv stop apviz" in c)
+        clear_i = events.index("__CLEAR__")
+        starts = [i for i, c in enumerate(events)
+                  if "sv start apviz" in c and "sv restart apviz" in c]
+        self.assertEqual(len(starts), 1, events)
+        self.assertLess(stop_i, clear_i)
+        self.assertLess(clear_i, starts[0])
+        self.assertTrue(any(s["step"] == "识别构建" and not s["ok"] for s in r["steps"]))
+        self.assertTrue(any(s["step"] == "拉回 apviz" and s["ok"] for s in r["steps"]))
+
     def test_apply_rejects_unknown_stock_hashes_before_writing(self):
         st = self._st("11" * 32, "22" * 32, 2288504, 125466891)[0]
         with mock.patch.object(SR, "tunnel_up", return_value=True), \
