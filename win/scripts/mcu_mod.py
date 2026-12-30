@@ -872,21 +872,8 @@ def apply_gui(do_restart=True):
     if not okc:
         return steps, checks, False
 
-    # 4) bind-mount（已挂着就不叠第二层，同 car_patch）
-    ok, o, e = ssh_ok(
-        "if awk -v t=%s -v c=%s '$2==t && $1==c' /proc/mounts | grep -q .; then echo mounted; "
-        "else "
-        "if awk -v t=%s '$2==t' /proc/mounts | grep -q .; then "
-        "i=0; while [ $i -lt 8 ] && [ \"$(awk -v t=%s '$2==t' /proc/mounts | wc -l | tr -d ' ')\" != 0 ]; "
-        "do umount %s 2>/dev/null || umount -l %s 2>/dev/null; sleep 1; i=$((i+1)); done; "
-        "fi; "
-        "if mount --bind %s %s; then "
-        "if mount -o remount,bind,exec,nosuid,nodev %s; then "
-        "awk -v t=%s '$2==t{print \"mounted\"}' /proc/mounts; "
-        "else umount %s 2>/dev/null; echo remount_failed; fi; "
-        "fi; fi"
-        % (GUI_LIB, GUI_COPY, GUI_LIB, GUI_LIB, GUI_LIB, GUI_LIB,
-           GUI_COPY, GUI_LIB, GUI_LIB, GUI_LIB, GUI_LIB), timeout=90)
+    # 4) bind-mount（同源 inode 就不叠第二层；挂着别的来源先卸再挂，回滚见 mount_copy_cmd）
+    ok, o, e = ssh_ok(mount_copy_cmd(GUI_LIB, GUI_COPY), timeout=90)
     steps.append({"step": "bind-mount libQtCarGUI", "ok": ok and "mounted" in (o or ""),
                   "detail": (o or e).strip()})
     if not (ok and "mounted" in (o or "")):
@@ -1133,8 +1120,6 @@ def apply_webcam_full(do_restart=True, defer_restart=False):
         if not sc.get("ok"):
             return _done({"ok": False, "msg": "清理陈旧副本失败：%s"
                           % (sc.get("detail") or ""), "steps": steps})
-    record_copy_meta(sc)
-
     files = [
         ("QtCarServer", BINPATH, PATCHED, SVC, WEBCAM_SYMS, frozenset(), frozenset()),
         ("libQtCarGUI", GUI_LIB, GUI_COPY, GUI_SVC, WEBCAM_SYMS + GUI_EXTRA_SYMS,
@@ -1218,19 +1203,7 @@ def apply_webcam_full(do_restart=True, defer_restart=False):
         touched.add(svc)
 
         # 已挂着同一份副本才跳过；若挂着别处（如旧路径 /var/car-menu）先卸掉再切新副本
-        mk, mo2, me = ssh_ok(
-            "if awk -v t=%s -v c=%s '$2==t && $1==c' /proc/mounts | grep -q .; then echo mounted; "
-            "else "
-            "if awk -v t=%s '$2==t' /proc/mounts | grep -q .; then "
-            "i=0; while [ $i -lt 8 ] && [ \"$(awk -v t=%s '$2==t' /proc/mounts | wc -l | tr -d ' ')\" != 0 ]; "
-            "do umount %s 2>/dev/null || umount -l %s 2>/dev/null; sleep 1; i=$((i+1)); done; "
-            "fi; "
-            "if mount --bind %s %s; then "
-            "if mount -o remount,bind,exec,nosuid,nodev %s; then "
-            "awk -v t=%s '$2==t{print \"mounted\"}' /proc/mounts; "
-            "else umount %s 2>/dev/null; echo remount_failed; fi; "
-            "fi; fi"
-            % (orig, copy, orig, orig, orig, orig, copy, orig, orig, orig, orig), timeout=90)
+        mk, mo2, me = ssh_ok(mount_copy_cmd(orig, copy), timeout=90)
         steps.append({"step": "%s bind-mount" % label, "ok": mk and "mounted" in (mo2 or ""),
                       "detail": (mo2 or me).strip()})
         overall = overall and mk and ("mounted" in (mo2 or ""))
@@ -1245,6 +1218,9 @@ def apply_webcam_full(do_restart=True, defer_restart=False):
             steps.append({"step": "重启 %s" % svc, "ok": rk, "detail": (ro or re_).strip()})
             if stopped_bin and svc in stopped_bins:
                 stopped_bins.remove(svc)
+
+    # 副本准备/挂载完成后再记录未挂载库的原厂指纹（已挂载库在 sync_copies 已跳过）
+    record_copy_meta(sc)
 
     # do_restart=False 且不是 restore 的延迟模式（独立 CLI --no-restart）：
     # 不重启在跑的服务，但被本函数停掉的服务必须拉回来，不能留在停止态。
@@ -1485,14 +1461,8 @@ def apply_noflash(do_restart=True, defer_restart=False):
         _resume()
         return _done({"ok": False, "msg": "写入口字节失败", "steps": steps})
 
-    # 6) bind-mount（A 区 / 能力全放开 已挂着时就是这份副本，跳过不叠层）
-    ok, o, e = ssh_ok(
-        "if awk -v t=%s '$2==t' /proc/mounts | grep -q .; then echo mounted; "
-        "else if mount --bind %s %s; then "
-        "if mount -o remount,bind,exec,nosuid,nodev %s; then "
-        "awk -v t=%s '$2==t{print \"mounted\"}' /proc/mounts; "
-        "else umount %s 2>/dev/null; echo remount_failed; fi; fi; fi"
-        % (BINPATH, PATCHED, BINPATH, BINPATH, BINPATH, BINPATH), timeout=60)
+    # 6) bind-mount（同源 inode 就不叠层；挂着别的来源先卸再挂，回滚见 mount_copy_cmd）
+    ok, o, e = ssh_ok(mount_copy_cmd(BINPATH, PATCHED), timeout=90)
     steps.append({"step": "bind-mount QtCarServer", "ok": ok and "mounted" in (o or ""),
                   "detail": (o or e).strip()})
     if not (ok and "mounted" in (o or "")):
@@ -1685,18 +1655,24 @@ def cleanup_stale_copies(stale_info, meta, clean_extra=()):
     """删除陈旧副本 → 按当前原厂库重建 → 更新 orig_meta.json（一条 ssh）。
 
     stale_info: [{"orig", "copy", "fp"}]
-    clean_extra: 一并删除的辅助文件（layout.json / gui_guard.json / noflash.off）
+    clean_extra: 一并删除的辅助文件（layout.json / gui_guard.json / noflash.off）；
+      noflash.off 仅在 QtCarServer 未挂载时删（挂着说明不闪灯补丁仍在生效）。
     """
     if not stale_info:
         return {"ok": True, "detail": "无陈旧副本", "meta": meta or {}}
     merged = dict(meta or {})
-    rm = [x["copy"] for x in stale_info] + [x for x in clean_extra if x]
-    steps = ["rm -f %s" % " ".join(rm)]
+    extra = [x for x in (clean_extra or ()) if x]
+    rm = [x["copy"] for x in stale_info] + [x for x in extra if x != NOFLASH_OFF]
+    steps = ["mkdir -p %s" % CAR_MENU]
+    if rm:
+        steps.append("rm -f %s" % " ".join(rm))
+    if NOFLASH_OFF in extra:
+        steps.append("if ! awk -v t=%s '$2==t' /proc/mounts 2>/dev/null | grep -q .; "
+                     "then rm -f %s; fi" % (BINPATH, NOFLASH_OFF))
     for x in stale_info:
         steps.append("cp -f %s %s && chmod 644 %s" % (x["orig"], x["copy"], x["copy"]))
         if x.get("fp"):
             merged[x["orig"]] = {"fp": x["fp"]}
-    steps.append("mkdir -p %s" % CAR_MENU)
     steps.append("printf '%%s' %s > %s" % (_shq(json.dumps(merged, ensure_ascii=False)), ORIG_META))
     cmd = " && ".join(steps) + " && echo cleaned"
     ok, o, e = ssh_ok(cmd, timeout=180)
@@ -1770,10 +1746,12 @@ def sync_copies(pairs, clean_extra=()):
         info = {"orig": orig, "copy": copy, "fp": rec.get("fp") or "",
                 "exists": bool(rec.get("exists")), "mounted": bool(rec.get("mounted"))}
         infos.append(info)
-        if info["fp"]:
-            res["fp"][orig] = info["fp"]
         if info["mounted"]:
             res["mounted"].append(orig)
+        # 已挂载时 stat /usr 路径看到的是补丁副本的新 mtime，绝不能当作原厂指纹记录，
+        # 否则正常重启（挂载消失、原厂 mtime 恢复）后会被误判为跨固件 OTA 陈旧。
+        elif info["fp"]:
+            res["fp"][orig] = info["fp"]
     stale = stale_copies(infos, meta)
     if not stale:
         return res
@@ -1789,15 +1767,21 @@ def sync_copies(pairs, clean_extra=()):
 
 
 def record_copy_meta(sync_res):
-    """副本刚建好后记录当前原厂指纹（已一致时不发 ssh）。"""
+    """副本刚建好后记录当前原厂指纹（已一致时不发 ssh）。
+
+    已挂载的库防御性跳过：挂载中 stat 原厂路径拿到的是补丁副本 mtime。
+    """
     if not sync_res:
         return True
+    mounted = set(sync_res.get("mounted") or ())
     fp = sync_res.get("fp") or {}
     if not fp:
         return True
     meta = dict(sync_res.get("meta") or {})
     changed = {}
     for orig, v in fp.items():
+        if orig in mounted:
+            continue
         cur = meta.get(orig) if isinstance(meta.get(orig), dict) else {}
         if cur.get("fp") != v:
             changed[orig] = {"fp": v}
@@ -1812,60 +1796,148 @@ def record_copy_meta(sync_res):
     return ok
 
 
+def _marker_text(text, start, end):
+    """取标记 start/end 之间的文本；缺标记返回 None。"""
+    s = text or ""
+    if start not in s or end not in s:
+        return None
+    return s.split(start, 1)[1].split(end, 1)[0]
+
+
+def _ld_flag(text):
+    """解析输出里的 `LD 0/1` 行（/var/car-menu 目录是否存在）。"""
+    for line in (text or "").splitlines():
+        p = line.split()
+        if len(p) == 2 and p[0] == "LD":
+            return p[1] == "1"
+    return False
+
+
+def legacy_mount_targets(mountinfo):
+    """从 /proc/self/mountinfo 文本找出源在旧路径 /var/car-menu 下的 bind-mount。
+
+    Linux /proc/mounts 第 1 列是底层设备名，不是 bind 源路径；bind 源只在
+    /proc/self/mountinfo 第 4 列 root（相对文件系统挂载点根目录）：
+      - /var 独立分区：root 形如 /car-menu/libGUI.patch，设备号 = /var 的设备号；
+      - /var 在根分区：root 形如 /var/car-menu/libGUI.patch，设备号 = / 的设备号。
+    返回 [(root, mountpoint)]；挂载点本身是 /var/car-menu 的条目跳过。
+    """
+    rows = []
+    for line in (mountinfo or "").splitlines():
+        p = line.split()
+        if len(p) < 7 or "-" not in p:
+            continue
+        if p.index("-") < 6:
+            continue
+        rows.append((p[2], p[3], p[4]))
+    var_dev = None
+    root_dev = None
+    for dev, _root, mp in rows:
+        if mp == "/var":
+            var_dev = dev
+        elif mp == "/":
+            root_dev = dev
+    if var_dev is None:
+        var_dev = root_dev
+    if not var_dev:
+        return []
+    out = []
+    for dev, root, mp in rows:
+        if dev != var_dev:
+            continue
+        if mp == LEGACY_CM:
+            continue
+        if (root == "/car-menu" or root.startswith("/car-menu/")
+                or root == LEGACY_CM or root.startswith(LEGACY_CM + "/")):
+            out.append((root, mp))
+    return out
+
+
+def mount_copy_cmd(orig, copy):
+    """把 copy bind-mount 覆盖 orig 的 shell 命令（同源 inode 判断 + 失败回滚）。
+
+    - 目标已挂载且与 copy 是同一 inode（stat -c '%d:%i' 相等）→ echo mounted，不叠层；
+    - 目标挂着别的来源（旧 /var/car-menu 或已重建的副本）→ 先逐层卸载再挂新副本；
+    - remount,bind,exec 失败回滚刚挂上的层并输出 remount_failed。
+    """
+    return (
+        "I=$(stat -c '%%d:%%i' %s 2>/dev/null); J=$(stat -c '%%d:%%i' %s 2>/dev/null); "
+        "if awk -v t=%s '$2==t' /proc/mounts 2>/dev/null | grep -q . && "
+        "[ -n \"$I\" ] && [ \"$I\" = \"$J\" ]; then echo mounted; "
+        "else "
+        "if awk -v t=%s '$2==t' /proc/mounts 2>/dev/null | grep -q .; then "
+        "i=0; while [ $i -lt 8 ] && "
+        "[ \"$(awk -v t=%s '$2==t' /proc/mounts 2>/dev/null | wc -l | tr -d ' ')\" != 0 ]; do "
+        "umount %s 2>/dev/null || umount -l %s 2>/dev/null; sleep 1; i=$((i+1)); done; "
+        "fi; "
+        "if mount --bind %s %s; then "
+        "if mount -o remount,bind,exec,nosuid,nodev %s; then "
+        "awk -v t=%s '$2==t{print \"mounted\"}' /proc/mounts 2>/dev/null; "
+        "else umount %s 2>/dev/null; echo remount_failed; fi; fi; fi"
+        % (orig, copy, orig, orig, orig, orig, orig, copy, orig, orig, orig, orig)
+    )
+
+
 def legacy_cleanup():
     """清理旧路径 /var/car-menu 与来自旧路径的挂载。
 
     老版本把补丁副本放在 /var/car-menu，升级后新版本只操作 /home/tesla/car-menu：
-    - 不清理会让 /var 空间继续被旧副本占满（btd ENOSPC / 蓝牙失效无法自愈）；
-    - 旧版本挂上的 bind-mount 仍在 /proc/mounts 时，新副本写好了但内核仍加载旧
-      副本 → 先卸掉旧挂载层（umount 失败用 -l 兜底），再删旧目录。
-    返回 {"ok", "skipped", "mounts": [(src, tgt)], "removed": bool, "detail"}。
+    - 先按 /proc/self/mountinfo 找出源在旧路径的 bind-mount 并卸载（-l 兜底），
+      确认没有残留旧挂载后才删目录（避免删除仍被挂载的旧副本，或空间根本不释放）；
+    - 删除后复查目录是否真的消失，失败明确返回 ok=False。
+    返回 {"ok", "skipped", "mounts": [(root, mountpoint)], "remaining": [...],
+          "removed": bool, "exists_after": bool, "detail"}。
     """
-    awk_src = ("'index($1, \"/var/car-menu/\")==1 || $1==\"/var/car-menu\" "
-               "{print $2}'")
-    awk_ls = ("'index($1, \"/var/car-menu/\")==1 || $1==\"/var/car-menu\" "
-              "{print \"LG\", $1, $2}'")
-    cmd = (
-        "T=$(awk %s /proc/mounts 2>/dev/null); "
-        "for t in $T; do umount \"$t\" 2>/dev/null || umount -l \"$t\" 2>/dev/null; done; "
-        "L=$(awk %s /proc/mounts 2>/dev/null | wc -l | tr -d ' '); "
-        "R=0; if [ \"$L\" = 0 ] && [ -e %s ]; then rm -rf %s 2>/dev/null && R=1; fi; "
-        "awk %s /proc/mounts 2>/dev/null; "
-        "echo \"LEG left=$L rem=$R\""
-    ) % (awk_src, awk_src, LEGACY_CM, LEGACY_CM, awk_ls)
-    ok, o, e = ssh_ok(cmd, timeout=90)
-    mounts = []
-    left = None
-    rem = False
-    for line in (o or "").splitlines():
-        p = line.split()
-        if not p:
-            continue
-        if p[0] == "LG" and len(p) >= 3:
-            mounts.append((p[1], p[2]))
-        elif p[0] == "LEG":
-            for kv in p[1:]:
-                if kv.startswith("left="):
-                    left = kv[5:].strip()
-                elif kv.startswith("rem="):
-                    rem = kv[4:].strip() == "1"
-    if left is None:
+    cmd0 = ("echo __MI0__; cat /proc/self/mountinfo 2>/dev/null; echo __MI0E__; "
+            "printf 'LD %s\\n' \"$([ -e /var/car-menu ] && echo 1 || echo 0)\"")
+    ok, o, e = ssh_ok(cmd0, timeout=60)
+    mi_txt = _marker_text(o, "__MI0__", "__MI0E__")
+    if not ok or mi_txt is None:
         # 无法识别输出（离线 mock 等）：不做任何事
-        return {"ok": True, "skipped": True, "mounts": [], "removed": False, "detail": ""}
-    good = bool(ok) and left == "0" and not mounts
-    if not good:
-        detail = "旧路径挂载未清干净：%s" % (("; ".join("%s→%s" % m for m in mounts))[:160]
-                                        or (e or o or "").strip()[:160])
-    elif mounts:
-        detail = "旧挂载：%s" % "; ".join("%s→%s" % m for m in mounts)[:160]
+        return {"ok": True, "skipped": True, "mounts": [], "remaining": [],
+                "removed": False, "exists_after": False, "detail": ""}
+    targets = legacy_mount_targets(mi_txt)
+    has_dir = _ld_flag(o)
+    if not targets and not has_dir:
+        return {"ok": True, "skipped": False, "mounts": [], "remaining": [],
+                "removed": False, "exists_after": False, "detail": "无旧路径残留"}
+    remaining = list(targets)
+    exists_after = has_dir
+    if targets:
+        tgt = " ".join(t for _r, t in targets)
+        cmd1 = ("for t in %s; do umount \"$t\" 2>/dev/null || umount -l \"$t\" 2>/dev/null; done; "
+                "echo __MI1__; cat /proc/self/mountinfo 2>/dev/null; echo __MI1E__; "
+                "printf 'LD %%s\\n' \"$([ -e /var/car-menu ] && echo 1 || echo 0)\"") % tgt
+        ok1, o1, e1 = ssh_ok(cmd1, timeout=90)
+        mi1 = _marker_text(o1, "__MI1__", "__MI1E__")
+        remaining = legacy_mount_targets(mi1) if mi1 is not None else list(targets)
+        exists_after = _ld_flag(o1)
+        if not ok1 or remaining:
+            detail = ("旧路径挂载未清干净：%s"
+                      % "; ".join("%s→%s" % m for m in remaining)[:160] if remaining
+                      else "卸载旧路径挂载命令失败：%s" % (e1 or o1 or "").strip()[:160])
+            return {"ok": False, "skipped": False, "mounts": targets, "remaining": remaining,
+                    "removed": False, "exists_after": exists_after, "detail": detail}
+    rem = False
+    if exists_after:
+        cmd2 = ("R=0; if [ -e /var/car-menu ]; then rm -rf /var/car-menu 2>/dev/null; "
+                "if [ -e /var/car-menu ]; then R=0; else R=1; fi; fi; echo \"AFTER rem=$R\"")
+        ok2, o2, e2 = ssh_ok(cmd2, timeout=90)
+        rem = bool(ok2 and "AFTER rem=1" in (o2 or ""))
+        exists_after = not rem
+        if not rem:
+            return {"ok": False, "skipped": False, "mounts": targets, "remaining": [],
+                    "removed": False, "exists_after": exists_after,
+                    "detail": "删除 /var/car-menu 失败：%s" % (e2 or o2 or "").strip()[:160]}
+    if targets:
+        detail = ("已卸载旧路径挂载 %d 个%s"
+                  % (len(targets), "，并删除 /var/car-menu" if rem else ""))
     elif rem:
         detail = "已删除 /var/car-menu"
     else:
         detail = "无旧路径残留"
-    if mounts and not good:
-        detail = "旧路径挂载未清干净：%s" % "; ".join("%s→%s" % m for m in mounts)[:160]
-    return {"ok": good, "skipped": False, "mounts": mounts, "removed": rem,
-            "detail": detail}
+    return {"ok": True, "skipped": False, "mounts": targets, "remaining": [],
+            "removed": rem, "exists_after": exists_after, "detail": detail}
 
 
 def ensure_persist_copies():

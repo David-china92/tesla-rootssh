@@ -584,8 +584,9 @@ def _probe(ids, profile=None, _cleanup_rounds=0):
                          "\"$(grep -c '%s' %s 2>/dev/null)\""
                          % (base, new, ODIN_W, base, new,
                             [x[0] for x in ODIN_FILES if x[1] == base][0]))
-    lines.append("awk 'index($1, \"/var/car-menu/\")==1 || $1==\"/var/car-menu\" "
-                 "{print \"LG\", $1, $2}' /proc/mounts 2>/dev/null")
+    lines.append("echo __MI0__")
+    lines.append("cat /proc/self/mountinfo 2>/dev/null")
+    lines.append("echo __MI0E__")
     lines.append("printf 'LD %s\\n' \"$([ -e /var/car-menu ] && echo 1 || echo 0)\"")
     lines.append("echo __MB__")
     lines.append("cat %s 2>/dev/null" % mcu_mod.ORIG_META)
@@ -600,10 +601,15 @@ def _probe(ids, profile=None, _cleanup_rounds=0):
     if "__MB__" in body and "__ME__" in body:
         meta_txt = body.split("__MB__", 1)[1].split("__ME__", 1)[0]
         body = body.split("__MB__", 1)[0]
+    mi_txt = mcu_mod._marker_text(body, "__MI0__", "__MI0E__")
+    if mi_txt is not None:
+        body = body.split("__MI0__", 1)[0] + body.split("__MI0E__", 1)[1]
 
     d = {"sz": {}, "og": {}, "om": {}, "mt": {}, "bt": {}, "no": {},
          "meta": mcu_mod._parse_orig_meta(meta_txt),
-         "legacy_mounts": [], "legacy_dir": False}
+         "legacy_mounts": (mcu_mod.legacy_mount_targets(mi_txt)
+                           if mi_txt is not None else []),
+         "legacy_dir": False}
     for line in body.splitlines():
         p = line.split()
         if not p:
@@ -629,8 +635,6 @@ def _probe(ids, profile=None, _cleanup_rounds=0):
             d["stub_file"] = p[1]
         elif tag == "NO" and len(p) >= 4:
             d["no"][p[1]] = (p[2], p[3])
-        elif tag == "LG" and len(p) >= 3:
-            d["legacy_mounts"].append((p[1], p[2]))
         elif tag == "LD" and len(p) >= 2:
             d["legacy_dir"] = p[1] == "1"
     # 构建识别：副本尺寸优先，副本还没建时用原厂库尺寸；若识别出的 profile 与本次
@@ -674,7 +678,8 @@ def _probe(ids, profile=None, _cleanup_rounds=0):
                     stale_info, d["meta"], (LAYOUT, mcu_mod.GUI_GUARD, mcu_mod.NOFLASH_OFF))
                 _LAYOUT = None
                 mcu_mod._DYN_CACHE.clear()
-            return _probe(ids, profile=profile, _cleanup_rounds=_cleanup_rounds + 1)
+            # 清理后重新识别构建：旧挂载可能让上一轮按旧固件尺寸识别了 profile
+            return _probe(ids, profile=None, _cleanup_rounds=_cleanup_rounds + 1)
     return d, ""
 
 
@@ -923,22 +928,9 @@ def apply_lib(gid, restart=True):
 
     for var in vars_:
         f = FILES[var]
-        # 同一份副本已挂着就不叠层；挂着别的来源（如旧路径 /var/car-menu）先卸掉再切新副本。
-        # remount,bind,exec 失败时回滚刚挂上的层，避免留下 noexec 层阻断库加载。
-        ok, o, e = ssh_ok(
-            "if awk -v t=%s -v c=%s '$2==t && $1==c' /proc/mounts | grep -q .; then echo mounted; "
-            "else "
-            "if awk -v t=%s '$2==t' /proc/mounts | grep -q .; then "
-            "i=0; while [ $i -lt 8 ] && [ \"$(awk -v t=%s '$2==t' /proc/mounts | wc -l | tr -d ' ')\" != 0 ]; "
-            "do umount %s 2>/dev/null || umount -l %s 2>/dev/null; sleep 1; i=$((i+1)); done; "
-            "fi; "
-            "if mount --bind %s %s; then "
-            "if mount -o remount,bind,exec,nosuid,nodev %s; then "
-            "awk -v t=%s '$2==t{print \"mounted\"}' /proc/mounts; "
-            "else umount %s 2>/dev/null; echo remount_failed; fi; "
-            "fi; fi"
-            % (f["path"], f["copy"], f["path"], f["path"], f["path"], f["path"],
-               f["copy"], f["path"], f["path"], f["path"], f["path"]), timeout=90)
+        # 同一份副本（同 inode）已挂着就不叠层；挂着别的来源（旧 /var/car-menu / 已重建副本）
+        # 先卸掉再切新副本；remount,bind,exec 失败回滚刚挂上的层（见 mcu_mod.mount_copy_cmd）
+        ok, o, e = ssh_ok(mcu_mod.mount_copy_cmd(f["path"], f["copy"]), timeout=90)
         steps.append({"step": "bind-mount %s" % var, "ok": ok and "mounted" in o,
                       "detail": (o or e).strip()})
         if not (ok and "mounted" in o):

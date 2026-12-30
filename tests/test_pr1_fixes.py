@@ -25,6 +25,31 @@ def _legacy_ok(**kw):
     return d
 
 
+# 真实 Linux /proc/self/mountinfo 行（字段：id parent major:minor root mntopts ... - fstype source superopts）
+MI_ROOT = (
+    "36 35 98:0 / / rw,relatime shared:1 - ext4 /dev/mmcblk0p8 rw\n"
+    "37 36 0:45 / /home rw,relatime shared:2 - tmpfs tmpfs rw\n"
+)
+MI_LEGACY_ROOT = MI_ROOT + (
+    "41 36 98:0 /var/car-menu/libGUI.patch /usr/tesla/UI/lib/libQtCarGUI.so.1.0.0 "
+    "rw,relatime shared:3 - ext4 /dev/mmcblk0p8 rw\n"
+)
+MI_LEGACY_VAR = (
+    "36 35 98:0 / / rw,relatime shared:1 - ext4 /dev/mmcblk0p8 rw\n"
+    "40 36 179:1 / /var rw,relatime shared:2 - ext4 /dev/mmcblk0p9 rw\n"
+    "41 40 179:1 /car-menu/libGUI.patch /usr/tesla/UI/lib/libQtCarGUI.so.1.0.0 "
+    "rw,relatime shared:3 - ext4 /dev/mmcblk0p9 rw\n"
+)
+MI_HOME_BIND = MI_ROOT + (
+    "42 36 98:0 /home/tesla/car-menu/libGUI.patch /usr/tesla/UI/lib/libQtCarGUI.so.1.0.0 "
+    "rw,relatime shared:3 - ext4 /dev/mmcblk0p8 rw\n"
+)
+
+
+def _mi_block(tag, mi):
+    return "echo __%s__\n%s\necho __%sE__\n" % (tag, mi, tag)
+
+
 class TestStaleCopyValidation(unittest.TestCase):
     def test_stale_copies_rules(self):
         orig = "/usr/tesla/UI/lib/libQtCarGUI.so.1.0.0"
@@ -84,6 +109,10 @@ class TestStaleCopyValidation(unittest.TestCase):
                      "cp -f %s %s" % (orig, copy), "chmod 644 %s" % copy,
                      mcu_mod.ORIG_META, "200:222"):
             self.assertIn(want, c)
+        # mkdir 在 cp 之前；noflash.off 仅在 QtCarServer 未挂载时清理
+        self.assertLess(c.index("mkdir -p " + mcu_mod.CAR_MENU), c.index("cp -f "))
+        self.assertIn("if ! awk -v t=%s '$2==t' /proc/mounts 2>/dev/null | grep -q .; "
+                      "then rm -f %s; fi" % (mcu_mod.BINPATH, mcu_mod.NOFLASH_OFF), c)
         # 新指纹写进 meta（不再写旧指纹 100:111）
         self.assertNotIn("100:111", c)
 
@@ -102,6 +131,12 @@ class TestStaleCopyValidation(unittest.TestCase):
             self.assertTrue(res["ok"], res)
             self.assertEqual(res["stale"], [])
             self.assertFalse(any("rm -f" in c for c in cmds), cmds)
+            if mounted:
+                # 已挂载库的 stat mtime 是补丁副本的，绝不能收集进待记录指纹
+                self.assertEqual(res["mounted"], [orig])
+                self.assertEqual(res["fp"], {})
+            else:
+                self.assertEqual(res["fp"].get(orig), fp)
 
     def test_sync_copies_unknown_output_noop(self):
         with mock.patch.object(mcu_mod, "ssh_ok", return_value=(True, "ok\n", "")):
@@ -127,6 +162,49 @@ class TestStaleCopyValidation(unittest.TestCase):
         self.assertEqual(len(cmds), 1)
         self.assertIn(mcu_mod.ORIG_META, cmds[0])
         self.assertIn("100:111", cmds[0])
+
+    def test_mounted_library_never_poisons_orig_meta(self):
+        """已挂载库的新 mtime 不得写进 orig_meta.json（否则正常重启误判 OTA）。"""
+        orig, copy = mcu_mod.GUI_LIB, mcu_mod.GUI_COPY
+        cmds = []
+
+        def fake_ssh_ok(cmd, timeout=90):
+            cmds.append(cmd)
+            if "__CM__" in cmd:
+                return True, self._fake_probe_out("999:999", {orig: {"fp": "100:111"}},
+                                                  mounted=True), ""
+            return True, "ok\n", ""
+
+        with mock.patch.object(mcu_mod, "ssh_ok", side_effect=fake_ssh_ok):
+            res = mcu_mod.sync_copies([(orig, copy)], ("/x/layout.json",))
+            self.assertEqual(res["mounted"], [orig])
+            self.assertEqual(res["fp"], {})
+            # 即使调用方硬塞 fp，record_copy_meta 也要按 mounted 跳过
+            poisoned = {"fp": {orig: "999:999"}, "mounted": [orig], "meta": {}}
+            self.assertTrue(mcu_mod.record_copy_meta(poisoned))
+        self.assertFalse(any(("> " + mcu_mod.ORIG_META) in c for c in cmds), cmds)
+        self.assertNotIn("999:999", json.dumps(poisoned["meta"]))
+
+    def test_mixed_mounted_and_unmounted_only_records_unmounted_fp(self):
+        p0 = (mcu_mod.GUI_LIB, mcu_mod.GUI_COPY)
+        p1 = (mcu_mod.VAPI_LIB, mcu_mod.VAPI_COPY)
+        out = "\n".join([
+            "__CM__",
+            "FP 0 999:999", "EX 0 1", "MT 0 1",
+            "FP 1 200:222", "EX 1 1", "MT 1 ",
+            "__MB__", json.dumps({}), "__ME__", "__CE__",
+        ]) + "\n"
+
+        def fake_ssh_ok(cmd, timeout=90):
+            if "__CM__" in cmd:
+                return True, out, ""
+            return True, "ok\n", ""
+
+        with mock.patch.object(mcu_mod, "ssh_ok", side_effect=fake_ssh_ok):
+            res = mcu_mod.sync_copies([p0, p1], ())
+        self.assertEqual(res["mounted"], [mcu_mod.GUI_LIB])
+        self.assertEqual(res["fp"], {mcu_mod.VAPI_LIB: "200:222"})
+        self.assertNotIn(mcu_mod.GUI_LIB, res["fp"])
 
     def test_probe_detects_stale_copy_cleans_and_reprobes(self):
         gid = "otahide"
@@ -182,14 +260,18 @@ class TestStaleCopyValidation(unittest.TestCase):
             cmds.append(cmd)
             if "echo __B__" in cmd:
                 state["probes"] += 1
+                mi = MI_LEGACY_ROOT if state["probes"] == 1 else MI_ROOT
                 body = ["echo __B__", "OG CG 100", "OM CG 111", "XP NA"]
-                if state["probes"] == 1:
-                    body += ["LG /var/car-menu/libGUI.patch /usr/tesla/UI/lib/libQtCarGUI.so.1.0.0",
-                             "LD 1"]
+                body += ["echo __MI0__", mi + "echo __MI0E__",
+                         "LD %s" % ("1" if state["probes"] == 1 else "0")]
                 body += ["echo __MB__", "{}", "echo __ME__", "echo __E__"]
                 return True, "\n".join(body) + "\n", ""
-            if "LEG left=" in cmd:
-                return True, "LEG left=0 rem=1\n", ""
+            if "__MI0__" in cmd:
+                return True, "__MI0__\n" + MI_LEGACY_ROOT + "__MI0E__\nLD 1\n", ""
+            if "__MI1__" in cmd:
+                return True, "__MI1__\n" + MI_ROOT + "__MI1E__\nLD 1\n", ""
+            if "AFTER rem=" in cmd:
+                return True, "AFTER rem=1\n", ""
             return True, "ok\n", ""
 
         with mock.patch.object(car_patch, "ssh_ok", side_effect=fake_ssh), \
@@ -198,10 +280,14 @@ class TestStaleCopyValidation(unittest.TestCase):
             d, err = car_patch._probe([gid])
         self.assertEqual(err, "")
         self.assertEqual(state["probes"], 2, cmds)
-        leg = [c for c in cmds if "LEG left=" in c]
-        self.assertEqual(len(leg), 1)
-        self.assertIn("umount -l", leg[0])
-        self.assertIn("rm -rf /var/car-menu", leg[0])
+        # 旧挂载检测必须用 /proc/self/mountinfo（真实 Linux 行），而非 /proc/mounts 第 1 列
+        self.assertTrue(any("__MI0__" in c and "/proc/self/mountinfo" in c for c in cmds), cmds)
+        self.assertFalse(any("awk 'index($1" in c and "/var/car-menu/" in c for c in cmds), cmds)
+        unmount_cmds = [c for c in cmds if "for t in " in c and "umount" in c]
+        self.assertEqual(len(unmount_cmds), 1)
+        self.assertIn("/usr/tesla/UI/lib/libQtCarGUI.so.1.0.0", unmount_cmds[0])
+        self.assertIn("umount -l", unmount_cmds[0])
+        self.assertTrue(any("rm -rf /var/car-menu" in c for c in cmds), cmds)
 
     def test_probe_cleans_legacy_mount_then_stale_copy_in_two_rounds(self):
         gid = "otahide"
@@ -216,21 +302,24 @@ class TestStaleCopyValidation(unittest.TestCase):
                 state["probes"] += 1
                 mounted = not state["legacy_cleaned"]
                 meta = {cg["path"]: {"fp": ("200:222" if state["stale_cleaned"] else "90:100")}}
+                mi = MI_LEGACY_ROOT if mounted else MI_ROOT
                 body = ["echo __B__", "SZ CG 100", "OG CG %s" % (100 if mounted else 200),
                         "OM CG %s" % (111 if mounted else 222),
                         "MT CG %s" % ("1" if mounted else ""), "XP NA"]
-                if mounted:
-                    body += ["LG /var/car-menu/libGUI.patch /usr/x", "LD 1"]
-                else:
-                    body.append("LD 0")
+                body += ["echo __MI0__", mi + "echo __MI0E__",
+                         "LD %s" % ("1" if mounted else "0")]
                 for i, p in enumerate(eff):
                     body.append("BT %s %d %s" % (gid, i, p["old"].lower()))
                 body += ["echo __MB__", json.dumps(meta), "echo __ME__", "echo __E__"]
                 return True, "\n".join(body) + "\n", ""
-            if "LEG left=" in cmd:
+            if "__MI0__" in cmd:
+                return True, "__MI0__\n" + MI_LEGACY_ROOT + "__MI0E__\nLD 1\n", ""
+            if "__MI1__" in cmd:
                 state["legacy_cleaned"] = True
-                return True, "LEG left=0 rem=1\n", ""
-            if "rm -f" in cmd and "cleaned" in cmd:
+                return True, "__MI1__\n" + MI_ROOT + "__MI1E__\nLD 1\n", ""
+            if "AFTER rem=" in cmd:
+                return True, "AFTER rem=1\n", ""
+            if "cleaned" in cmd and "rm -f" in cmd:
                 state["stale_cleaned"] = True
                 return True, "cleaned\n", ""
             return True, "ok\n", ""
@@ -244,6 +333,53 @@ class TestStaleCopyValidation(unittest.TestCase):
         self.assertEqual(state["probes"], 3, cmds)
         self.assertEqual(d["og"]["CG"], "200")
         car_patch._PROFILE = "default"
+
+    def test_probe_after_cleanup_redetects_profile(self):
+        """旧挂载让首轮按旧固件尺寸识别 profile 时，清理后重探要能重新识别构建。"""
+        gid = "otahide"
+        cmds = []
+        state = {"legacy_cleaned": False}
+
+        def fake_ssh(cmd, timeout=90):
+            cmds.append(cmd)
+            if "echo __B__" in cmd:
+                if not state["legacy_cleaned"]:
+                    body = ["echo __B__", "SZ CG 79864856", "OG CG 79864856",
+                            "OM CG 111", "MT CG 1", "XP NA",
+                            "echo __MI0__", MI_LEGACY_ROOT + "echo __MI0E__",
+                            "LD 1",
+                            "echo __MB__", "{}", "echo __ME__", "echo __E__"]
+                else:
+                    body = ["echo __B__", "SZ CG ", "OG CG 1234",
+                            "OM CG 222", "MT CG ", "XP NA",
+                            "echo __MI0__", MI_ROOT + "echo __MI0E__",
+                            "LD 0",
+                            "echo __MB__", "{}", "echo __ME__", "echo __E__"]
+                return True, "\n".join(body) + "\n", ""
+            if "__MI0__" in cmd:
+                return True, "__MI0__\n" + MI_LEGACY_ROOT + "__MI0E__\nLD 1\n", ""
+            if "__MI1__" in cmd:
+                state["legacy_cleaned"] = True
+                return True, "__MI1__\n" + MI_ROOT + "__MI1E__\nLD 1\n", ""
+            if "AFTER rem=" in cmd:
+                return True, "AFTER rem=1\n", ""
+            return True, "ok\n", ""
+
+        car_patch._LAYOUT = {}
+        car_patch._PROFILE = "default"
+        try:
+            with mock.patch.object(car_patch, "ssh_ok", side_effect=fake_ssh), \
+                    mock.patch.object(mcu_mod, "ssh_ok", side_effect=fake_ssh):
+                _d, err = car_patch._probe([gid])
+        finally:
+            car_patch._LAYOUT = None
+            car_patch._PROFILE = "default"
+        self.assertEqual(err, "")
+        self.assertTrue(state["legacy_cleaned"])
+        self.assertEqual(car_patch._PROFILE, "default")
+        probes = [c for c in cmds if "echo __B__" in c]
+        # 最后一次重探按清理后重新识别出的 default 构建取 BT 偏移
+        self.assertIn("40052272", probes[-1])
 
     def test_file_sizes_prefers_original_library(self):
         cmds = []
@@ -262,32 +398,119 @@ class TestStaleCopyValidation(unittest.TestCase):
 
 
 class TestLegacyCleanup(unittest.TestCase):
+    def test_legacy_mount_targets_parses_real_mountinfo(self):
+        # /var 在根分区：root 是 /var/car-menu/...，设备号 = / 的设备号
+        self.assertEqual(
+            mcu_mod.legacy_mount_targets(MI_LEGACY_ROOT),
+            [("/var/car-menu/libGUI.patch", "/usr/tesla/UI/lib/libQtCarGUI.so.1.0.0")])
+        # /var 独立分区：root 是 /car-menu/...，设备号 = /var 的设备号
+        self.assertEqual(
+            mcu_mod.legacy_mount_targets(MI_LEGACY_VAR),
+            [("/car-menu/libGUI.patch", "/usr/tesla/UI/lib/libQtCarGUI.so.1.0.0")])
+        # 新路径 /home/tesla/car-menu 的 bind 挂载不是旧路径残留
+        self.assertEqual(mcu_mod.legacy_mount_targets(MI_HOME_BIND), [])
+        self.assertEqual(mcu_mod.legacy_mount_targets(MI_ROOT), [])
+        # 挂载点本身是 /var/car-menu 的条目跳过
+        mi = MI_ROOT + (
+            "50 36 98:0 /car-menu /var/car-menu rw,relatime shared:4 - ext4 /dev/mmcblk0p8 rw\n")
+        self.assertEqual(mcu_mod.legacy_mount_targets(mi), [])
+        self.assertEqual(mcu_mod.legacy_mount_targets(""), [])
+
     def test_legacy_cleanup_unmounts_and_removes_dir(self):
         cmds = []
 
         def fake_ssh_ok(cmd, timeout=90):
             cmds.append(cmd)
-            return True, "LEG left=0 rem=1\n", ""
+            if "__MI0__" in cmd:
+                return True, "__MI0__\n" + MI_LEGACY_ROOT + "__MI0E__\nLD 1\n", ""
+            if "__MI1__" in cmd:
+                return True, "__MI1__\n" + MI_ROOT + "__MI1E__\nLD 1\n", ""
+            if "AFTER rem=" in cmd:
+                return True, "AFTER rem=1\n", ""
+            return True, "ok\n", ""
 
         with mock.patch.object(mcu_mod, "ssh_ok", side_effect=fake_ssh_ok):
             r = mcu_mod.legacy_cleanup()
         self.assertTrue(r["ok"], r)
         self.assertTrue(r["removed"])
-        self.assertEqual(r["mounts"], [])
-        c = cmds[0]
-        self.assertIn("umount", c)
-        self.assertIn("umount -l", c)
-        self.assertIn("rm -rf /var/car-menu", c)
-        self.assertIn("/var/car-menu/", c)
+        self.assertFalse(r["exists_after"])
+        self.assertEqual(r["mounts"],
+                         [("/var/car-menu/libGUI.patch",
+                           "/usr/tesla/UI/lib/libQtCarGUI.so.1.0.0")])
+        self.assertEqual(r["remaining"], [])
+        self.assertEqual(len(cmds), 3)
+        self.assertIn("/proc/self/mountinfo", cmds[0])
+        self.assertNotIn("/proc/mounts", cmds[0])
+        self.assertIn("umount", cmds[1])
+        self.assertIn('for t in /usr/tesla/UI/lib/libQtCarGUI.so.1.0.0; do umount "$t"',
+                      cmds[1])
+        self.assertIn("umount -l", cmds[1])
+        self.assertIn("rm -rf /var/car-menu", cmds[2])
+        self.assertIn("AFTER rem=", cmds[2])
 
     def test_legacy_cleanup_reports_remaining_mounts(self):
-        out = "LG /var/car-menu/libGUI.patch /usr/tesla/UI/lib/libQtCarGUI.so.1.0.0\nLEG left=1 rem=0\n"
-        with mock.patch.object(mcu_mod, "ssh_ok", return_value=(True, out, "")):
+        cmds = []
+
+        def fake_ssh_ok(cmd, timeout=90):
+            cmds.append(cmd)
+            if "__MI0__" in cmd:
+                return True, "__MI0__\n" + MI_LEGACY_ROOT + "__MI0E__\nLD 1\n", ""
+            if "__MI1__" in cmd:
+                return True, "__MI1__\n" + MI_LEGACY_ROOT + "__MI1E__\nLD 1\n", ""
+            return True, "ok\n", ""
+
+        with mock.patch.object(mcu_mod, "ssh_ok", side_effect=fake_ssh_ok):
             r = mcu_mod.legacy_cleanup()
         self.assertFalse(r["ok"])
         self.assertFalse(r["removed"])
+        self.assertTrue(r["exists_after"])
         self.assertEqual(len(r["mounts"]), 1)
+        self.assertEqual(len(r["remaining"]), 1)
         self.assertIn("未清干净", r["detail"])
+        # 旧挂载没清干净时绝不能删目录
+        self.assertFalse(any("rm -rf /var/car-menu" in c for c in cmds), cmds)
+
+    def test_legacy_cleanup_reports_rm_failure(self):
+        def fake_ssh_ok(cmd, timeout=90):
+            if "__MI0__" in cmd:
+                return True, "__MI0__\n" + MI_LEGACY_ROOT + "__MI0E__\nLD 1\n", ""
+            if "__MI1__" in cmd:
+                return True, "__MI1__\n" + MI_ROOT + "__MI1E__\nLD 1\n", ""
+            if "AFTER rem=" in cmd:
+                return True, "AFTER rem=0\n", ""
+            return True, "ok\n", ""
+
+        with mock.patch.object(mcu_mod, "ssh_ok", side_effect=fake_ssh_ok):
+            r = mcu_mod.legacy_cleanup()
+        self.assertFalse(r["ok"])
+        self.assertFalse(r["removed"])
+        self.assertTrue(r["exists_after"])
+        self.assertIn("删除 /var/car-menu 失败", r["detail"])
+
+    def test_legacy_cleanup_no_residual(self):
+        cmds = []
+
+        def fake_ssh_ok(cmd, timeout=90):
+            cmds.append(cmd)
+            return True, "__MI0__\n" + MI_ROOT + "__MI0E__\nLD 0\n", ""
+
+        with mock.patch.object(mcu_mod, "ssh_ok", side_effect=fake_ssh_ok):
+            r = mcu_mod.legacy_cleanup()
+        self.assertTrue(r["ok"], r)
+        self.assertFalse(r["removed"])
+        self.assertEqual(r["mounts"], [])
+        self.assertEqual(len(cmds), 1)
+
+    def test_mount_copy_cmd_uses_dev_ino_identity_and_remount_rollback(self):
+        orig, copy = mcu_mod.GUI_LIB, mcu_mod.GUI_COPY
+        c = mcu_mod.mount_copy_cmd(orig, copy)
+        # 同源判断用 stat -c '%d:%i'（bind mount 共享 inode），不再错误比较 /proc/mounts $1==源路径
+        self.assertIn("stat -c '%%d:%%i' %s" % orig, c)
+        self.assertIn("stat -c '%%d:%%i' %s" % copy, c)
+        self.assertNotIn("$1==", c)
+        self.assertIn("mount --bind %s %s" % (copy, orig), c)
+        self.assertIn("umount -l %s" % orig, c)
+        self.assertIn("else umount %s 2>/dev/null; echo remount_failed" % orig, c)
 
     def test_legacy_cleanup_unknown_output_noop(self):
         with mock.patch.object(mcu_mod, "ssh_ok", return_value=(True, "ok\n", "")):
@@ -346,6 +569,7 @@ class TestWebcamFullAndApplyDeferred(unittest.TestCase):
             res = mcu_mod.apply_webcam_full(do_restart=False, defer_restart=True)
         self.assertTrue(res["ok"], res)
         self.assertEqual(res["services"], ["qtcar", "qtcar-carserver", "qtcar-vehicle"])
+        self.assertTrue(any("stat -c '%d:%i'" in c and "mount --bind" in c for c in cmds), cmds)
         self.assertFalse(any("FEATURE_CamViewerServiceEnabled" in c for c in cmds), cmds)
         self.assertTrue(any("延后到统一重启后" in s["step"] for s in res["steps"]))
         # 服务保持停止（由 restore 统一重启），这里不能自己 start/restart
@@ -362,6 +586,62 @@ class TestWebcamFullAndApplyDeferred(unittest.TestCase):
         self.assertTrue(res["ok"], res)
         self.assertTrue(any("sv start qtcar-carserver" in c for c in cmds), cmds)
         self.assertTrue(any("FEATURE_CamViewerServiceEnabled true" in c for c in cmds), cmds)
+
+    def test_webcam_full_records_unmounted_orig_fp_only_after_copies(self):
+        cmds = []
+
+        def fake_ssh_ok(cmd, timeout=90):
+            cmds.append(cmd)
+            if "__MI0__" in cmd:
+                return True, "__MI0__\n" + MI_ROOT + "__MI0E__\nLD 0\n", ""
+            if "__CM__" in cmd:
+                out = "\n".join([
+                    "__CM__",
+                    "FP 0 100:111", "EX 0 0", "MT 0 ",
+                    "FP 1 200:222", "EX 1 0", "MT 1 ",
+                    "__MB__", "{}", "__ME__", "__CE__",
+                ]) + "\n"
+                return True, out, ""
+            if cmd.startswith("test -f "):
+                return True, "ok\n", ""
+            if "awk -v t=" in cmd and "{print 1}" in cmd:
+                return True, "", ""
+            if "sv status " in cmd and "sv start" not in cmd and "sv restart" not in cmd:
+                return True, "run: qtcar-carserver: (pid 123) 10s\n", ""
+            if "sv stop " in cmd:
+                return True, "stopped\n", ""
+            if "mkdir -p /home/tesla/car-menu" in cmd and "chmod " in cmd:
+                return True, "ok\n", ""
+            if "orig_meta.json" in cmd and "printf" in cmd:
+                return True, "ok\n", ""
+            if "mount --bind" in cmd:
+                return True, "mounted\n", ""
+            if "remote_photobooth_enabled" in cmd:
+                return True, "created\n", ""
+            if "/usr/local/bin/sdv FEATURE_CamViewerServiceEnabled true" in cmd:
+                return True, "sdv_ok\n", ""
+            if "sv start " in cmd or "sv restart " in cmd:
+                return True, "run: svc: (pid 200) 2s\n", ""
+            return True, "ok\n", ""
+
+        with mock.patch.object(mcu_mod, "tunnel_up", return_value=True), \
+                mock.patch.object(mcu_mod, "ssh_ok", side_effect=fake_ssh_ok), \
+                mock.patch.object(mcu_mod, "_patch_sym_entries", side_effect=self._patch_ok), \
+                mock.patch.object(mcu_mod, "note_state"):
+            res = mcu_mod.apply_webcam_full(do_restart=True)
+        self.assertTrue(res["ok"], res)
+        meta_cmds = [i for i, c in enumerate(cmds)
+                     if ("> " + mcu_mod.ORIG_META) in c and "printf" in c]
+        self.assertEqual(len(meta_cmds), 1, cmds)
+        mounts = [i for i, c in enumerate(cmds) if "mount --bind" in c]
+        self.assertTrue(mounts)
+        # 记录 orig_meta.json 必须在副本准备/挂载完成之后
+        self.assertGreater(meta_cmds[0], max(mounts))
+        mk = cmds[meta_cmds[0]]
+        self.assertIn("100:111", mk)
+        self.assertIn("200:222", mk)
+        # 两条记录都来自未挂载的 /usr 原厂 stat，不含任何补丁副本 mtime
+        self.assertNotIn(":999", mk)
 
     def _apply_fake(self, cmds):
         patches = [{"id": 1, "what": "x", "offset": 0, "old": "00", "new": "b001c39090"}]
@@ -961,8 +1241,11 @@ class TestSrStep2b(unittest.TestCase):
         prof = SR.PROFILE_ORIG
 
         def resp(cmd):
-            if "LEG left=" in cmd:
-                return True, "LG /var/car-menu/x /usr/x\nLEG left=1 rem=0\n", ""
+            if "__MI0__" in cmd:
+                return True, "__MI0__\n" + MI_LEGACY_ROOT + "__MI0E__\nLD 1\n", ""
+            if "__MI1__" in cmd:
+                # 卸载失败：旧挂载仍在
+                return True, "__MI1__\n" + MI_LEGACY_ROOT + "__MI1E__\nLD 1\n", ""
             return True, "ok\n", ""
 
         ctxs = self._apply_ctx((0, prof["orig_lib"], prof["orig_zip"], ""), cmds, resp)
@@ -978,8 +1261,8 @@ class TestSrStep2b(unittest.TestCase):
         def resp(cmd):
             if "rm -f" in cmd and SR.CA in cmd:
                 return True, "CLEANED\n", ""
-            if "LEG left=" in cmd:
-                return True, "LEG left=0 rem=1\n", ""
+            if "__MI0__" in cmd:
+                return True, "__MI0__\n" + MI_ROOT + "__MI0E__\nLD 0\n", ""
             if "echo COPIED" in cmd:
                 return False, "", "clone stopped for test"
             return True, "ok\n", ""
@@ -994,11 +1277,66 @@ class TestSrStep2b(unittest.TestCase):
         rm_cmd = next(c for c in cmds if "rm -f" in c and SR.CA in c)
         for f in (SR.CA, SR.CZ, SR.NA, SR.NZ):
             self.assertIn(f, rm_cmd)
-        leg_i = next(i for i, c in enumerate(cmds) if "LEG left=" in c)
+        leg_i = next(i for i, c in enumerate(cmds)
+                     if "__MI0__" in c and "/proc/self/mountinfo" in c)
         rm_i = cmds.index(rm_cmd)
         clone_i = next(i for i, c in enumerate(cmds) if "echo COPIED" in c)
         self.assertLess(leg_i, rm_i)
         self.assertLess(rm_i, clone_i)
+
+    def _mount_ctx(self, mount_resp, cmds, restart_calls):
+        prof = SR.PROFILE_ORIG
+        st = self._st(prof["orig_lib"], prof["orig_zip"])
+
+        def fake_ssh_ok(cmd, timeout=90):
+            cmds.append(cmd)
+            if "__MI0__" in cmd:
+                return True, "__MI0__\n" + MI_ROOT + "__MI0E__\nLD 0\n", ""
+            if "rm -f" in cmd and SR.CA in cmd:
+                return True, "CLEANED\n", ""
+            if "echo COPIED" in cmd:
+                return True, "COPIED\n", ""
+            if "echo N " in cmd:
+                return True, "N %d %d\n" % (prof["lib_new_size"], prof["zip_new_size"]), ""
+            if "echo MOVED" in cmd:
+                return True, "MOVED\n", ""
+            if "echo MOUNTED" in cmd:
+                return True, mount_resp, ""
+            return True, "ok\n", ""
+
+        def fake_svc_restart(wait=6):
+            restart_calls.append(wait)
+            return True, "run: apviz"
+
+        return [
+            mock.patch.object(SR, "tunnel_up", return_value=True),
+            mock.patch.object(SR, "_stat_raw", return_value=st),
+            mock.patch.object(SR, "_clear_layers",
+                              return_value=(0, prof["orig_lib"], prof["orig_zip"], "")),
+            mock.patch.object(SR, "_read", return_value=(b"\x7fELF" + b"\x00" * 8188, "")),
+            mock.patch.object(SR, "_elf_writes", return_value=[]),
+            mock.patch.object(SR, "_zip_plan", return_value=([], [], "")),
+            mock.patch.object(SR, "_run_dd", return_value=(True, "ok")),
+            mock.patch.object(SR, "_keycheck", return_value=(True, ["x"])),
+            mock.patch.object(SR, "_svc_restart", side_effect=fake_svc_restart),
+            mock.patch.object(SR, "ssh_ok", side_effect=fake_ssh_ok),
+            mock.patch.object(SR.mcu_mod, "ssh_ok", side_effect=fake_ssh_ok),
+        ]
+
+    def test_mount_step_rolls_back_lib_on_zip_or_remount_failure(self):
+        for resp in ("ZIP_MOUNT_FAIL\n", "REMOUNT_FAIL\n"):
+            cmds, restart_calls = [], []
+            ctxs = self._mount_ctx(resp, cmds, restart_calls)
+            r = self._run(ctxs, lambda: SR.apply(do_restart=False, side=0))
+            self.assertFalse(r["ok"], r)
+            self.assertIn("bind-mount 失败", r["msg"])
+            self.assertTrue(restart_calls, "失败后必须把 apviz 拉回来")
+            mnt = next(c for c in cmds if "echo MOUNTED" in c)
+            # ZIP 挂载失败时已挂上的是 LIB，必须回滚 umount LIB（不是 ZIP）
+            self.assertIn("else umount %s 2>/dev/null; echo ZIP_MOUNT_FAIL" % SR.LIB, mnt)
+            self.assertIn("else umount %s 2>/dev/null; echo REMOUNT_FAIL" % SR.LIB, mnt)
+            self.assertNotIn("else umount %s 2>/dev/null; echo ZIP_MOUNT_FAIL" % SR.ZIP, mnt)
+            self.assertNotIn("umount %s 2>/dev/null; echo REMOUNT_FAIL" % SR.ZIP, mnt)
 
 
 class TestUiAndParity(unittest.TestCase):

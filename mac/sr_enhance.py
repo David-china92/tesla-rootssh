@@ -1090,7 +1090,7 @@ def apply(do_restart=True, side=2):
                       "else umount %s 2>/dev/null; echo ZIP_MOUNT_FAIL; fi; "
                       "else umount %s 2>/dev/null; echo REMOUNT_FAIL; fi; "
                       "else echo LIB_MOUNT_FAIL; fi"
-                      % (SVC, CA, LIB, LIB, CZ, ZIP, ZIP, LIB), timeout=120)
+                      % (SVC, CA, LIB, LIB, CZ, ZIP, LIB, LIB), timeout=120)
     mounted_ok = bool(ok and "MOUNTED" in (o or ""))
     step("停 apviz → bind-mount", mounted_ok, (o or e).strip()[:120])
     if not mounted_ok:
