@@ -49,7 +49,7 @@ class TestB1B2WebcamFull(unittest.TestCase):
                 return True, "run: qtcar-carserver: (pid 123) 10s\n", ""
             if "sv stop " in cmd:
                 return True, "stopped\n", ""
-            if "mkdir -p /var/car-menu" in cmd:
+            if "mkdir -p /home/tesla/car-menu" in cmd:
                 return True, "ok\n", ""
             if "awk -v t=" in cmd and '{print "m"}' in cmd:
                 return True, "", ""
@@ -501,7 +501,7 @@ class TestAgyReviewFixes(unittest.TestCase):
             res = mcu_mod.apply(patches=patches)
 
         self.assertTrue(res["ok"], res)
-        want = "mkdir -p /var/car-menu && printf '%%s' '4660' > %s" % mcu_mod.NOFLASH_OFF
+        want = "mkdir -p /home/tesla/car-menu && printf '%%s' '4660' > %s" % mcu_mod.NOFLASH_OFF
         self.assertTrue(any(want in c for c in cmds), cmds)
 
     def test_reloc_if_unknown_skips_missing_copy_and_hits_cache(self):

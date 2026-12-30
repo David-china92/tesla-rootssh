@@ -37,7 +37,7 @@ def _sym_lay():
 
 
 class _FakeLibDevice:
-    """离线模拟 /var/car-menu/lib*.patch 及其字节（供 apply/revert 共享回滚测试）。"""
+    """离线模拟 /home/tesla/car-menu/lib*.patch 及其字节（供 apply/revert 共享回滚测试）。"""
 
     def __init__(self, applied=()):
         self.overlay = {}
@@ -143,9 +143,9 @@ class TestPhase1Noelon(unittest.TestCase):
             cmds.append(cmd)
             if "__NE__" in cmd:
                 return True, "noise\n__NE__ 16 16\n", ""
-            if "mkdir -p /var/car-menu/odin" in cmd:
+            if "mkdir -p /home/tesla/car-menu/odin" in cmd:
                 return True, "1\n1\n1\n", ""
-            if "mount --bind /var/car-menu/odin" in cmd:
+            if "mount --bind /home/tesla/car-menu/odin" in cmd:
                 return True, "ok\n", ""
             return True, "ok\n", ""
 
@@ -163,7 +163,7 @@ class TestPhase1Noelon(unittest.TestCase):
         def fake_fail(cmd, timeout=90):
             if "__NE__" in cmd:
                 return True, "__NE__ 16 15\n", ""
-            if "mkdir -p /var/car-menu/odin" in cmd:
+            if "mkdir -p /home/tesla/car-menu/odin" in cmd:
                 return True, "1\n1\n1\n", ""
             return True, "ok\n", ""
 
@@ -330,7 +330,7 @@ class TestPhase1SymsAndReloc(unittest.TestCase):
                 return True, "run: qtcar-carserver: (pid 1) 2s\n", ""
             if "sv stop " in cmd:
                 return True, "stopped\n", ""
-            if "mkdir -p /var/car-menu" in cmd:
+            if "mkdir -p /home/tesla/car-menu" in cmd:
                 return True, "ok\n", ""
             if "sv start " in cmd or "sv restart " in cmd:
                 return True, "run: ok\n", ""
@@ -374,7 +374,7 @@ class TestPhase1SymsAndReloc(unittest.TestCase):
                 return True, "run: qtcar-carserver: (pid 1) 2s\n", ""
             if "sv stop " in cmd:
                 return True, "stopped\n", ""
-            if "mkdir -p /var/car-menu" in cmd:
+            if "mkdir -p /home/tesla/car-menu" in cmd:
                 return True, "ok\n", ""
             if "sv start " in cmd or "sv restart " in cmd:
                 return True, "run: ok\n", ""

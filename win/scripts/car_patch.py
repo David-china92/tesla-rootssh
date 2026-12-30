@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """车机库补丁组引擎（Tesla INFOZ 2026.26.200.11）。
 
-vent / theater / drivemodes / otahide / summon / fsd 六组共用 /var/car-menu 下同一份
+vent / theater / drivemodes / otahide / summon / fsd 六组共用 /home/tesla/car-menu 下同一份
 副本 + bind-mount 覆盖 /usr 原件，所以不能各自独占文件：本引擎每组只改自己那
 几处字节（绝对目标值），启用 / 回退互不影响，也不动 /usr 原件。
 
@@ -32,7 +32,7 @@ NOELON_SVCS = [
 ]
 NE_STUB = "/var/lib/mcu-root-utils/no_elon/disabled.run"
 NE_MARK = "#__no_elon_stub__"
-ODIN_W = "/var/car-menu/odin"
+ODIN_W = "/home/tesla/car-menu/odin"
 ODIN_FILES = [
     ("/opt/odin/odin_bundle/odin_bundle/networks/Common/lib/ICE_INFO_EXECUTE-SCRIPT.py",
      "ICE_INFO_EXECUTE-SCRIPT.py", "inputScript.value", "inputScriptX.value"),
@@ -141,7 +141,7 @@ def _hexdd(copy_path, off, hexs):
 
 # ---------------------------------------------------------------- 换构建的符号重定位
 
-LAYOUT = "/var/car-menu/layout.json"   # 车机上缓存：{gid: {"sz": {...}, "n": int, "map": {key: {"off","old"}}}}
+LAYOUT = "/home/tesla/car-menu/layout.json"   # 车机上缓存：{gid: {"sz": {...}, "n": int, "map": {key: {"off","old"}}}}
 _LAYOUT = None                         # 本进程缓存
 
 
@@ -490,7 +490,7 @@ def _ensure_layout(gid, vars_, force=False):
 def _reloc_if_unknown(ids, d):
     """内置偏移对不上（换构建）且 layout 缓存丢失时，按 .dynsym 补算重定位。
 
-    layout.json 在车机 /var/car-menu（临时文件系统，重启会丢）。丢了以后
+    layout.json 在车机 /home/tesla/car-menu（/home 持久分区）。丢了以后
     `_eff_patches` 只剩内置偏移 → status 全显示 unknown、revert 认不出已打过的
     字节。所以看到 unknown 就对带 sym 的组强制重算（.dynsym 有进程内缓存，很快），
     然后重探一次。返回 (d, notes)。
@@ -750,7 +750,7 @@ def apply_lib(gid, restart=True):
         return {"ok": False, "msg": "关闭 xpin 失败：%s" % det, "steps": steps}
 
     # 副本不存在才从原版复制（之后一直复用同一份，六组叠加）
-    ens = ["mkdir -p /var/car-menu"]
+    ens = ["mkdir -p /home/tesla/car-menu"]
     for var in vars_:
         f = FILES[var]
         ens.append("[ -f %s ] || { cp -f %s %s && chmod 644 %s; }"

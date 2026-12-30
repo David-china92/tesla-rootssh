@@ -39,7 +39,7 @@ sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import mcu_mod  # noqa: E402
 import lane_smooth_data as LSD  # noqa: E402
 
-CM = "/var/car-menu"
+CM = "/home/tesla/car-menu"
 LIB = "/usr/tesla/UI/lib/libApVizGodot.so.1.0.0"
 ZIP = "/usr/tesla/UI/assets/ap_visualization.zip"
 CA = CM + "/libApVizGodot.patch"

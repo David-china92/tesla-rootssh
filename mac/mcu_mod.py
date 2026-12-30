@@ -9,7 +9,7 @@
 另有 libQtCarGUI 守卫：GUI 里还有一份 mobileDashcamViewerEnabled()，
 DashCamManager::remoteFeaturesChanged() 判它 false 时会 clearSentinel 把
 /tmp/dashcam/remote_dashcam_enabled 删掉（标志文件过一会儿就变灰）。
-所以同一个副本（/var/car-menu/libGUI.patch）上再给 GUI 的两个函数入口打
+所以同一个副本（/home/tesla/car-menu/libGUI.patch）上再给 GUI 的两个函数入口打
 「恒 true」，GUI 改走 writeSentinel 只写不删。
 全部在反向 SSH 隧道上执行，车机重启后失效需重跑（配置开关 sdv 持久）。
 
@@ -76,12 +76,12 @@ DEFAULT_PATCHES = [
 # mobileDashcamViewerEnabled（和 QtCarServer 里那份同源码、不同编译产物）。
 # DashCamManager::remoteFeaturesChanged() 判它 false 时调 clearSentinel()
 # 把 /tmp/dashcam/remote_dashcam_enabled 删掉 —— 标志文件过一会儿就变灰。
-# 同一份共享副本 /var/car-menu/libGUI.patch（与 B 区库补丁组共用）上再打两处
+# 同一份共享副本 /home/tesla/car-menu/libGUI.patch（与 B 区库补丁组共用）上再打两处
 # 恒 true，让 GUI 走 writeSentinel 只写不删。
 GUI_LIB = "/usr/tesla/UI/lib/libQtCarGUI.so.1.0.0"
-GUI_COPY = "/var/car-menu/libGUI.patch"
+GUI_COPY = "/home/tesla/car-menu/libGUI.patch"
 GUI_SVC = "qtcar"
-GUI_GUARD = "/var/car-menu/gui_guard.json"   # 守卫状态（偏移/原字节），跟副本放一起（重启后仍可用于还原）
+GUI_GUARD = "/home/tesla/car-menu/gui_guard.json"   # 守卫状态（偏移/原字节），跟副本放一起（重启后仍可用于还原）
 SYM_GUI_HAS = "_ZN12VehicleUtils22hasMobileDashcamViewerEv"
 SYM_GUI_EN = "_ZN12VehicleUtils26mobileDashcamViewerEnabledEv"
 SYM_GUI_WS = "_ZN12WebcamSwitch12updateSwitchEv"   # 实时画面：premium 门控把开关禁用/清零
@@ -107,7 +107,7 @@ CAM_DV = "GUI_mobileCameraAccessEnabled"
 #   b0 01 c3 90 90 = mov al,1; ret; nop;nop
 #   b0 00 c3 90 90 = mov al,0; ret; nop;nop（webcamInteriorOnlyMode 必须 false，否则退化成「只准看车内」）
 VAPI_LIB = "/usr/tesla/UI/lib/libQtCarVAPI.so.1.0.0"
-VAPI_COPY = "/var/car-menu/libVAPI.patch"
+VAPI_COPY = "/home/tesla/car-menu/libVAPI.patch"
 VAPI_SVC = "qtcar-vehicle"
 FLAG_PHOTO = "/tmp/dashcam/remote_photobooth_enabled"
 ENTRY_TRUE5 = "b001c39090"
@@ -562,7 +562,7 @@ def _patch_sym_entries(path, targets, skip_names=frozenset(), false_names=frozen
 
 
 def _gui_meta():
-    """读 /var/car-menu/gui_guard.json（两处补丁的偏移 + 原/新字节）。"""
+    """读 /home/tesla/car-menu/gui_guard.json（两处补丁的偏移 + 原/新字节）。"""
     ok, o, _ = ssh_ok("cat %s 2>/dev/null" % GUI_GUARD, timeout=30)
     s = (o or "").strip()
     if not ok or not s:
@@ -757,9 +757,9 @@ def apply_gui(do_restart=True):
     meta = _gui_meta() or {}
     toffs = tnew = told = None
 
-    # 0) 读共享副本（与 B 区库补丁组共用的 /var/car-menu/libGUI.patch）
+    # 0) 读共享副本（与 B 区库补丁组共用的 /home/tesla/car-menu/libGUI.patch）
     ok, o, e = ssh_ok(
-        "mkdir -p /var/car-menu; if [ ! -f %s ]; then cp -f %s %s && chmod 644 %s; fi; echo ok"
+        "mkdir -p /home/tesla/car-menu; if [ ! -f %s ]; then cp -f %s %s && chmod 644 %s; fi; echo ok"
         % (GUI_COPY, GUI_LIB, GUI_COPY, GUI_COPY), timeout=180)
     steps.append({"step": "准备 libQtCarGUI 副本", "ok": ok, "detail": (o or e).strip()[:200]})
     if not ok:
@@ -911,7 +911,7 @@ def _umount_all(target, tries=8):
 def revert_gui(stop_svc=True):
     """还原 GUI 三处补丁字节；副本没人用了就停 qtcar → 卸挂载 → 删副本 → 起 qtcar。
     没有 gui_guard.json（比如只启用过「能力全放开」，没跑过 A 区守卫）但 GUI 副本
-    仍被挂载时，也要走卸载清理，否则 /var/car-menu/libGUI.patch 会残留。"""
+    仍被挂载时，也要走卸载清理，否则 /home/tesla/car-menu/libGUI.patch 会残留。"""
     steps = []
     m = _gui_meta()
     ents = _gui_entries(m)
@@ -1108,7 +1108,7 @@ def apply_webcam_full(do_restart=True):
                               "detail": (so or se).strip()})
                 stopped_bin = True
         cpok, cpo, cpe = ssh_ok(
-            "mkdir -p /var/car-menu && if [ ! -f %s ]; then cp -f %s %s; fi && chmod %s %s && echo ok"
+            "mkdir -p /home/tesla/car-menu && if [ ! -f %s ]; then cp -f %s %s; fi && chmod %s %s && echo ok"
             % (copy, orig, copy, mode, copy), timeout=180)
         if not (cpok and "ok" in (cpo or "")):
             steps.append({"step": "%s 准备副本" % label, "ok": False,
@@ -1279,7 +1279,7 @@ def webcam_full_active():
 SYM_HEADLIGHT = "_ZN20WebcamCommandHandler18headlightTimerTickEv"
 HEADLIGHT_OLD = "415741"
 HEADLIGHT_NEW = "31c0c3"
-NOFLASH_OFF = "/var/car-menu/noflash.off"   # 记录的入口偏移（status 便宜地回读字节用）
+NOFLASH_OFF = "/home/tesla/car-menu/noflash.off"   # 记录的入口偏移（status 便宜地回读字节用）
 
 
 def _hl_locate(path):
@@ -1324,7 +1324,7 @@ def apply_noflash(do_restart=True):
 
     # 1) 准备共享副本（缺了才建；可执行文件副本必须 755，否则 bind-mount 后起不来）
     ok, o, e = ssh_ok(
-        "mkdir -p /var/car-menu; if [ ! -f %s ]; then cp -f %s %s && chmod 755 %s && echo copied; "
+        "mkdir -p /home/tesla/car-menu; if [ ! -f %s ]; then cp -f %s %s && chmod 755 %s && echo copied; "
         "else echo exists; fi" % (PATCHED, BINPATH, PATCHED, PATCHED), timeout=180)
     steps.append({"step": "准备 QtCarServer 共享副本", "ok": ok and ("copied" in (o or "") or "exists" in (o or "")),
                   "detail": (o or e).strip()[:200]})
@@ -1386,7 +1386,7 @@ def apply_noflash(do_restart=True):
         return {"ok": False, "msg": "bind-mount 失败（xpin 未关闭或文件系统只读）", "steps": steps}
 
     # 7) 记下入口偏移（status 回读字节用；重启后 /var 会丢，不影响补丁本身）
-    ssh_ok("mkdir -p /var/car-menu; printf '%%s' '%d' > %s; echo ok" % (loc["off"], NOFLASH_OFF),
+    ssh_ok("mkdir -p /home/tesla/car-menu; printf '%%s' '%d' > %s; echo ok" % (loc["off"], NOFLASH_OFF),
            timeout=30)
 
     # 8) 重启服务（已映射旧映像的进程不重启不生效）
@@ -1470,7 +1470,7 @@ def revert_noflash():
 def _noflash_ready():
     """「开摄像头不闪灯」是否生效：QtCarServer 副本已挂载 且 headlightTimerTick 入口 == 31 c0 c3。
 
-    偏移读 /var/car-menu/noflash.off（apply 时记下）。没这个文件就不认（免得每次刷新状态
+    偏移读 /home/tesla/car-menu/noflash.off（apply 时记下）。没这个文件就不认（免得每次刷新状态
     都在 25 MB 的副本上重跑一遍符号定位）；重启后 /var 丢、挂载也没了，本就是 False。
     """
     if not _is_mounted(BINPATH):
@@ -1636,7 +1636,7 @@ def apply(patches=None, do_restart=True):
             if gotn == HEADLIGHT_NEW:
                 # 记下入口偏移：重启后 restore.py 只跑 apply()（4b 步补回字节），
                 # status 的 _noflash_ready() 要靠这个文件回读 3 字节
-                ssh_ok("mkdir -p /var/car-menu && printf '%%s' '%d' > %s"
+                ssh_ok("mkdir -p /home/tesla/car-menu && printf '%%s' '%d' > %s"
                        % (loc["off"], NOFLASH_OFF), timeout=30)
             checks.append({"id": 7, "expect": HEADLIGHT_NEW, "got": gotn, "ok": gotn == HEADLIGHT_NEW})
             steps.append({"step": "补回不闪灯入口短路（共享副本被重置）", "ok": gotn == HEADLIGHT_NEW,
