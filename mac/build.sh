@@ -33,6 +33,7 @@ cp agent_server.py rev_ssh_server.py fixip.template.sh a.sh \
    eap_mod.py restore.py trs_state.py lvm_usb.py "$SCRIPTS/"
 cp -R mcu2 "$SCRIPTS/"
 cp -R ssh "$SCRIPTS/"
+chmod 600 "$SCRIPTS/ssh/id_tesla" "$SCRIPTS/ssh/id_rev" "$SCRIPTS/ssh/host_rev_key"
 cp -R lvm "$SCRIPTS/"
 
 echo "[3/5] 安装运行依赖到 _vendor ..."

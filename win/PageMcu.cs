@@ -507,7 +507,15 @@ internal static class PageMcu
                 sideBox.Enabled = juncSupported;
                 if (juncSupported)
                 {
-                    ChipSet(sJunc, "路口鸟瞰", flags.GetValueOrDefault("junc"));
+                    var jside = SrJuncSide(o);
+                    if (flags.GetValueOrDefault("lib_patched") && jside is int sv)
+                    {
+                        int idx = sv switch { 0 => 0, 2 => 1, 3 => 2, _ => -1 };
+                        if (idx >= 0) sideBox.SelectedIndex = idx;
+                    }
+                    bool juncOn = flags.GetValueOrDefault("junc");
+                    string juncLabel = (juncOn && jside is 2 or 3) ? $"路口鸟瞰（≥ {jside}）" : "路口鸟瞰";
+                    ChipSet(sJunc, juncLabel, juncOn);
                     sideHint.Text = sideHintDefault;
                 }
                 else
@@ -651,6 +659,22 @@ internal static class PageMcu
             foreach (var p in f.EnumerateObject())
                 d[p.Name] = p.Value.ValueKind == JsonValueKind.True;
             return d;
+        }
+        catch { return null; }
+    }
+
+    private static int? SrJuncSide(string raw)
+    {
+        int i = raw.IndexOf('{');
+        if (i < 0) return null;
+        try
+        {
+            using var doc = JsonDocument.Parse(raw.Substring(i));
+            if (!doc.RootElement.TryGetProperty("raw", out var r)
+                || r.ValueKind != JsonValueKind.Object) return null;
+            if (!r.TryGetProperty("junc_side", out var js)
+                || js.ValueKind != JsonValueKind.Number) return null;
+            return js.GetInt32();
         }
         catch { return null; }
     }

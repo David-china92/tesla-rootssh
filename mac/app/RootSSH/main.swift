@@ -791,6 +791,15 @@ extension Backend {
             srMsg = "读取 SR 状态失败"; srStatus = [:]; return
         }
         srStatus = j
+        let flags = (j["flags"] as? [String: Any]) ?? [:]
+        let juncSupported = flags["junc_supported"] as? Bool ?? true
+        let libPatched = flags["lib_patched"] as? Bool ?? false
+        if juncSupported, libPatched,
+           let raw = j["raw"] as? [String: Any],
+           let side = raw["junc_side"] as? Int,
+           [0, 2, 3].contains(side) {
+            srSide = side
+        }
         srMsg = Backend.mcuFriendly(o)
     }
 
@@ -1502,6 +1511,17 @@ struct MCUView: View {
     private var srFlags: [String: Any] {
         (backend.srStatus["flags"] as? [String: Any]) ?? [:]
     }
+    private var srRaw: [String: Any] {
+        (backend.srStatus["raw"] as? [String: Any]) ?? [:]
+    }
+    private var srJuncLabel: String {
+        guard srFlags["junc_supported"] as? Bool ?? true else {
+            return "路口鸟瞰（本构建跳过）"
+        }
+        let on = srFlags["junc"] as? Bool ?? false
+        let side = srRaw["junc_side"] as? Int ?? 0
+        return (on && (side == 2 || side == 3)) ? "路口鸟瞰（≥ \(side)）" : "路口鸟瞰"
+    }
 
     private func chip(_ on: Bool, _ title: String) -> some View {
         Text((on ? "● " : "○ ") + title)
@@ -1741,8 +1761,7 @@ struct MCUView: View {
                             chip(srFlags["md_zip"] as? Bool ?? false, "zip 已挂载")
                             chip(srFlags["svc"] as? Bool ?? false, "apviz 运行中")
                             chip(srFlags["xpin_off"] as? Bool ?? false, "xpin 已关")
-                            chip(srFlags["junc"] as? Bool ?? false,
-                                 (srFlags["junc_supported"] as? Bool ?? true) ? "路口鸟瞰" : "路口鸟瞰（本构建跳过）")
+                            chip(srFlags["junc"] as? Bool ?? false, srJuncLabel)
                             Spacer()
                             Button { Task { await backend.srRefresh() } } label: {
                                 Label("读取现状", systemImage: "arrow.clockwise")
@@ -1761,6 +1780,7 @@ struct MCUView: View {
                             Text("≥ 3 条").tag(3)
                         }
                         .pickerStyle(.segmented).frame(maxWidth: 420)
+                        .disabled(backend.srBusy || !(srFlags["junc_supported"] as? Bool ?? true))
                         .help("左右车道数之和达到该值、且停止线距离在 0~25 m 时，自动切 SR 鸟瞰视角")
 
                         HStack(spacing: 10) {

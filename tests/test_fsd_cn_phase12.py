@@ -1080,6 +1080,9 @@ class TestPhase2DataAndProfiles(unittest.TestCase):
         with open(os.path.join(MAC_DIR, "app", "RootSSH", "main.swift"), encoding="utf-8") as f:
             sw = f.read()
         self.assertIn('junc_supported', sw)
+        self.assertIn('junc_side', sw)
+        self.assertIn('srSide = side', sw)
+        self.assertIn('路口鸟瞰（≥ \\(side)）', sw)
         self.assertIn("本构建跳过", sw)
         self.assertIn("本构建无此键", sw)
         self.assertIn("同偏移共用条目", sw)
@@ -1089,10 +1092,16 @@ class TestPhase2DataAndProfiles(unittest.TestCase):
         with open(os.path.join(ROOT, "win", "PageMcu.cs"), encoding="utf-8") as f:
             cs = f.read()
         self.assertIn("junc_supported", cs)
+        self.assertIn("SrJuncSide(o)", cs)
+        self.assertIn("junc_side", cs)
+        self.assertIn("路口鸟瞰（≥ {jside}）", cs)
         self.assertIn("路口鸟瞰（本构建跳过）", cs)
         self.assertIn("同偏移共用条目", cs)
         self.assertIn('TryGetValue("junc_supported", out var js) || js', cs)
         self.assertNotIn("当前构建（fsd-cn）不支持路口鸟瞰", cs)
+        with open(os.path.join(MAC_DIR, "build.sh"), encoding="utf-8") as f:
+            bsh = f.read()
+        self.assertIn('chmod 600 "$SCRIPTS/ssh/id_tesla" "$SCRIPTS/ssh/id_rev" "$SCRIPTS/ssh/host_rev_key"', bsh)
         self.assertIn("PreferredHeight", cs)
         self.assertIn('TryGetProperty("skipped"', cs)
         self.assertIn('s + " ×"', cs)
