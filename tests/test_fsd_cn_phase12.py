@@ -944,7 +944,7 @@ class TestPhase2DataAndProfiles(unittest.TestCase):
             return fn()
 
     def test_single_group_revert_unmounts_and_cleans_copy(self):
-        for gid in ("vent", "theater", "drivemodes", "otahide", "extras", "media"):
+        for gid in ("vent", "theater", "drivemodes", "otahide", "fsd", "extras", "media", "summon"):
             dev = _FakeLibDevice(applied=[gid])
             res = self._with_ctx(self._revert_ctx(dev), lambda: car_patch.revert_lib(gid))
             self.assertTrue(res["ok"], (gid, res))
@@ -986,7 +986,7 @@ class TestPhase2DataAndProfiles(unittest.TestCase):
                             for c in dev.cmds))
 
     def test_apply_then_revert_roundtrip_fsd_cn_groups(self):
-        for gid in ("vent", "theater", "drivemodes", "otahide", "fsd", "extras", "media"):
+        for gid in ("vent", "theater", "drivemodes", "otahide", "fsd", "extras", "media", "summon"):
             dev = _FakeLibDevice()
             res = self._with_ctx(self._lib_ctx(dev), lambda: car_patch.apply_lib(gid))
             self.assertTrue(res["ok"], (gid, res))
@@ -1004,7 +1004,7 @@ class TestPhase2DataAndProfiles(unittest.TestCase):
             self.assertTrue(dev.umount_calls, gid)
 
     def test_all_group_pairs_apply_revert_no_deadlock(self):
-        groups = ["vent", "theater", "drivemodes", "otahide", "fsd", "extras", "media"]
+        groups = ["vent", "theater", "drivemodes", "otahide", "fsd", "extras", "media", "summon"]
         for g1 in groups:
             for g2 in groups:
                 if g1 == g2:
@@ -1091,8 +1091,9 @@ class TestPhase2DataAndProfiles(unittest.TestCase):
         self.assertIn("PreferredHeight", cs)
         self.assertIn('TryGetProperty("skipped"', cs)
         self.assertIn('s + " ×"', cs)
-        for gid in ("vent", "theater", "drivemodes", "otahide", "summon"):
-            self.assertIn(tesla_groups.BY_ID[gid]["title"], cs)
+        for gid in car_patch.ALL_IDS:
+            self.assertIn(car_patch.TITLES[gid], cs, gid)
+            self.assertIn(car_patch.DESCS[gid], cs, gid)
         with open(os.path.join(ROOT, "win", "PageConfig.cs"), encoding="utf-8") as f:
             pc = f.read()
         self.assertIn("live_missing", pc)

@@ -119,6 +119,9 @@ internal static class PageMcu
                 MaximumSize = new Size(760, 0)
             };
             row.Row.Controls.Add(d);
+            // 长文案折行时按实际 PreferredHeight 撑开行高，避免末行贴近/压住分割线
+            int rh = Math.Max(70, 24 + d.PreferredHeight + 10);
+            row.Row.Height = rh;
 
             row.State = new Label
             {
@@ -132,14 +135,14 @@ internal static class PageMcu
 
             var sep = new Panel
             {
-                Location = new Point(0, 66), Width = 1044, Height = 1,
+                Location = new Point(0, rh - 4), Width = 1044, Height = 1,
                 BackColor = Color.FromArgb(52, 54, 60)
             };
             row.Row.Controls.Add(sep);
 
             pb.Controls.Add(row.Row);
             rows.Add(row);
-            ry += 74;
+            ry += rh + 4;
         }
 
         var cgOut = OutBox(new Point(0, ry + 6), 1044, 130, true);
