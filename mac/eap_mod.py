@@ -347,13 +347,17 @@ def apply(do_autostart=True):
     steps.append({"step": "立即应用一轮（VAPI_autopilot / EAP 开关）", "ok": bool(got),
                   "detail": "; ".join("%s=%s" % (k, got[k]) for k in sorted(got))[-300:]})
 
-    # 启动常驻（setsid，不占 ssh 会话）
+    # 启动常驻（setsid，不占 ssh 会话）。
+    # 上面刚写了新脚本，但旧脚本起的常驻进程内存里还是旧逻辑（比如没有 VAPI 退避），
+    # 遇到「进程还活着」不能只说 already —— 必须先杀掉旧进程再拉起，否则新版永不生效。
     ok, o, e = ssh_ok(
         "if [ -f %s ]; then echo disabled; exit 0; fi; "
-        "P=$(cat %s 2>/dev/null); if [ -n \"$P\" ] && kill -0 \"$P\" 2>/dev/null; then echo already; "
-        "else setsid /bin/sh %s >>%s 2>&1 </dev/null & sleep 1; echo launched; fi"
-        % (EAP_DISABLED, EAP_PID, EAP_SH, EAP_LOG), timeout=60)
-    steps.append({"step": "启动 eap-keepalive 常驻", "ok": any(x in (o or "") for x in ("launched", "already", "disabled")),
+        "P=$(cat %s 2>/dev/null); "
+        "if [ -n \"$P\" ] && kill -0 \"$P\" 2>/dev/null; then kill \"$P\" 2>/dev/null; sleep 1; fi; "
+        "rm -f %s; setsid /bin/sh %s >>%s 2>&1 </dev/null & sleep 1; echo launched"
+        % (EAP_DISABLED, EAP_PID, EAP_PID, EAP_SH, EAP_LOG), timeout=60)
+    steps.append({"step": "重启 eap-keepalive 常驻（加载新脚本）",
+                  "ok": any(x in (o or "") for x in ("launched", "disabled")),
                   "detail": (o or e).strip()[-200:]})
 
     if do_autostart:
