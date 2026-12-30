@@ -7,6 +7,7 @@ import re
 import subprocess
 import sys
 import tempfile
+import time
 import unittest
 from unittest import mock
 
@@ -1128,6 +1129,143 @@ class TestSync5e2e086(unittest.TestCase):
             cs = f.read()
         self.assertIn("eap_vapi_gaveup", cs)
         self.assertIn("VAPI 被抹回·已停写", cs)
+
+
+class TestSyncF41d777(unittest.TestCase):
+    """上游 f41d777：apply() 写入新 keepalive 脚本后必须杀掉旧常驻进程再拉起，
+    否则升级后旧进程内存里仍是旧逻辑（没有 VAPI 退避），新退避永不生效。"""
+
+    def _apply_cmds(self, mod):
+        cmds = []
+
+        def fake_ssh(cmd, timeout=90):
+            cmds.append(cmd)
+            if "--once" in cmd:
+                return True, "VAPI_autopilot,Enhanced\nFEATURE_dasLaneSupportSystemEnabled,true\n", ""
+            if "setsid" in cmd:
+                return True, "launched\n", ""
+            if "grep -E '^(VAPI_autopilot|GUI_" in cmd:
+                return True, "VAPI_autopilot,Enhanced\nGUI_actuallySmartSummonAvailable,true\n", ""
+            return True, "ok\n", ""
+
+        with mock.patch.object(mod, "tunnel_up", return_value=True), \
+                mock.patch.object(mod, "ssh_ok", side_effect=fake_ssh), \
+                mock.patch("trs_state.set_flag"):
+            res = mod.apply(do_autostart=False)
+        self.assertTrue(res["ok"], res)
+        return cmds, res
+
+    def test_apply_restarts_keepalive_and_step_label(self):
+        for path in (os.path.join(MAC_DIR, "eap_mod.py"),
+                     os.path.join(WIN_DIR, "eap_mod.py")):
+            mod = _load_module("eap_f41_" + ("mac" if "mac" in path else "win"), path)
+            cmds, res = self._apply_cmds(mod)
+            ka_cmds = [c for c in cmds if "setsid" in c]
+            self.assertEqual(len(ka_cmds), 1, cmds)
+            c = ka_cmds[0]
+            # 不再保留「已经运行就跳过」的分支；旧进程活着也要 kill 后重启
+            self.assertNotIn("already", c)
+            self.assertIn('kill -0 "$P" 2>/dev/null; then kill "$P" 2>/dev/null; sleep 1; fi;', c)
+            self.assertIn("rm -f %s;" % mod.EAP_PID, c)
+            self.assertIn("setsid /bin/sh %s" % mod.EAP_SH, c)
+            steps = {s["step"]: s for s in res["steps"]}
+            self.assertIn("重启 eap-keepalive 常驻（加载新脚本）", steps)
+            self.assertTrue(steps["重启 eap-keepalive 常驻（加载新脚本）"]["ok"])
+            self.assertNotIn("启动 eap-keepalive 常驻", steps)
+
+    def test_apply_step_rejects_legacy_already_output(self):
+        cmds = []
+        responses = []
+
+        def fake_ssh(cmd, timeout=90):
+            cmds.append(cmd)
+            if "--once" in cmd:
+                return True, "VAPI_autopilot,Enhanced\nFEATURE_dasLaneSupportSystemEnabled,true\n", ""
+            if "setsid" in cmd:
+                return True, responses[0], ""
+            if "grep -E '^(VAPI_autopilot|GUI_" in cmd:
+                return True, "VAPI_autopilot,Enhanced\n", ""
+            return True, "ok\n", ""
+
+        for out, want_ok in (("already\n", False), ("launched\n", True), ("disabled\n", True)):
+            responses[:] = [out]
+            with mock.patch.object(eap_mod, "tunnel_up", return_value=True), \
+                    mock.patch.object(eap_mod, "ssh_ok", side_effect=fake_ssh), \
+                    mock.patch("trs_state.set_flag"):
+                res = eap_mod.apply(do_autostart=False)
+            step = [s for s in res["steps"] if s["step"].startswith("重启 eap-keepalive")][0]
+            self.assertEqual(step["ok"], want_ok, (out, res))
+
+    def test_restart_command_kills_old_pid_and_relaunches_new_script(self):
+        cmds, _ = self._apply_cmds(eap_mod)
+        tmpl = [c for c in cmds if "setsid" in c][0]
+        with tempfile.TemporaryDirectory() as td:
+            disabled = os.path.join(td, "disabled")
+            pidf = os.path.join(td, "eap.pid")
+            sh = os.path.join(td, "eap-keepalive.sh")
+            log = os.path.join(td, "eap.log")
+            marker = os.path.join(td, "new.pid")
+            with open(sh, "w", encoding="utf-8") as f:
+                # 与真实 eap-keepalive.sh 一致：启动时写自己的 pid 到 pid 文件
+                f.write('#!/bin/sh\necho $$ > "%s"\necho $$ > "%s"\nsleep 30\n' % (pidf, marker))
+            os.chmod(sh, 0o755)
+
+            old = subprocess.Popen(["/bin/sh", "-c", "sleep 60"])
+            self.addCleanup(lambda: old.poll() is None and old.kill())
+            with open(pidf, "w", encoding="utf-8") as f:
+                f.write(str(old.pid))
+
+            # macOS 没有 setsid，提供等价的 sh 包装让命令原样执行
+            fakebin = os.path.join(td, "bin")
+            os.makedirs(fakebin)
+            with open(os.path.join(fakebin, "setsid"), "w", encoding="utf-8") as f:
+                f.write('#!/bin/sh\nexec "$@"\n')
+            os.chmod(os.path.join(fakebin, "setsid"), 0o755)
+            env = dict(os.environ)
+            env["PATH"] = fakebin + os.pathsep + env.get("PATH", "")
+
+            cmd = (tmpl.replace(eap_mod.EAP_DISABLED, disabled)
+                       .replace(eap_mod.EAP_PID, pidf)
+                       .replace(eap_mod.EAP_SH, sh)
+                       .replace(eap_mod.EAP_LOG, log))
+            r = subprocess.run(["/bin/sh", "-c", cmd], capture_output=True,
+                               text=True, env=env, timeout=30)
+            self.assertEqual(r.returncode, 0, r.stderr)
+            self.assertEqual(r.stdout.strip(), "launched")
+
+            def cleanup_new():
+                try:
+                    with open(pidf, encoding="utf-8") as f:
+                        p = int(f.read().strip())
+                    os.kill(p, 9)
+                except Exception:
+                    pass
+            self.addCleanup(cleanup_new)
+
+            # 旧常驻进程已退出，pid 文件换成新进程，新脚本真的跑起来了
+            old.wait(timeout=10)
+            with open(pidf, encoding="utf-8") as f:
+                newpid = int(f.read().strip())
+            self.assertNotEqual(newpid, old.pid)
+            self.assertFalse(os.path.exists(disabled))
+            deadline = time.time() + 5
+            while time.time() < deadline:
+                content = ""
+                if os.path.exists(marker):
+                    with open(marker, encoding="utf-8") as f:
+                        content = f.read().strip()
+                if content:
+                    break
+                time.sleep(0.05)
+            self.assertTrue(os.path.exists(marker), "新 keepalive 脚本未执行")
+            with open(marker, encoding="utf-8") as f:
+                self.assertEqual(int(f.read().strip()), newpid)
+
+            # disabled 哨兵存在时不杀不启，只回显 disabled
+            open(disabled, "w").close()
+            r2 = subprocess.run(["/bin/sh", "-c", cmd], capture_output=True,
+                                text=True, env=env, timeout=30)
+            self.assertEqual(r2.stdout.strip(), "disabled")
 
 
 if __name__ == "__main__":
