@@ -8,7 +8,7 @@
   summon      ZZctines/tesla-infoz-smart-summon-utils
   fsd         ZZctines/tesla-infoz-fsd-control
 
-六组共用 /var/car-menu/libGUI.patch 等副本，偏移互不重叠：每次下发的都是
+六组共用 /home/tesla/car-menu/libGUI.patch 等副本，偏移互不重叠：每次下发的都是
 「绝对目标字节」，启用/回退只改本组的几处，互不影响。
 每处带 old（原版字节）：下发前在副本上核对，不符即中止（固件变了就是不符）。
 
@@ -22,11 +22,11 @@
 
 FILES = {
     "CG": {"path": "/usr/tesla/UI/lib/libQtCarGUI.so.1.0.0",
-           "copy": "/var/car-menu/libGUI.patch", "svc": "qtcar"},
+           "copy": "/home/tesla/car-menu/libGUI.patch", "svc": "qtcar"},
     "CV": {"path": "/usr/tesla/UI/lib/libQtCarVAPI.so.1.0.0",
-           "copy": "/var/car-menu/libVAPI.patch", "svc": "qtcar-vehicle"},
+           "copy": "/home/tesla/car-menu/libVAPI.patch", "svc": "qtcar-vehicle"},
     "CU": {"path": "/usr/tesla/UI/lib/libQtCarUtils.so.1.0.0",
-           "copy": "/var/car-menu/libUtils.patch", "svc": "qtcar-vehicle"},
+           "copy": "/home/tesla/car-menu/libUtils.patch", "svc": "qtcar-vehicle"},
 }
 
 XPIN = "/sys/kernel/security/xpin/enforce"

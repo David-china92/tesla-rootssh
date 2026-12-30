@@ -49,7 +49,7 @@ class TestB1B2WebcamFull(unittest.TestCase):
                 return True, "run: qtcar-carserver: (pid 123) 10s\n", ""
             if "sv stop " in cmd:
                 return True, "stopped\n", ""
-            if "mkdir -p /var/car-menu" in cmd:
+            if "mkdir -p /home/tesla/car-menu" in cmd:
                 return True, "ok\n", ""
             if "awk -v t=" in cmd and '{print "m"}' in cmd:
                 return True, "", ""
@@ -322,14 +322,25 @@ class TestM2M3M6Fixes(unittest.TestCase):
     def test_restore_skips_duplicate_live_and_warns_noelon_conflict(self):
         called = []
         fake_state = {"mcu": 1, "live": 1, "groups": ["noelon"]}
+        restarted = []
         with mock.patch.object(restore.trs_state, "get", return_value=fake_state), \
                 mock.patch.object(restore.mcu_mod, "tunnel_up", return_value=True), \
-                mock.patch.object(restore.mcu_mod, "apply", side_effect=lambda: (called.append("mcu") or {"ok": True, "msg": "ok"})), \
-                mock.patch.object(restore, "_live", side_effect=lambda: (called.append("live") or {"ok": True, "msg": "ok"})), \
-                mock.patch.object(restore.car_patch, "apply_noelon", side_effect=lambda: (called.append("noelon") or {"ok": True, "msg": "ok"})):
+                mock.patch.object(restore.mcu_mod, "legacy_cleanup",
+                                  return_value={"ok": True, "skipped": True, "mounts": [],
+                                                "removed": False, "detail": ""}), \
+                mock.patch.object(restore, "_detect_custom", return_value={}), \
+                mock.patch.object(restore.mcu_mod, "apply", side_effect=lambda **kw: (called.append("mcu") or {
+                    "ok": True, "msg": "ok",
+                    "services": ["qtcar-carserver", "qtcar", "hermes-livestream"]})), \
+                mock.patch.object(restore, "_live", side_effect=lambda **kw: (called.append("live") or {"ok": True, "msg": "ok"})), \
+                mock.patch.object(restore.car_patch, "apply_noelon", side_effect=lambda: (called.append("noelon") or {"ok": True, "msg": "ok"})), \
+                mock.patch.object(restore, "_restart_services_once", side_effect=lambda svcs: (restarted.append(set(svcs)) or {"ok": True, "msg": "ok"})), \
+                mock.patch.object(restore, "_restore_post_restart", return_value={"ok": True, "msg": "ok"}):
             res = restore.restore()
 
+        # noelon 必须在 A 区（mcu/live）之后：先跑会污染 /tmp/hl_run.orig 备份
         self.assertEqual(called, ["mcu", "noelon"])
+        self.assertEqual(restarted, [{"qtcar-carserver", "qtcar", "hermes-livestream"}])
         self.assertTrue(res["ok"])
         self.assertTrue(res.get("warnings"))
         self.assertIn("冲突提示", res["msg"])
@@ -496,7 +507,7 @@ class TestAgyReviewFixes(unittest.TestCase):
             res = mcu_mod.apply(patches=patches)
 
         self.assertTrue(res["ok"], res)
-        want = "mkdir -p /var/car-menu && printf '%%s' '4660' > %s" % mcu_mod.NOFLASH_OFF
+        want = "mkdir -p /home/tesla/car-menu && printf '%%s' '4660' > %s" % mcu_mod.NOFLASH_OFF
         self.assertTrue(any(want in c for c in cmds), cmds)
 
     def test_reloc_if_unknown_skips_missing_copy_and_hits_cache(self):
@@ -878,6 +889,7 @@ class TestSync5e2e086(unittest.TestCase):
         with mock.patch.object(car_patch, "_layout", return_value=layout), \
                 mock.patch.object(car_patch, "_probe", side_effect=fake_probe), \
                 mock.patch.object(car_patch, "ssh_ok", side_effect=fake_ssh), \
+                mock.patch.object(car_patch.mcu_mod, "ssh_ok", side_effect=fake_ssh), \
                 mock.patch.object(car_patch, "tunnel_up", return_value=True), \
                 mock.patch.object(car_patch, "_note_group", side_effect=note), \
                 mock.patch.object(car_patch, "_enabled_groups_state", side_effect=lambda: set(enabled)), \

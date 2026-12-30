@@ -39,7 +39,7 @@ sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import mcu_mod  # noqa: E402
 import lane_smooth_data as LSD  # noqa: E402
 
-CM = "/var/car-menu"
+CM = "/home/tesla/car-menu"
 LIB = "/usr/tesla/UI/lib/libApVizGodot.so.1.0.0"
 ZIP = "/usr/tesla/UI/assets/ap_visualization.zip"
 CA = CM + "/libApVizGodot.patch"
@@ -1002,6 +1002,26 @@ def apply(do_restart=True, side=2):
         return fail("解析 zip 失败：%s" % zerr)
     step("算写入表", True, "ELF 头 8 KB；zip 4 个条目：%s" % "; ".join(zinfo))
 
+    # 2b) 清理未被挂载的旧副本：/home 持久副本可能残留上次构建（尤其跨固件 OTA）的
+    # .patch（约 122 MB）/.new（约 128 MB），不先删旧副本既会占空间（克隆到一半可能
+    # No space left on device），也可能让旧固件副本被误用。此时旧挂载层已在第 1 步
+    # 清掉，apviz 跑的是原版库，删除旧副本不影响画面。
+    if nl2 != 0:
+        step("清理旧副本", False, "仍有 %d 层旧挂载未清，无法安全删除旧副本" % nl2)
+        return fail("旧挂载仍有 %d 层未清，已中止（未删除任何旧副本）" % nl2)
+    # 同时清理老版本遗留的 /var/car-menu（释放 /var 空间，避免旧挂载源错位）
+    lg = mcu_mod.legacy_cleanup()
+    step("清理旧路径 /var/car-menu", bool(lg.get("ok")),
+         (lg.get("detail") or ("已清理" if lg.get("removed") else "无残留"))[:160])
+    if not lg.get("ok"):
+        return fail("旧路径 /var/car-menu 清理失败（仍有旧挂载或无法删除）：%s"
+                    % (lg.get("detail") or ""))
+    ok, o, e = ssh_ok("rm -f %s %s %s %s && echo CLEANED" % (CA, CZ, NA, NZ), timeout=60)
+    cleaned = bool(ok and "CLEANED" in (o or ""))
+    step("清理旧副本", cleaned, (o or e).strip()[:120])
+    if not cleaned:
+        return fail("清理旧 SR 副本失败：%s" % ((e or o or "").strip()[:160]))
+
     # 3) 车机上克隆两份副本（拷的是原版，此刻 apviz 还在跑）
     ok, o, e = ssh_ok("mkdir -p %s; cp -f %s %s && chmod 644 %s && "
                       "cp -f %s %s && chmod 644 %s && echo COPIED"
@@ -1062,14 +1082,21 @@ def apply(do_restart=True, side=2):
     if not ok:
         return fail("落位失败：%s" % e)
 
+    # remount,bind,exec 失败时回滚刚挂上的层（避免留下 noexec 层阻断库加载）
     ok, o, e = ssh_ok("sv stop %s 2>/dev/null; sleep 2; "
-                      "mount --bind %s %s && mount -o remount,bind,exec,nosuid,nodev %s && "
-                      "mount --bind %s %s && echo MOUNTED"
-                      % (SVC, CA, LIB, LIB, CZ, ZIP), timeout=120)
-    step("停 apviz → bind-mount", ok and "MOUNTED" in (o or ""), (o or e).strip()[:120])
-    if not ok:
+                      "if mount --bind %s %s; then "
+                      "if mount -o remount,bind,exec,nosuid,nodev %s; then "
+                      "if mount --bind %s %s; then echo MOUNTED; "
+                      "else umount %s 2>/dev/null; echo ZIP_MOUNT_FAIL; fi; "
+                      "else umount %s 2>/dev/null; echo REMOUNT_FAIL; fi; "
+                      "else echo LIB_MOUNT_FAIL; fi"
+                      % (SVC, CA, LIB, LIB, CZ, ZIP, LIB, LIB), timeout=120)
+    mounted_ok = bool(ok and "MOUNTED" in (o or ""))
+    step("停 apviz → bind-mount", mounted_ok, (o or e).strip()[:120])
+    if not mounted_ok:
         _svc_restart(wait=3)        # 挂载挂了也要把 apviz 拉回来，别让画面空着
-        return fail("bind-mount 失败（已重新拉起 apviz）：%s" % e)
+        return fail("bind-mount 失败（已重新拉起 apviz）：%s"
+                    % ((o or e or "").strip()[:160]))
 
     if do_restart:
         ok, det = _svc_restart(wait=6)
@@ -1125,6 +1152,10 @@ def revert():
 
     ok, o, e = ssh_ok("rm -f %s %s %s %s && echo CLEANED" % (CA, CZ, NA, NZ), timeout=60)
     step("删除副本", ok and "CLEANED" in (o or ""), (o or e).strip()[:80])
+    lg = mcu_mod.legacy_cleanup()
+    if lg.get("mounts") or lg.get("removed") or not lg.get("ok"):
+        step("清理旧路径 /var/car-menu", bool(lg.get("ok")),
+             (lg.get("detail") or "")[:160])
 
     ok, det = _svc_restart(wait=6)
     step("起 apviz", ok, det)

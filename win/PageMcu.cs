@@ -81,7 +81,7 @@ internal static class PageMcu
         var pb = new Panel { Location = new Point(8, 20), Width = 1060, Height = 200 };
         gb.Controls.Add(pb);
 
-        var subB = Ui.Sub1("各库补丁组共用 /var/car-menu/libGUI.patch 等副本；同偏移共用条目（如 extras / drivemodes 重叠的函数）"
+        var subB = Ui.Sub1("各库补丁组共用 /home/tesla/car-menu/libGUI.patch 等副本；同偏移共用条目（如 extras / drivemodes 重叠的函数）"
                          + "按同一目标字节幂等处理，回滚时保留其它组仍在用的共用字节；每次下发都是绝对目标字节并先核对原版字节，"
                          + "不符即中止；fsd-cn 下无法 100% 确认的条目安全跳过并在结果中列出。");
         subB.Location = new Point(0, 0); subB.MaximumSize = new Size(1040, 0); pb.Controls.Add(subB);
@@ -224,7 +224,9 @@ internal static class PageMcu
         ge.Controls.Add(pe);
 
         var subE = Ui.Sub1("车机重启后 bind-mount / xpin / 标志文件全丢，但 /home 保留：本页每次启用都会记进 "
-                         + "/home/tesla/.trs_state.json，重启后点这里照单重放（哨兵回放 / 能力全放开 / 库补丁组 / SR / EAP）。");
+                         + "/home/tesla/.trs_state.json，重启后点这里照单重放（哨兵回放 / 能力全放开 / 库补丁组 / SR / EAP）。"
+                         + "所有 QtCar 补丁写完后统一重启受影响服务一次，不再每个补丁组重启；"
+                         + "自定义组件按车机上是否安装自动检测并恢复：Tailscale、车辆模型/全屏 UI、AllPlay。");
         subE.Location = new Point(0, 0); subE.MaximumSize = new Size(1040, 0); pe.Controls.Add(subE);
 
         var bRestoreStat = Ui.Btn("查看记录", 100); bRestoreStat.Location = new Point(0, 48); pe.Controls.Add(bRestoreStat);
@@ -234,7 +236,8 @@ internal static class PageMcu
 
         // ═══════════════ 底部说明 ═══════════════
         y += 8;
-        var note = Ui.Sub1("注意：xpin、bind-mount、标志文件 / 补丁副本在车机重启后失效，重启后需重跑；"
+        var note = Ui.Sub1("注意：xpin、bind-mount、标志文件在车机重启后失效，重启后需重跑（补丁副本保留在 /home/tesla/car-menu，"
+                         + "固件升级后会自动校验并清理陈旧副本）；"
                          + "固件升级会覆盖 QtCarServer / libQtCarGUI / libApVizGodot，补丁偏移可能变化，"
                          + "状态会显示「未知」。哨兵回放的实时画面（Live Camera）另有 App 端地区判断，本页不覆盖。");
         note.Location = new Point(20, y); Add(note);
@@ -546,11 +549,16 @@ internal static class PageMcu
         bRestoreStat.Click += async (s, e) => await RunRestore("--status", "正在读取已安装记录…");
         bRestore.Click += async (s, e) =>
         {
-            await RunRestore("--restore", "正在按记录重放已装补丁（bind-mount / 库补丁 / SR / EAP）…", 300000);
+            await RunRestore("--restore", "正在按记录重放已装补丁并恢复自定义组件（全屏模型可能需约 1 分钟）…", 600000);
             await RunA("--status", "刷新状态…");
             await RefreshCg(true);
             await RefreshSr(true);
             await RunEap("--status", "刷新状态…");
+            var mmHook = PageModelManager.RefreshHook;
+            if (mmHook != null)
+            {
+                try { await mmHook(); } catch { }
+            }
         };
 
         return root;
@@ -815,6 +823,16 @@ internal static class PageMcu
             }
             int sr = st.TryGetProperty("sr", out var sv) && sv.ValueKind == JsonValueKind.Number ? sv.GetInt32() : 0;
             sb.Append("SR 增强：").Append(sr > 0 ? "门限 ≥ " + sr + " 条" : "未记录");
+            if (r.TryGetProperty("custom", out var cu) && cu.ValueKind == JsonValueKind.Object)
+            {
+                bool ts = cu.TryGetProperty("tailscale", out var tv) && tv.ValueKind == JsonValueKind.True;
+                bool mm = cu.TryGetProperty("model", out var mv) && mv.ValueKind == JsonValueKind.True;
+                bool ap = cu.TryGetProperty("allplay", out var av) && av.ValueKind == JsonValueKind.True;
+                sb.AppendLine();
+                sb.Append("自定义组件（自动探测）：Tailscale ").Append(ts ? "已检测到" : "未检测到");
+                sb.Append("   车辆模型/全屏 UI ").Append(mm ? "已检测到" : "未检测到");
+                sb.Append("   AllPlay ").Append(ap ? "已检测到" : "未检测到");
+            }
             return sb.ToString();
         }
         catch { return Friendly(raw); }

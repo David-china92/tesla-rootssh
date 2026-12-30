@@ -494,6 +494,8 @@ class TestStatusRevertRuntime(unittest.TestCase):
             with mock.patch.object(SR, "tunnel_up", return_value=True), \
                     mock.patch.object(SR, "ssh_ok",
                                       side_effect=lambda c, timeout=90: (True, "CLEANED\n", "")), \
+                    mock.patch.object(SR.mcu_mod, "ssh_ok",
+                                      side_effect=lambda c, timeout=90: (True, "CLEANED\n", "")), \
                     mock.patch.object(SR, "_clear_layers",
                                       return_value=(0, prof["orig_lib"], prof["orig_zip"], "")), \
                     mock.patch.object(SR, "_svc_restart", return_value=(True, "run: apviz")), \
@@ -509,6 +511,8 @@ class TestStatusRevertRuntime(unittest.TestCase):
 
         with mock.patch.object(SR, "tunnel_up", return_value=True), \
                 mock.patch.object(SR, "ssh_ok",
+                                  side_effect=lambda c, timeout=90: (True, "CLEANED\n", "")), \
+                mock.patch.object(SR.mcu_mod, "ssh_ok",
                                   side_effect=lambda c, timeout=90: (True, "CLEANED\n", "")), \
                 mock.patch.object(SR, "_clear_layers", return_value=(0, "11" * 32, "22" * 32, "")), \
                 mock.patch.object(SR, "_svc_restart", return_value=(True, "run: apviz")), \

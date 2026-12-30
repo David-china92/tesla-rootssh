@@ -683,7 +683,7 @@ extension Backend {
     }
 
     func restoreRun() async {
-        restoreBusy = true; restoreMsg = "正在按记录重放已装补丁…"
+        restoreBusy = true; restoreMsg = "正在按记录重放已装补丁并恢复自定义组件（全屏模型可能需约 1 分钟）…"
         defer { restoreBusy = false }
         let (_, o) = await pyScript("restore.py", ["--restore"])
         restoreMsg = Backend.mcuFriendly(o)
@@ -691,6 +691,7 @@ extension Backend {
         await cgRefresh()
         await srRefresh()
         await eapRefresh()
+        await mmRefresh()
     }
 
     /// 拉车机上的 QtCarServer 到本机并重新定位补丁偏移（换固件后用）。
@@ -1660,7 +1661,7 @@ struct MCUView: View {
                 // ───────────────────────── B. 库补丁组
                 GroupBox {
                     VStack(alignment: .leading, spacing: 10) {
-                        Text("八组共用 /var/car-menu/libGUI.patch 等副本；同偏移共用条目（如 extras / drivemodes 重叠的函数）"
+                        Text("八组共用 /home/tesla/car-menu/libGUI.patch 等副本；同偏移共用条目（如 extras / drivemodes 重叠的函数）"
                              + "按同一目标字节幂等处理，回滚时保留其它组仍在用的共用字节；每次下发都是绝对目标字节并先核对原版字节，"
                              + "不符即中止；fsd-cn 下无法 100% 确认的条目会安全跳过并在结果中明确列出。")
                             .font(.caption).foregroundStyle(.secondary)
@@ -1848,7 +1849,9 @@ struct MCUView: View {
                 GroupBox {
                     VStack(alignment: .leading, spacing: 12) {
                         Text("车机重启后 bind-mount / xpin / 标志文件全丢，但 /home 保留：每次启用都会记进 "
-                             + "/home/tesla/.trs_state.json，重启后点这里照单重放（哨兵回放 / 能力全放开 / 库补丁组 / SR / EAP）。")
+                             + "/home/tesla/.trs_state.json，重启后点这里照单重放（哨兵回放 / 能力全放开 / 库补丁组 / SR / EAP）。"
+                             + "所有 QtCar 补丁写完后统一重启受影响服务一次，不再每个补丁组重启；"
+                             + "自定义组件按车机上是否安装自动检测并恢复：Tailscale、车辆模型/全屏 UI、AllPlay。")
                             .font(.caption).foregroundStyle(.secondary)
                         HStack(spacing: 10) {
                             Button { Task { await backend.restoreShow() } } label: {
@@ -1873,7 +1876,8 @@ struct MCUView: View {
                     }.padding(6)
                 } label: { Label("E. 车机重启后一键恢复", systemImage: "clock.arrow.circlepath") }
 
-                Text("注意：xpin、bind-mount、标志文件 / 补丁副本在车机重启后失效，重启后需重跑；"
+                Text("注意：xpin、bind-mount、标志文件在车机重启后失效，重启后需重跑（补丁副本保留在 /home/tesla/car-menu，"
+                     + "固件升级后会自动校验并清理陈旧副本）；"
                      + "固件升级会覆盖 QtCarServer / libQtCarGUI / libApVizGodot，补丁偏移可能变化，"
                      + "先看上面的状态是否「未知」。哨兵回放的实时画面（Live Camera）另有 App 端地区判断，本页不覆盖。")
                     .font(.caption2).foregroundStyle(.secondary)
