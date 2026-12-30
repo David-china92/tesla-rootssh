@@ -206,6 +206,11 @@ class TestTablesAndCodePage(unittest.TestCase):
         self.assertTrue(ins)
         pos = SR.FSD_CN_CODE
         bad = []
+        bad_abs = []
+        bad_align = []
+        forbidden_mnemonic = re.compile(
+            r"^(v[a-z0-9]+|andn|bextr|blsi|blsmsk|blsr|bzhi|mulx|pdep|pext|"
+            r"rorx|sarx|shlx|shrx|tzcnt|lzcnt|movbe)$")
         ext_targets = set()
         expected_ext = {
             0x186850,  # original (drawLaneLine)
@@ -223,10 +228,37 @@ class TestTablesAndCodePage(unittest.TestCase):
             if va != pos:
                 self.fail("disassembly gap/overlap at 0x%x (expected 0x%x)" % (va, pos))
             pos += len(bs)
-            mnemonic = txt.split()[0] if txt.split() else ""
-            if (bs[0] in (0xC4, 0xC5) or re.match(r"^v[a-z]", mnemonic)
-                    or "ymm" in txt or "zmm" in txt or re.search(r"\bk[0-7]\b", txt)):
+            operand_text = txt.split("#", 1)[0]
+            toks = operand_text.split()
+            mnemonic = toks[0] if toks else ""
+            if (bs[0] in (0xC4, 0xC5, 0x62) or forbidden_mnemonic.match(mnemonic)
+                    or "ymm" in operand_text or "zmm" in operand_text
+                    or re.search(r"\bk[0-7]\b", operand_text)):
                 bad.append((hex(va), bs.hex(), txt))
+            # 禁止任何非 RIP 相对的绝对地址操作数（拦截 -fno-pie 的 32/32S 绝对寻址）
+            for expr in re.findall(r"\[([^\]]*)\]", operand_text):
+                am = re.fullmatch(r"\s*(?:ds:)?0x([0-9a-f]+)\s*", expr)
+                if am and 0x200000 <= int(am.group(1), 16) <= 0x290000:
+                    bad_abs.append((hex(va), bs.hex(), txt))
+            if mnemonic in ("movaps", "movdqa", "movapd"):
+                for expr in re.findall(r"\[([^\]]*)\]", operand_text):
+                    e = expr.strip()
+                    if e.startswith("rsp"):
+                        off = 0 if e == "rsp" else int(e.split()[2], 16) * (1 if "+" in e else -1)
+                        # second wrapper 经 call 进入：wrapper rsp = caller rsp - 8，
+                        # 所以 [rsp+8] 恰好是 caller 对齐的 [rsp]（原指令本身就是 movaps [rsp]）。
+                        if not (off % 16 == 0 or
+                                (va == LSD.FSD_CN_SYMBOLS["second"] and off == 8)):
+                            bad_align.append((hex(va), txt, off))
+                    elif e.startswith("rip"):
+                        disp = int(re.search(r"[+-] 0x([0-9a-f]+)", e).group(1), 16)
+                        if e.split()[1] == "-":
+                            disp = -disp
+                        tgt = va + len(bs) + disp
+                        if tgt % 16:
+                            bad_align.append((hex(va), txt, tgt))
+                    else:
+                        bad_align.append((hex(va), txt, "unexpected base"))
             if bs[0] in (0xE8, 0xE9) and len(bs) == 5:
                 tgt = va + 5 + struct.unpack_from("<i", bs, 1)[0]
                 if not (SR.FSD_CN_CODE <= tgt < SR.FSD_CN_CODE + SR.FSD_CN_CODE_SIZE):
@@ -239,12 +271,52 @@ class TestTablesAndCodePage(unittest.TestCase):
                 rip_targets.append((va, va + len(bs) + disp))
         self.assertEqual(pos, SR.FSD_CN_CODE + SR.FSD_CN_CODE_SIZE)
         self.assertEqual(bad, [])
+        self.assertEqual(bad_abs, [])
+        self.assertEqual(bad_align, [])
         self.assertEqual(ext_targets, expected_ext)
         self.assertGreater(len(rip_targets), 50)
         for va, tgt in rip_targets:
             ok = (LSD.FSD_CN_STATE <= tgt < LSD.FSD_CN_STATE + LSD.FSD_CN_STATE_SIZE or
                   SR.FSD_CN_CODE <= tgt < SR.FSD_CN_CODE + SR.FSD_CN_CODE_SIZE)
             self.assertTrue(ok, "bad rip-relative access at 0x%x -> 0x%x" % (va, tgt))
+
+    def test_map_side_wrappers_use_r12d_count(self):
+        text = _disasm_code_page(LSD.fsd_cn_code_bytes())
+        if text is None:
+            self.skipTest("llvm-objdump not available")
+        ins = _parse_disasm(text, SR.FSD_CN_CODE)
+        by_va = {va: re.sub(r"\s+", " ", txt).strip() for va, _bs, txt in ins}
+        for name in ("map_side1", "map_side2"):
+            va = LSD.FSD_CN_SYMBOLS[name]
+            seq = " | ".join(by_va[a] for a in sorted(by_va)
+                             if va <= a < va + 0x20)
+            self.assertIn("mov r9d, r12d", seq, name)
+            self.assertNotIn("mov r9d, ebx", seq, name)
+            self.assertNotIn("mov r9d, ebp", seq, name)
+
+    def test_relative_jump_ddpatch_targets_unchanged(self):
+        """所有 0f8x->e9 与 7x->eb 的 jcc 改写，跳转目标 VA 必须与改写前完全相同。"""
+        checked = 0
+        for prof in (SR.PROFILE_ORIG, SR.PROFILE_FSD_CN):
+            for name, off, oldhex, newhex in prof["ddpatch"]:
+                old = bytes.fromhex(oldhex)
+                new = bytes.fromhex(newhex)
+                if len(old) == 6 and old[0] == 0x0F and 0x80 <= old[1] <= 0x8F and new[0] == 0xE9:
+                    old_t = off + 6 + struct.unpack_from("<i", old, 2)[0]
+                    new_t = off + 5 + struct.unpack_from("<i", new, 1)[0]
+                    self.assertEqual(old_t, new_t, (prof["id"], name))
+                    checked += 1
+                elif len(old) == 2 and 0x70 <= old[0] <= 0x7F and new[0] == 0xEB:
+                    old_t = off + 2 + struct.unpack_from("<b", old, 1)[0]
+                    new_t = off + 2 + struct.unpack_from("<b", new, 1)[0]
+                    self.assertEqual(old_t, new_t, (prof["id"], name))
+                    checked += 1
+        self.assertGreaterEqual(checked, 4)
+        # 明确锁住 #23 C2 修复：VA 0x19545d + 5 + 0x9a == 0x1954fc
+        p = SR.PROFILE_FSD_CN
+        rec = [x for x in p["ddpatch"] if x[0] == "23 C2"][0]
+        self.assertEqual(rec[3], "e99a00000090")
+        self.assertEqual(0x19445D + 0x1000 + 5 + 0x9A, 0x1954FC)
 
 
 class TestZipRules(unittest.TestCase):

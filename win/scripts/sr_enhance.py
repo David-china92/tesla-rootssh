@@ -70,7 +70,7 @@ FSD_CN_CODE_SIZE = LSD.FSD_CN_CODE_SIZE
 FSD_CN_STATE_SIZE = LSD.FSD_CN_STATE_SIZE
 FSD_CN_LIB_NEW_SIZE = FSD_CN_CODE + FSD_CN_CODE_SIZE
 FSD_CN_ZIP_NEW_SIZE = 125466891
-FSD_CN_NEW_LIB = "570eb85a0781fdf532d322245992b634e8afb25a06a04dcef5e8834302368721"
+FSD_CN_NEW_LIB = "67b33ce44ce2ed502bf35a9f725c759804360887af1fca46898005e7cd72a4e5"
 
 # 上游 _build_ca.py 的 dd 补丁（文件偏移 + 原字节 + 新字节）
 DDPATCH = [
@@ -126,7 +126,7 @@ FSD_CN_DDPATCH = [
     ("20 showBev",   0x15cda0, "80bf492c0000000f57c07441", "b80000803f660f6ec0c39090"),
     ("22 C1a",       0x147953, "0f97c2", "b20190"),
     ("22 C1b",       0x147956, "83f001", "83c801"),
-    ("23 C2",        0x19445d, "0f8699000000", "e99900000090"),
+    ("23 C2",        0x19445d, "0f8699000000", "e99a00000090"),
     ("24 D",         0x162df8, "e84378f3ff", "0f57c09090"),
     ("25 B1",        0x17f512, "7434", "9090"),
     ("25 B2",        0x1ebfeb, "83f001", "31c090"),
@@ -144,7 +144,7 @@ FSD_CN_DDPATCH = [
 ]
 
 # fsd-cn 的 10 处 hook（寄存器分配/栈槽与上游不同：ctx 在 rbx、右权重槽 0x58、
-# theme alpha 槽 0xbc、map_side 循环计数 ebx/ebp、second 用 xmm8）
+# theme alpha 槽 0xbc、map_side 两循环的 existing_count 都在 r12d、second 用 xmm8）
 FSD_CN_HOOKS = [
     (0x148650, "415741564155", "draw_frame", True, ""),
     (0x14886b,
@@ -905,8 +905,10 @@ def apply(do_restart=True, side=2):
     nl = int(st.get("MTA") or 0)
     nz = int(st.get("MTB") or 0)
     if nl or nz:
-        ok, det = _svc_restart(wait=2)          # 停 2 秒再清层
-        step("旧挂载在 → 停 apviz 清层", True, det)
+        # 先真正停掉 apviz，避免服务器重启后仍 mmap 占用 .so 导致 umount EBUSY
+        ok, o, e = ssh_ok("sv stop %s 2>/dev/null; sleep 2; echo STOPPED" % SVC, timeout=60)
+        step("旧挂载在 → 停 apviz 清层", ok and "STOPPED" in (o or ""),
+             (o or e).strip()[:120])
     nl2, hl, hz, cerr = _clear_layers()
     if cerr:
         step("清旧挂载", False, cerr)
