@@ -71,6 +71,15 @@ SSH=/usr/bin/ssh
 KEY=/home/tesla/.ssh/id_rev
 CONF=/home/tesla/.ssh/sshd_tesla.conf
 echo "=== revwatch start $(date) ===" >> "$LOG"
+is_priv() {
+  case "$1" in
+    10.*|192.168.*|169.254.*|172.1[6-9].*|172.2[0-9].*|172.3[0-1].*) return 0 ;;
+    *) return 1 ;;
+  esac
+}
+route_dev() {
+  ip route get "$1" 2>/dev/null | awk '{for(i=1;i<=NF;i++) if($i=="dev"){print $(i+1); exit}}'
+}
 while true; do
   mkdir -p /var/run/sshd
   chmod 755 /var/run/sshd 2>/dev/null
@@ -79,12 +88,25 @@ while true; do
   fi
   # 优先用 ARP 表里电脑 MAC 对应的当前 IP，再试常见地址
   CAND=""
-  IPMAC=$(ip neigh 2>/dev/null | awk '$5=="__PC_MAC__" {print $1}' | head -1)
+  IPMAC=$(ip neigh 2>/dev/null | awk '$5=="__PC_MAC__" && $NF!="FAILED" && $NF!="INCOMPLETE" {print $1}' | head -1)
   [ -n "$IPMAC" ] && CAND="$IPMAC "
   CAND="$CAND __PC_IPS__ 192.168.137.1"
+  TRIED=0
+  SEEN=" "
   for H in $CAND; do
     [ -n "$H" ] || continue
-    echo "$(date) try $H" >> "$LOG"
+    case "$SEEN" in *" $H "*) continue ;; esac
+    SEEN="$SEEN$H "
+    DEV=""
+    if is_priv "$H"; then
+      DEV=$(route_dev "$H")
+      # 私网 IP 走蜂窝口(eth0.2 等)或无路由时注定不可达，跳过避免 24x7 骚扰 4G 基带并刷写 /home 日志
+      case "$DEV" in
+        ""|eth0.2|eth0.2:*|rmnet*|wwan*|ppp*) continue ;;
+      esac
+    fi
+    TRIED=1
+    echo "$(date) try $H (dev=${DEV:-wan})" >> "$LOG"
     "$SSH" -N -T -i "$KEY" -p 2222 \
       -o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null \
       -o PreferredAuthentications=publickey -o PubkeyAuthentication=yes \
@@ -97,7 +119,11 @@ while true; do
   if [ -f "$LOG" ] && [ "$(wc -c < "$LOG")" -gt 120000 ]; then
     tail -200 "$LOG" > /tmp/revwatch.trim && cat /tmp/revwatch.trim > "$LOG"
   fi
-  sleep 3
+  if [ "$TRIED" -eq 0 ]; then
+    sleep 15
+  else
+    sleep 3
+  fi
 done
 EOF
 chmod 755 /home/tesla/revwatch.sh.new

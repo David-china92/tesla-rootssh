@@ -119,10 +119,28 @@ SSH=/usr/bin/ssh
 if [ ! -x "$SSH" ]; then SSH=$(command -v ssh 2>/dev/null); fi
 echo "=== revwatch start $(date) hosts=[$HOSTS] port=$PORT ===" >> "$LOG"
 if [ -z "$SSH" ]; then echo "ERROR: ssh client not found" >> "$LOG"; exit 1; fi
+is_priv() {
+  case "$1" in
+    10.*|192.168.*|169.254.*|172.1[6-9].*|172.2[0-9].*|172.3[0-1].*) return 0 ;;
+    *) return 1 ;;
+  esac
+}
+route_dev() {
+  ip route get "$1" 2>/dev/null | awk '{for(i=1;i<=NF;i++) if($i=="dev"){print $(i+1); exit}}'
+}
 while true; do
+  TRIED=0
   for H in $HOSTS; do
     [ -n "$H" ] || continue
-    echo "$(date) try $H:$PORT" >> "$LOG"
+    DEV=""
+    if is_priv "$H"; then
+      DEV=$(route_dev "$H")
+      case "$DEV" in
+        ""|eth0.2|eth0.2:*|rmnet*|wwan*|ppp*) continue ;;
+      esac
+    fi
+    TRIED=1
+    echo "$(date) try $H:$PORT (dev=${DEV:-wan})" >> "$LOG"
     "$SSH" -N -T -i "$KEY" -p "$PORT" \
       -o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null \
       -o PreferredAuthentications=publickey -o PubkeyAuthentication=yes \
@@ -135,7 +153,7 @@ while true; do
   if [ -f "$LOG" ] && [ "$(wc -c < "$LOG")" -gt 120000 ]; then
     tail -200 "$LOG" > /tmp/revwatch.trim && cat /tmp/revwatch.trim > "$LOG"
   fi
-  sleep 3
+  if [ "$TRIED" -eq 0 ]; then sleep 15; else sleep 3; fi
 done
 REVEOF
   sed -i.bak -e "s|@HOSTS@|$REV_HOSTS|g" -e "s|@PORT@|$REV_PORT|g" "$H/revwatch.sh" 2>/dev/null

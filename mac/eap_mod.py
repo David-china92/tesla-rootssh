@@ -62,6 +62,7 @@ LOG="$D/eap.log"
 CONF="$D/eap.conf"
 ORIG="$D/original.properties"
 PIDF="%EAP_PID%"
+SNAP="/tmp/eap.snap.$$"
 SDV="/usr/local/bin/sdv"
 LDVS="%LDVS%"
 [ -f "$D/disabled" ] && exit 0
@@ -78,8 +79,12 @@ record_orig() {
   # 否则 revert 无法还原原值；每 5 秒的 keepalive 也会一直白写）
   TMP="/tmp/eap.orig.$$"
   : > "$TMP"
-  "$LDVS" 2>/dev/null | grep -E '^(VAPI_autopilot|FEATURE_[A-Za-z0-9_]+|GUI_actuallySmartSummonAvailable|GUI_useAutopark2),' \\
-      | while IFS=, read -r k v; do [ -n "$k" ] && echo "$k=$v" >> "$TMP"; done
+  if [ -s "$SNAP" ]; then
+    while IFS=, read -r k v _rest; do [ -n "$k" ] && echo "$k=$v" >> "$TMP"; done < "$SNAP"
+  else
+    "$LDVS" 2>/dev/null | grep -E '^(VAPI_autopilot|FEATURE_[A-Za-z0-9_]+|GUI_actuallySmartSummonAvailable|GUI_useAutopark2),' \\
+        | while IFS=, read -r k v _rest; do [ -n "$k" ] && echo "$k=$v" >> "$TMP"; done
+  fi
   if [ -s "$TMP" ]; then
     mv -f "$TMP" "$ORIG"
     log "recorded original -> $ORIG"
@@ -91,8 +96,26 @@ record_orig() {
 
 log() { echo "$(date '+%m-%d %H:%M:%S') $*" >> "$LOG"; }
 
+# 从本轮快照纯 sh 读取 key，零额外 fork / 零重复 LDVS IPC
+getdv() {  # key -> _dv
+  _dv=""
+  [ -s "$SNAP" ] || return 1
+  while IFS=, read -r _k _v _rest; do
+    if [ "$_k" = "$1" ]; then
+      _dv="$_v"
+      return 0
+    fi
+  done < "$SNAP"
+  return 1
+}
+
 setdv() {  # key value
-  cur=$("$LDVS" 2>/dev/null | grep -E "^$1," | head -1 | cut -d, -f2)
+  if [ -s "$SNAP" ]; then
+    getdv "$1"
+    cur="$_dv"
+  else
+    cur=$("$LDVS" 2>/dev/null | grep -E "^$1," | head -1 | cut -d, -f2)
+  fi
   [ "$cur" = "$2" ] && return 0
   "$SDV" "$1" "$2" >/dev/null 2>&1
 }
@@ -135,9 +158,17 @@ vapi_guard() {  # $1 = 当前读到的 VAPI_autopilot 值
 }
 
 once() {
+  # 每轮只调一次 ldvs 抓快照（过滤出关心的键），避免每个开关重复全量导出拖高 QtCarDvServer CPU
+  "$LDVS" 2>/dev/null | grep -E '^(VAPI_autopilot|FEATURE_[A-Za-z0-9_]+|GUI_actuallySmartSummonAvailable|GUI_useAutopark2),' > "$SNAP"
+  if [ ! -s "$SNAP" ]; then
+    rm -f "$SNAP"
+    # QtCarDvServer 刚重启/尚未就绪时跳过本轮，避免空读误消耗 VAPI 退避次数或无效刷 sdv
+    return 0
+  fi
   record_orig
   # 1) VAPI_autopilot：Enhanced / SelfDriving 不动，其它写 Enhanced(2)（带退避）
-  v=$("$LDVS" 2>/dev/null | grep -E '^VAPI_autopilot,' | head -1 | cut -d, -f2)
+  getdv VAPI_autopilot
+  v="$_dv"
   vapi_guard "$v"
   # 2) 必选 EAP 开关
   for kv in %EAP_FEATURES%; do
@@ -154,17 +185,21 @@ once() {
       esac
     done < "$CONF"
   fi
+  rm -f "$SNAP"
   trim
 }
 
 case "$1" in
-  --once) once ;;
+  --once)
+    trap 'rm -f "$SNAP"' EXIT
+    once ;;
   *)
     if [ -f "$PIDF" ]; then
       P=$(cat "$PIDF" 2>/dev/null)
       if [ -n "$P" ] && kill -0 "$P" 2>/dev/null; then exit 0; fi
     fi
     echo $$ > "$PIDF"
+    trap 'rm -f "$PIDF" "$SNAP"' EXIT
     while true; do
       [ -f "$D/disabled" ] && exit 0
       once

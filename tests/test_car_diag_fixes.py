@@ -14,7 +14,10 @@
 import base64
 import json
 import os
+import re
+import subprocess
 import sys
+import tempfile
 import unittest
 from unittest import mock
 
@@ -23,6 +26,7 @@ MAC_DIR = os.path.join(ROOT, "mac")
 WIN_SCRIPTS = os.path.join(ROOT, "win", "scripts")
 sys.path.insert(0, MAC_DIR)
 
+import eap_mod  # noqa: E402
 import mcu_mod  # noqa: E402
 import model_manager as mm  # noqa: E402
 import sr_enhance as SR  # noqa: E402
@@ -318,11 +322,134 @@ class TestCarDiagFixes(unittest.TestCase):
         self.assertIn("webcamInteriorOnlyMode", patch_calls[0][2])
         self.assertTrue(any("remote_photobooth_enabled" in c for c in cmds), cmds)
 
+    def test_eap_keepalive_single_ldvs_snapshot_and_empty_guard(self):
+        ka = eap_mod._keepalive_rendered()
+        with tempfile.TemporaryDirectory() as td:
+            ldvs_bin = os.path.join(td, "ldvs")
+            sdv_bin = os.path.join(td, "sdv")
+            ldvs_calls = os.path.join(td, "ldvs.calls")
+            sdv_calls = os.path.join(td, "sdv.calls")
+            ldvs_data = os.path.join(td, "ldvs.data")
+            snap_prefix = os.path.join(td, "eap.snap.")
+            orig_prefix = os.path.join(td, "eap.orig.")
+
+            with open(ldvs_bin, "w", encoding="utf-8") as f:
+                f.write(f'#!/bin/sh\necho 1 >> "{ldvs_calls}"\ncat "{ldvs_data}"\n')
+            with open(sdv_bin, "w", encoding="utf-8") as f:
+                f.write(f'#!/bin/sh\necho "$1=$2" >> "{sdv_calls}"\n')
+            os.chmod(ldvs_bin, 0o755)
+            os.chmod(sdv_bin, 0o755)
+
+            script = os.path.join(td, "eap-keepalive.sh")
+            src = (ka.replace(eap_mod.EAP_DIR, td)
+                     .replace(eap_mod.EAP_PID, os.path.join(td, "ka.pid"))
+                     .replace(eap_mod.LDVS, ldvs_bin)
+                     .replace(eap_mod.SDV, sdv_bin)
+                     .replace("/tmp/eap.snap.", snap_prefix)
+                     .replace("/tmp/eap.orig.", orig_prefix))
+            with open(script, "w", encoding="utf-8") as f:
+                f.write(src)
+            os.chmod(script, 0o755)
+
+            # 1) 正常快照：每轮只调用 1 次 ldvs，只写回不匹配的开关，并记录 original.properties
+            with open(ldvs_data, "w", encoding="utf-8") as f:
+                f.write("\n".join([
+                    "VAPI_autopilot,Enhanced",
+                    "FEATURE_dasLaneSupportSystemEnabled,true",
+                    "FEATURE_dasDriveOnNavEnabled,false",
+                    "FEATURE_dasDriveOnNavMapsOkay,true",
+                    "FEATURE_enableTeslaLanePositionAlgo,true",
+                    "FEATURE_useWayLaneProb,true",
+                    "FEATURE_actuallySmartSummonEnabled,true",
+                    "FEATURE_teslaAutoparkDisabled,true",
+                    "GUI_actuallySmartSummonAvailable,true",
+                ]) + "\n")
+            p = subprocess.run(["/bin/sh", script, "--once"], capture_output=True, text=True)
+            self.assertEqual(p.returncode, 0, p.stderr)
+            with open(ldvs_calls, encoding="utf-8") as f:
+                self.assertEqual(len(f.read().splitlines()), 1, "每轮应只调 1 次 ldvs")
+            with open(sdv_calls, encoding="utf-8") as f:
+                writes = f.read().splitlines()
+            self.assertEqual(writes, [
+                "FEATURE_dasDriveOnNavEnabled=true",
+                "FEATURE_teslaAutoparkDisabled=false",
+            ])
+            self.assertTrue(os.path.getsize(os.path.join(td, "original.properties")) > 0)
+            self.assertEqual([n for n in os.listdir(td) if n.startswith("eap.snap.")], [])
+
+            # 2) QtCarDvServer 重启导致 ldvs 返回空：直接跳过，不写 sdv、不消耗 VAPI 退避次数
+            open(ldvs_data, "w").close()
+            open(sdv_calls, "w").close()
+            p2 = subprocess.run(["/bin/sh", script, "--once"], capture_output=True, text=True)
+            self.assertEqual(p2.returncode, 0, p2.stderr)
+            with open(sdv_calls, encoding="utf-8") as f:
+                self.assertEqual(f.read().strip(), "")
+            self.assertFalse(os.path.exists(os.path.join(td, ".vapi.retry")))
+
+    def test_revwatch_skips_private_ips_over_cellular_and_allows_wifi_or_wan(self):
+        for rel in ("fixip.template.sh", os.path.join("lvm", "ssh_agent.sh")):
+            for base in (MAC_DIR, WIN_SCRIPTS):
+                with open(os.path.join(base, rel), encoding="utf-8") as f:
+                    txt = f.read()
+                self.assertIn("is_priv()", txt, rel)
+                self.assertIn("route_dev()", txt, rel)
+                self.assertIn("eth0.2|eth0.2:*|rmnet*|wwan*|ppp*", txt, rel)
+
+        with open(os.path.join(MAC_DIR, "fixip.template.sh"), encoding="utf-8") as f:
+            tpl = f.read()
+        m_priv = re.search(r"is_priv\(\) \{.*?\n\}", tpl, re.S)
+        m_rdev = re.search(r"route_dev\(\) \{.*?\n\}", tpl, re.S)
+        self.assertIsNotNone(m_priv)
+        self.assertIsNotNone(m_rdev)
+
+        with tempfile.TemporaryDirectory() as td:
+            fake_bin = os.path.join(td, "bin")
+            os.makedirs(fake_bin)
+            fake_ip = os.path.join(fake_bin, "ip")
+            with open(fake_ip, "w", encoding="utf-8") as f:
+                f.write("""#!/bin/sh
+if [ "$1" = "route" ] && [ "$2" = "get" ]; then
+  case "$3" in
+    192.168.3.1|172.20.10.10|10.0.0.5)
+      echo "$3 via 192.168.20.1 dev eth0.2 src 192.168.20.2" ;;
+    192.168.1.99)
+      echo "$3 dev wlan0 src 192.168.1.50" ;;
+    1.2.3.4)
+      echo "$3 via 192.168.20.1 dev eth0.2 src 192.168.20.2" ;;
+    *)
+      exit 2 ;;
+  esac
+fi
+""")
+            os.chmod(fake_ip, 0o755)
+            probe = os.path.join(td, "probe.sh")
+            with open(probe, "w", encoding="utf-8") as f:
+                f.write("#!/bin/sh\n" + m_priv.group(0) + "\n" + m_rdev.group(0) + "\n" + """
+for H in 192.168.3.1 172.20.10.10 10.0.0.5 192.168.8.8 192.168.1.99 1.2.3.4; do
+  DEV=""
+  if is_priv "$H"; then
+    DEV=$(route_dev "$H")
+    case "$DEV" in
+      ""|eth0.2|eth0.2:*|rmnet*|wwan*|ppp*) continue ;;
+    esac
+  fi
+  echo "DIAL:$H:${DEV:-wan}"
+done
+""")
+            env = dict(os.environ, PATH=fake_bin + ":" + os.environ.get("PATH", ""))
+            r = subprocess.run(["/bin/sh", probe], capture_output=True, text=True, env=env)
+            self.assertEqual(r.returncode, 0, r.stderr)
+            self.assertEqual(r.stdout.splitlines(), [
+                "DIAL:192.168.1.99:wlan0",
+                "DIAL:1.2.3.4:wan",
+            ])
+
     def test_modified_shared_scripts_byte_identical_mac_win(self):
         for rel in (
             "sr_enhance.py",
             "mcu_mod.py",
             "model_manager.py",
+            "eap_mod.py",
             "fixip.template.sh",
             os.path.join("lvm", "ssh_agent.sh"),
         ):
