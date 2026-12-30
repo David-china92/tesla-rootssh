@@ -180,6 +180,15 @@ GROUPS = [
             {"sub": 'SoftwareUpdateManager::gearChanged 置空（挡位切换不再更新更新图标）', "var": 'CG', "off": 41744304, "old": '41554154', "sym": '_ZN21SoftwareUpdateManager11gearChangedEv', "new": 'c3909090'},
         ],
     },
+    {
+        "id": 'fullscreen',
+        "title": '全屏 UI（扩展可视化，无需车辆模型 App）',
+        "desc": '静态放开 libQtCarGUI 的 supportsExtendedAutopilotViz（入口恒 true）与 allowExtendedAutopilotVizForCurrentShiftState（仅改函数内缓存配置判定为恒 1，完整保留倒车/挡位自动收回逻辑）；无需常驻 apviz-modelsd，QtCar 重启不掉全屏，启用/恢复后自动展开。',
+        "patches": [
+            {"sub": 'VehicleUtils::supportsExtendedAutopilotViz 恒 true（全局支持全屏可视化）', "var": 'CG', "off": 57976368, "old": '5553488d64', "sym": '_ZN12VehicleUtils28supportsExtendedAutopilotVizEv', "new": 'b001c39090'},
+            {"sub": 'VehicleUtils::allowExtendedAutopilotVizForCurrentShiftState 缓存配置恒 1（保留挡位/倒车判定）', "var": 'CG', "off": 57976813, "old": '803d155b5a0100744a0fb6051b5b5a01', "sym": '_ZN12VehicleUtils45allowExtendedAutopilotVizForCurrentShiftStateEv', "body_pattern": 'cached_bool_true', "new": 'b8010000009090909090909090909090'},
+        ],
+    },
 ]
 
 BY_ID = {g["id"]: g for g in GROUPS}

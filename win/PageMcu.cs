@@ -614,6 +614,8 @@ internal static class PageMcu
             "按 .dynsym 符号重定位（原版与 fsd-cn 双构建通用）：副驾出风关闭 / 牵引力控制滑块 / 智能换挡 / TLSSC 红绿灯 5 项 / 屏蔽 OTA 更新门控。");
         yield return ("media", "剧场核心 + OTA 图标隐藏（符号定位）",
             "按 .dynsym 符号定位（双构建通用）：剧场可点 / 全挡位播放 / 挡内全屏 3 个判定恒 true；软件更新状态栏/图标更新 3 个 UI 方法置空。");
+        yield return ("fullscreen", "全屏 UI（扩展可视化，无需车辆模型 App）",
+            "静态放开 libQtCarGUI 的 supportsExtendedAutopilotViz（入口恒 true）与 allowExtendedAutopilotVizForCurrentShiftState（仅改函数内缓存配置判定为恒 1，完整保留倒车/挡位自动收回逻辑）；无需常驻 apviz-modelsd，QtCar 重启不掉全屏，启用/恢复后自动展开。");
         yield return ("noelon", "禁用后台服务 / 封堵远程执行面",
             "把车机上实际存在的后台 / 日志 / 直播服务（原版 17 个，fsd-cn 16 个，缺 data-upload-manager）的 run 换成 sleep 桩，并改写 odin 三个网络脚本的参数名，让远程执行链失效。");
     }

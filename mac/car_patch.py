@@ -458,6 +458,39 @@ def _ensure_layout(gid, vars_, force=False):
             continue
         if r["off"] == e["off"]:
             continue
+        body_pat = e.get("body_pattern")
+        if body_pat == "cached_bool_true":
+            # 函数体内的 18 字节缓存布尔模板（cmpb $0,init(%rip); je; movzbl val(%rip),%eax; test %al,%al）：
+            # 内置偏移已匹配时直接沿用；换构建时扫描函数体精确定位，仅改前 16 字节为 mov $1,%eax + nop，
+            # 保留函数前部的挡位/倒车/安全检查，绝不粗暴覆盖函数入口。
+            aoff = mcu_mod._rd(copy, e["off"], len(e["old"]) // 2)
+            if aoff is not None and aoff.hex() in (e["old"].lower(), e["new"].lower()):
+                continue
+            fsize = int(r.get("size") or 0)
+            if fsize < 18:
+                notes.append("%s: 函数体大小异常（%d）" % (sym, fsize))
+                continue
+            body = mcu_mod._rd(copy, r["off"], min(fsize, 4096))
+            if not body or len(body) < 18:
+                notes.append("%s: 读取函数体失败" % sym)
+                continue
+            found_k = None
+            for k in range(len(body) - 17):
+                if (body[k] == 0x80 and body[k + 1] == 0x3d
+                        and body[k + 6] == 0x00 and body[k + 7] == 0x74
+                        and body[k + 9] == 0x0f and body[k + 10] == 0xb6
+                        and body[k + 11] == 0x05
+                        and body[k + 16] == 0x84 and body[k + 17] == 0xc0):
+                    found_k = k
+                    break
+            if found_k is None:
+                notes.append("%s: 函数体内未找到缓存布尔判定模板（不安全，跳过重定位）" % sym)
+                continue
+            m[_pkey(p)] = {
+                "off": r["off"] + found_k,
+                "old": body[found_k:found_k + 16].hex(),
+            }
+            continue
         entry_new = e.get("entry_new")
         if entry_new:
             # 函数体内的指令补丁（如 otahide 的 3 处状态表达式）在新构建上按原偏移找不到；
@@ -943,6 +976,9 @@ def apply_lib(gid, restart=True):
             ok, o, e = ssh_ok("sv restart %s 2>/dev/null || sv start %s 2>/dev/null; sleep 6; "
                               "sv status %s 2>/dev/null | head -1" % (svc, svc, svc), timeout=90)
             steps.append({"step": "重启 %s" % svc, "ok": ok, "detail": (o or e).strip()})
+        if gid == "fullscreen":
+            fok, fdet = set_fullscreen_cluster(True)
+            steps.append({"step": "展开全屏 UI（GUI_clusterStateRequest）", "ok": fok, "detail": fdet})
 
     _note_group(gid, True)
     msg = "已启用「%s」。车机重启后挂载失效，需回本页重跑。" % TITLES[gid]
@@ -1049,8 +1085,33 @@ def revert_lib(gid):
                           % (svc, svc, svc), timeout=90)
         steps.append({"step": "重启 %s" % svc, "ok": ok, "detail": (o or e).strip()})
 
+    if gid == "fullscreen":
+        fok, fdet = set_fullscreen_cluster(False)
+        steps.append({"step": "收回全屏 UI（GUI_clusterStateRequest）", "ok": fok, "detail": fdet})
+
     _note_group(gid, False)
     return {"ok": True, "msg": "已回滚「%s」" % TITLES[gid], "steps": steps}
+
+
+def set_fullscreen_cluster(expanded=True, retries=8):
+    """通知 QtCar 展开或收回扩展可视化面板，并回读 GUI_clusterState。"""
+    target = "Expanded" if expanded else "Collapsed"
+    cmd = (
+        "i=0; st=''; "
+        "while [ $i -lt %d ]; do "
+        "/usr/local/bin/sdv GUI_clusterStateRequest %s >/dev/null 2>&1; "
+        "sleep 1; "
+        "st=$(/usr/local/bin/lv GUI_clusterState 2>/dev/null | tr -d '\\r\\n'); "
+        "case \"$st\" in *%s*) echo \"FS_OK $st\"; exit 0;; esac; "
+        "i=$((i+1)); done; "
+        "echo \"FS_LAST $st\""
+    ) % (max(1, int(retries)), target, target)
+    ok, o, e = ssh_ok(cmd, timeout=max(30, int(retries) * 5 + 15))
+    text = (o or e or "").strip()
+    if ok and "FS_OK" in text:
+        return True, text[-160:]
+    # 即使车在 R 挡/界面刚起未能立即 Expanded，sdv 本身已发出，不阻断静态补丁结果
+    return False, (text or "GUI_clusterState 未返回 %s" % target)[-160:]
 
 
 # ---------------------------------------------------------------- no-elon

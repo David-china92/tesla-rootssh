@@ -350,7 +350,11 @@ def _restore_model():
 
     want_fs = bool(st.get("fullscreen_state"))
     kind = st.get("fullscreen_kind") or ""
-    if want_fs and not st.get("fullscreen_runtime"):
+    static_fs = "fullscreen" in ((trs_state.get() or {}).get("groups") or [])
+    if want_fs and static_fs:
+        steps.append({"step": "恢复全屏 UI", "ok": True,
+                      "detail": "已由 B 区全屏 UI 静态补丁接管，跳过 mcu2ctl 运行态写入"})
+    elif want_fs and not st.get("fullscreen_runtime"):
         if not st.get("helper"):
             w = ("缺少 mcu2ctl 全屏控制组件（helper），已跳过全屏 UI 恢复"
                  "（应用注册与启动不受影响）")
@@ -369,7 +373,7 @@ def _restore_model():
     want_fs = bool(st.get("fullscreen_state"))
     fs_kind = st.get("fullscreen_kind") or ""
     has_helper = bool(st.get("helper"))
-    fs_ok = ((not want_fs) or bool(st.get("fullscreen_runtime"))
+    fs_ok = ((not want_fs) or static_fs or bool(st.get("fullscreen_runtime"))
              or fs_kind == "unsupported" or not has_helper)
     ok = bool(st.get("ok") and st.get("running") and st.get("registered") and fs_ok)
     if ok:
@@ -479,6 +483,8 @@ def restore():
     if post_needed:
         run_step("刷新摄像头标志/开关",
                  lambda: _restore_post_restart(has_mcu, has_live, bool(st.get("webcam_full"))))
+    if "fullscreen" in groups:
+        run_step("展开全屏 UI", _restore_fullscreen_expand)
     if st.get("eap"):
         run_step("EAP 无模块", lambda: eap_mod.apply())
 
@@ -517,6 +523,16 @@ def _live(do_restart=True, defer_restart=False):
     st, ok = mcu_mod.apply_live(do_restart=do_restart, defer_restart=defer_restart)
     return {"ok": ok, "steps": st, "msg": "实时哨兵已恢复" if ok else "实时哨兵恢复失败",
             "services": [mcu_mod.HERMES_SVC] if ok else []}
+
+
+def _restore_fullscreen_expand():
+    """B 区 fullscreen 静态补丁生效后，通知 QtCar 自动展开全屏面板。"""
+    ok, detail = car_patch.set_fullscreen_cluster(True)
+    return {
+        "ok": True,
+        "msg": ("全屏 UI 已自动展开" if ok else "全屏静态补丁已生效（当前未立即展开：%s）" % detail),
+        "steps": [{"step": "展开全屏 UI（GUI_clusterStateRequest）", "ok": ok, "detail": detail}],
+    }
 
 
 def _title(gid):

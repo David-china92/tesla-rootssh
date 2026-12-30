@@ -26,10 +26,13 @@ MAC_DIR = os.path.join(ROOT, "mac")
 WIN_SCRIPTS = os.path.join(ROOT, "win", "scripts")
 sys.path.insert(0, MAC_DIR)
 
+import car_patch  # noqa: E402
 import eap_mod  # noqa: E402
 import mcu_mod  # noqa: E402
 import model_manager as mm  # noqa: E402
+import restore as RS  # noqa: E402
 import sr_enhance as SR  # noqa: E402
+import tesla_groups  # noqa: E402
 
 
 class TestCarDiagFixes(unittest.TestCase):
@@ -444,10 +447,99 @@ done
                 "DIAL:1.2.3.4:wan",
             ])
 
+    def test_fullscreen_group_body_pattern_relocation(self):
+        fs = tesla_groups.BY_ID["fullscreen"]
+        self.assertEqual(len(fs["patches"]), 2)
+        p0, p1 = fs["patches"]
+        self.assertEqual(p0["sym"], "_ZN12VehicleUtils28supportsExtendedAutopilotVizEv")
+        self.assertEqual(p0["new"], "b001c39090")
+        self.assertEqual(p1["sym"], "_ZN12VehicleUtils45allowExtendedAutopilotVizForCurrentShiftStateEv")
+        self.assertEqual(p1.get("body_pattern"), "cached_bool_true")
+        self.assertEqual(len(bytes.fromhex(p1["old"])), 16)
+        self.assertEqual(len(bytes.fromhex(p1["new"])), 16)
+
+        # 换构建时按 cached_bool_true 扫描函数体精确定位，不破坏前部挡位逻辑
+        prefix = bytes([0x90] * 0x40)
+        cached_seq = bytes.fromhex("803d112233440074280fb6055566778884c0")
+        suffix = bytes([0x0f, 0x85, 0x10, 0x00, 0x00, 0x00, 0xc3])
+        fake_body = prefix + cached_seq + suffix
+        saved = {}
+
+        def fake_sym_off(_copy, _lay, sym, n=32):
+            if sym == p0["sym"]:
+                return {"off": 0x1000, "old": "55534883ec" + "00" * 27, "size": 64}, None
+            return {"off": 0x2000, "old": "4154555348" + "00" * 27, "size": len(fake_body)}, None
+
+        def fake_rd(_copy, off, n):
+            if off == p1["off"]:
+                return bytes([0x00] * n)  # 模拟非 fsd-cn 构建：内置偏移不匹配
+            if off == 0x2000:
+                return fake_body[:n]
+            return None
+
+        with mock.patch.object(car_patch, "_layout", return_value={}), \
+                mock.patch.object(car_patch, "_file_sizes", return_value={"CG": "99999999"}), \
+                mock.patch.object(car_patch, "_save_layout", side_effect=lambda x: saved.update(x) or True), \
+                mock.patch.object(car_patch.mcu_mod, "_elf_layout", return_value={"secs": {}, "segs": []}), \
+                mock.patch.object(car_patch.mcu_mod, "_sym_off", side_effect=fake_sym_off), \
+                mock.patch.object(car_patch.mcu_mod, "_rd", side_effect=fake_rd):
+            n, notes = car_patch._ensure_layout("fullscreen", ["CG"], force=True)
+
+        self.assertEqual(n, 2, notes)
+        fmap = saved["fullscreen"]["map"]
+        self.assertEqual(fmap[car_patch._pkey(p0)], {"off": 0x1000, "old": "55534883ec"})
+        self.assertEqual(fmap[car_patch._pkey(p1)], {
+            "off": 0x2000 + 0x40,
+            "old": cached_seq[:16].hex(),
+        })
+
+        # 函数体内不含模板时安全跳过重定位，不写错位置
+        saved2 = {}
+        with mock.patch.object(car_patch, "_layout", return_value={}), \
+                mock.patch.object(car_patch, "_file_sizes", return_value={"CG": "99999999"}), \
+                mock.patch.object(car_patch, "_save_layout", side_effect=lambda x: saved2.update(x) or True), \
+                mock.patch.object(car_patch.mcu_mod, "_elf_layout", return_value={"secs": {}, "segs": []}), \
+                mock.patch.object(car_patch.mcu_mod, "_sym_off", side_effect=fake_sym_off), \
+                mock.patch.object(car_patch.mcu_mod, "_rd", return_value=bytes([0x90] * 64)):
+            n2, notes2 = car_patch._ensure_layout("fullscreen", ["CG"], force=True)
+        self.assertEqual(n2, 1)
+        self.assertNotIn(car_patch._pkey(p1), saved2["fullscreen"]["map"])
+        self.assertTrue(any("未找到缓存布尔判定模板" in s for s in notes2), notes2)
+
+    def test_fullscreen_apply_revert_and_restore_expand(self):
+        # restore() 在 groups 含 fullscreen 时自动调用 _restore_fullscreen_expand
+        events = []
+        with mock.patch.object(RS.mcu_mod, "tunnel_up", return_value=True), \
+                mock.patch.object(RS.trs_state, "get", return_value={"groups": ["fullscreen"]}), \
+                mock.patch.object(RS, "_detect_custom", return_value={"tailscale": False, "model": False, "allplay": False}), \
+                mock.patch.object(RS.mcu_mod, "legacy_cleanup", return_value={"ok": True, "mounts": [], "removed": False}), \
+                mock.patch.object(RS.car_patch, "apply_lib", side_effect=lambda g, restart=True: (
+                    events.append(("apply", g, restart)),
+                    {"ok": True, "msg": "ok", "services": ["qtcar"]},
+                )[1]), \
+                mock.patch.object(RS, "_restart_services_once", side_effect=lambda s: (
+                    events.append(("restart", sorted(s))),
+                    {"ok": True, "msg": "ok", "steps": []},
+                )[1]), \
+                mock.patch.object(RS.car_patch, "set_fullscreen_cluster", side_effect=lambda exp=True: (
+                    events.append(("expand", exp)),
+                    (True, "FS_OK Expanded"),
+                )[1]):
+            res = RS.restore()
+        self.assertTrue(res["ok"], res)
+        self.assertEqual(events, [
+            ("apply", "fullscreen", False),
+            ("restart", ["qtcar"]),
+            ("expand", True),
+        ])
+
     def test_modified_shared_scripts_byte_identical_mac_win(self):
         for rel in (
             "sr_enhance.py",
             "mcu_mod.py",
+            "car_patch.py",
+            "tesla_groups.py",
+            "restore.py",
             "model_manager.py",
             "eap_mod.py",
             "fixip.template.sh",
