@@ -1676,11 +1676,14 @@ def apply(patches=None, do_restart=True):
     steps.append({"step": "创建远程录像标志文件", "ok": ok and "created" in o,
                   "detail": (o or e).strip()})
 
-    # 8) 持久开关
-    ok, o, e = ssh_ok("/usr/local/bin/sdv FEATURE_CamViewerServiceEnabled true && "
-                      "/usr/local/bin/sdv GUI_CamViewerServiceEnabled true && echo sdv_ok", timeout=40)
-    steps.append({"step": "持久开关（sdv）", "ok": ok and "sdv_ok" in (o or ""),
-                  "detail": (o or e).strip()[-300:]})
+    # 8) 持久开关（do_restart=False 时车机服务还没起来，延后到统一重启后再写）
+    if do_restart:
+        ok, o, e = ssh_ok("/usr/local/bin/sdv FEATURE_CamViewerServiceEnabled true && "
+                          "/usr/local/bin/sdv GUI_CamViewerServiceEnabled true && echo sdv_ok", timeout=40)
+        steps.append({"step": "持久开关（sdv）", "ok": ok and "sdv_ok" in (o or ""),
+                      "detail": (o or e).strip()[-300:]})
+    else:
+        steps.append({"step": "持久开关（sdv，延后到统一重启后）", "ok": True, "detail": "deferred"})
 
     # 9) 实时画面（Live Camera）：hermes-livestream 去 factory 门控 + GUI_mobileCameraAccessEnabled
     lsteps, lok = apply_live(do_restart=do_restart)
