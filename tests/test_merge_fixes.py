@@ -167,9 +167,10 @@ class TestB3RevertMounts(unittest.TestCase):
     def test_car_patch_revert_lib_preserves_cg_cv_when_webcam_full_active(self):
         gid = "fsd"
         fake_d = {"bt": {f"{gid}_{i}": p["new"] for i, p in enumerate(car_patch.BY_ID[gid]["patches"])}}
-        with mock.patch.object(car_patch, "_probe",
-                               side_effect=[(fake_d, ""), ({"bt": {}}, ""), ({"bt": {}}, "")]), \
+        with mock.patch.object(car_patch, "_probe", side_effect=[
+                (fake_d, ""), ({"bt": {}}, ""), ({"bt": {}}, "")]), \
                 mock.patch.object(car_patch, "ssh_ok", return_value=(True, "ok", "")), \
+                mock.patch.object(car_patch, "_enabled_groups_state", return_value=set()), \
                 mock.patch.object(car_patch.mcu_mod, "gui_guard_active", return_value=False), \
                 mock.patch.object(car_patch.mcu_mod, "webcam_full_active", return_value=True), \
                 mock.patch.object(car_patch.mcu_mod, "_umount_all") as mock_umount, \
@@ -932,7 +933,7 @@ class TestSync5e2e086(unittest.TestCase):
             "_ZN21SoftwareUpdateManager11gearChangedEv": {"off": 41744304, "old": "c3909090", "size": 10},
         }
 
-        def fake_sym(path, lay, sym):
+        def fake_sym(path, lay, sym, n=None):
             return sym_map[sym], None
 
         # 复制 media 已先打的场景：读到的 old == entry_new/target new，必须从 media/extras 回查原厂 old
@@ -1066,6 +1067,46 @@ class TestSync5e2e086(unittest.TestCase):
             self.assertTrue(car_patch.revert_lib("otahide")["ok"])
             st2 = car_patch.status(["otahide"])
             self.assertEqual(st2["groups"]["otahide"]["state"], "off")
+
+    def test_fsd_cn_profile_shared_entry_4b_and_pure_union_status(self):
+        old_prof = car_patch._PROFILE
+        try:
+            car_patch._PROFILE = "fsd-cn"
+            ot = car_patch._eff_patches("otahide", "fsd-cn")
+            me = car_patch._eff_patches("media", "fsd-cn")
+            # otahide/media 共享 3 处统一 4 字节（old/new 一致），与 main B1 修复对齐
+            for a, b in zip(ot[1:], me[3:]):
+                self.assertEqual((a["var"], a["off"], a["old"], a["new"], a["sym"]),
+                                 (b["var"], b["off"], b["old"], b["new"], b["sym"]))
+                self.assertEqual(len(a["new"]), 8)
+            overlay = {}
+            for p in me:
+                overlay[(p["var"], int(p["off"]))] = p["new"]
+
+            def probe_for(ids):
+                bt = {}
+                for gid in ids:
+                    for i, p in enumerate(car_patch._eff_patches(gid, "fsd-cn")):
+                        bt["%s_%d" % (gid, i)] = overlay.get(
+                            (p["var"], int(p["off"])), p["old"]).lower()
+                return {"bt": bt}
+
+            # 只开 media：otahide 纯并集组不在 trs_state 启用记录 → off，不误报
+            d = probe_for(["media", "otahide"])
+            self.assertEqual(car_patch._classify(car_patch.BY_ID["media"], d, {"media"}), "on")
+            self.assertEqual(car_patch._classify(car_patch.BY_ID["otahide"], d, {"media"}), "off")
+            # 真正启用 otahide 时（extras+media 字节也覆盖全）才算 on
+            self.assertEqual(car_patch._classify(car_patch.BY_ID["otahide"], d,
+                                                 {"media", "otahide"}), "partial")
+            for p in car_patch._eff_patches("extras", "fsd-cn"):
+                overlay[(p["var"], int(p["off"]))] = p["new"]
+            d2 = probe_for(["media", "otahide", "extras"])
+            self.assertEqual(car_patch._classify(car_patch.BY_ID["otahide"], d2,
+                                                 {"media", "extras"}), "off")
+            self.assertEqual(car_patch._classify(car_patch.BY_ID["otahide"], d2,
+                                                 {"media", "extras", "otahide"}), "on")
+        finally:
+            car_patch._PROFILE = old_prof
 
     def test_fixip_cgroup_migration_and_gaveup_ui(self):
         block = ('if [ -d /sys/fs/cgroup/memory/apps ]; then\n'

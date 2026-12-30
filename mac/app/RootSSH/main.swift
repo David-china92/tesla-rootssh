@@ -37,17 +37,25 @@ struct CfgItem: Decodable, Identifiable {
     let key: String; let kind: String; let module: String; let desc: String
     let def: String; let current: String; let initial: String?
     let changed: Bool; let editable: Bool
+    let liveMissing: Bool?; let source: String?
     var id: String { key }
+    var isLiveMissing: Bool { liveMissing == true }
     enum CodingKeys: String, CodingKey {
-        case key, kind, module, desc, current, initial, changed, editable
+        case key, kind, module, desc, current, initial, changed, editable, source
         case def = "default"
+        case liveMissing = "live_missing"
     }
 }
 
 struct CfgDump: Decodable {
     let tunnel: Bool; let offline: Bool
     let total: Int; let editable: Int; let changed: Int
+    let liveMissing: Int?
     let items: [CfgItem]
+    enum CodingKeys: String, CodingKey {
+        case tunnel, offline, total, editable, changed, items
+        case liveMissing = "live_missing"
+    }
 }
 
 struct FileEntry: Decodable, Identifiable {
@@ -327,6 +335,9 @@ extension Backend {
             cfgMsg = "离线：内置配置表已载入，隧道连通后自动读取车机当前值"
         } else {
             cfgMsg = "已读取车机当前值（共 \(dump.total) 项，可改 \(dump.editable)）"
+            if let lm = dump.liveMissing, lm > 0 {
+                cfgMsg += "；本构建缺少 \(lm) 个 catalog 键（当前显示为默认值）"
+            }
         }
     }
 
@@ -473,6 +484,26 @@ extension Backend {
         }
         if let missing = j["missing"] as? [String], !missing.isEmpty {
             out += "\n⚠️ " + missing.joined(separator: "；")
+        }
+        if let groups = j["groups"] as? [String: Any] {
+            for gid in groups.keys.sorted() {
+                guard let g = groups[gid] as? [String: Any],
+                      let sk = g["skipped"] as? [[String: Any]], !sk.isEmpty else { continue }
+                var order: [String] = []
+                var counts: [String: Int] = [:]
+                for x in sk {
+                    let sub = (x["sub"] as? String) ?? ""
+                    if sub.isEmpty { continue }
+                    if counts[sub] == nil { order.append(sub); counts[sub] = 0 }
+                    counts[sub, default: 0] += 1
+                }
+                let subs = order.map { s -> String in
+                    let n = counts[s] ?? 1
+                    return n > 1 ? "\(s) ×\(n)" : s
+                }
+                let line = "⚠️ \(gid) 安全跳过 \(sk.count) 项" + (subs.isEmpty ? "" : "：" + subs.joined(separator: "；"))
+                out += (out.isEmpty ? "" : "\n") + line
+            }
         }
         return out.isEmpty ? "（未返回内容）" : out
     }
@@ -1007,7 +1038,8 @@ struct ConfigView: View {
                     .font(.caption).foregroundStyle(.secondary)
                 Spacer()
                 if let c = backend.cfg {
-                    Text("显示 \(filtered.count)/\(c.total)   |   可改 \(c.editable)   |   已改 \(c.changed)")
+                    Text("显示 \(filtered.count)/\(c.total)   |   可改 \(c.editable)   |   已改 \(c.changed)"
+                         + ((c.liveMissing ?? 0) > 0 ? "   |   本构建无 \(c.liveMissing ?? 0)" : ""))
                         .font(.caption).bold()
                 }
                 if backend.cfgLoading { ProgressView().controlSize(.small) }
@@ -1017,7 +1049,11 @@ struct ConfigView: View {
             Table(filtered, selection: $selectedKey) {
                 TableColumn("可改") { it in Text(it.editable ? "是" : "否").foregroundStyle(it.editable ? .primary : .secondary) }.width(44)
                 TableColumn("原始键名") { it in Text(it.key).font(.system(.caption, design: .monospaced)) }.width(min: 240, ideal: 300)
-                TableColumn("当前值") { it in Text(valText(it.current)).foregroundStyle(valColor(it.current)) }.width(80)
+                TableColumn("当前值") { it in
+                    Text(it.isLiveMissing ? "默认值" : valText(it.current))
+                        .foregroundStyle(it.isLiveMissing ? .secondary : valColor(it.current))
+                        .help(it.isLiveMissing ? "本构建 ldvs 无此键，当前显示的是 catalog 默认值" : "")
+                }.width(80)
                 TableColumn("中文说明") { it in Text(it.desc) }
                 TableColumn("模块") { it in Text(it.module).foregroundStyle(.secondary) }.width(90)
             }
@@ -1031,9 +1067,14 @@ struct ConfigView: View {
                         Text("[\(it.kind) / \(it.module)] \(it.desc)")
                             .font(.callout).foregroundStyle(.secondary)
                         HStack(spacing: 20) {
-                            Text("车机当前值：\(valText(it.current))").font(.callout)
+                            Text(it.isLiveMissing ? "车机当前值：本构建无此键（默认 \(valText(it.current))）"
+                                                  : "车机当前值：\(valText(it.current))").font(.callout)
                             Text("初读值：\(it.initial.map(valText) ?? "尚未读取车机")").font(.callout).foregroundStyle(.secondary)
                             if it.changed { Text("已改动").font(.caption).foregroundStyle(.orange) }
+                        }
+                        if it.isLiveMissing {
+                            Text("⚠️ 本构建的 ldvs 里没有此键（如 fsd-cn 缺失键）：当前显示的是 catalog 默认值，并非车机实测值，写入可能无效。")
+                                .font(.caption).foregroundStyle(.orange)
                         }
                         HStack(spacing: 10) {
                             Button { Task { await backend.writeConfig(it.key, "true") } }
@@ -1319,7 +1360,8 @@ struct AIView: View {
                                         Text(it.desc).font(.caption).foregroundStyle(.secondary)
                                     }
                                     Spacer()
-                                    Text(it.current).font(.caption).foregroundStyle(.secondary)
+                                    Text(it.isLiveMissing ? "本构建无此键（默认值）" : it.current)
+                                        .font(.caption).foregroundStyle(.secondary)
                                 }.padding(4)
                             }
                         }
@@ -1544,9 +1586,9 @@ struct MCUView: View {
                 // ───────────────────────── B. 库补丁组
                 GroupBox {
                     VStack(alignment: .leading, spacing: 10) {
-                        Text("六组共用 /var/car-menu/libGUI.patch 等副本（偏移互不重叠），"
-                             + "所以各自启用 / 回滚互不影响；每次下发都是绝对目标字节，"
-                             + "下发前先核对原版字节，不符即中止。")
+                        Text("八组共用 /var/car-menu/libGUI.patch 等副本；同偏移共用条目（如 extras / drivemodes 重叠的函数）"
+                             + "按同一目标字节幂等处理，回滚时保留其它组仍在用的共用字节；每次下发都是绝对目标字节并先核对原版字节，"
+                             + "不符即中止；fsd-cn 下无法 100% 确认的条目会安全跳过并在结果中明确列出。")
                             .font(.caption).foregroundStyle(.secondary)
 
                         HStack {
@@ -1613,8 +1655,10 @@ struct MCUView: View {
                              + "改 shader 与三套配色（Type 4 横线修正）。上游只发脚本不发产物，"
                              + "所以在车机上原地构建（只回传几十 KB，不搬 155 MB 资源包）。"
                              + "构建全程 apviz 照常跑，仅最后换挂载那几秒是停的。"
-                             + "路口鸟瞰：另打 3 块代码（0x141b10 决策块 + 两处跳板），"
-                             + "左右车道数之和 ≥ 门限且停止线距离 0~25 m 时切 SR 鸟瞰视角（pose 0x13）。")
+                             + "路口鸟瞰：原构建另打 3 块代码（0x141b10 决策块 + 两处跳板），"
+                             + "左右车道数之和 ≥ 门限且停止线距离 0~25 m 时切 SR 鸟瞰视角（pose 0x13）；"
+                             + "fsd-cn 构建没有对应站点，启用时自动安全跳过路口鸟瞰（junc_supported=false），"
+                             + "其余 SR 增强照常生效。")
                             .font(.caption).foregroundStyle(.secondary)
 
                         HStack(spacing: 8) {
@@ -1622,11 +1666,18 @@ struct MCUView: View {
                             chip(srFlags["md_zip"] as? Bool ?? false, "zip 已挂载")
                             chip(srFlags["svc"] as? Bool ?? false, "apviz 运行中")
                             chip(srFlags["xpin_off"] as? Bool ?? false, "xpin 已关")
-                            chip(srFlags["junc"] as? Bool ?? false, "路口鸟瞰")
+                            chip(srFlags["junc"] as? Bool ?? false,
+                                 (srFlags["junc_supported"] as? Bool ?? true) ? "路口鸟瞰" : "路口鸟瞰（本构建跳过）")
                             Spacer()
                             Button { Task { await backend.srRefresh() } } label: {
                                 Label("读取现状", systemImage: "arrow.clockwise")
                             }.disabled(backend.srBusy || !backend.tunnelUp)
+                        }
+
+                        if !(srFlags["junc_supported"] as? Bool ?? true) {
+                            Text("当前构建不支持路口鸟瞰：启用 SR 增强时会自动安全跳过该部分，"
+                                 + "只应用 18 处补丁 / hook / 代码页与资源包；路口鸟瞰门限选择不会生效。")
+                                .font(.caption).foregroundStyle(.orange)
                         }
 
                         Picker("路口鸟瞰门限（左右车道数之和）", selection: $backend.srSide) {
