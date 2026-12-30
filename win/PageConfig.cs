@@ -13,6 +13,7 @@ internal static class PageConfig
     private sealed record Row(string key, string kind, string module, string desc, string def, bool liveMissing);
     private static readonly List<Row> catalog = new();
     private static int missingCount = 0;
+    private static bool offlineMode = false;
 
     public static Control Build()
     {
@@ -162,6 +163,7 @@ internal static class PageConfig
     {
         catalog.Clear();
         missingCount = 0;
+        offlineMode = true;
         // 先试车机真实 dump（隧道连通时 current 为真机当前值；live_missing 标记本构建无此键）
         try
         {
@@ -169,6 +171,9 @@ internal static class PageConfig
             if (rc == 0 && o.Contains("\"items\""))
             {
                 using var doc = System.Text.Json.JsonDocument.Parse(o);
+                // 只有 dump 明确 offline=false 才视为连通；离线导出时「车机是否有此键」列与 mac 一致写 "-"
+                offlineMode = !doc.RootElement.TryGetProperty("offline", out var om)
+                              || om.ValueKind != System.Text.Json.JsonValueKind.False;
                 foreach (var it in doc.RootElement.GetProperty("items").EnumerateArray())
                 {
                     string G(string k) => it.TryGetProperty(k, out var v) && v.ValueKind == System.Text.Json.JsonValueKind.String ? (v.GetString() ?? "") : "";
@@ -214,7 +219,8 @@ internal static class PageConfig
             w.WriteLine("可改,原始键名,当前值,中文说明,模块,车机是否有此键");
             foreach (DataGridViewRow r in grid.Rows)
             {
-                string src = r.Tag is Row row && row.liveMissing ? "含默认值（本构建无此键）" : "是";
+                string src = r.Tag is Row row && row.liveMissing ? "含默认值（本构建无此键）"
+                           : (offlineMode ? "-" : "是");
                 w.WriteLine($"{r.Cells[0].Value},{r.Cells[1].Value},{r.Cells[2].Value},{r.Cells[3].Value},{r.Cells[4].Value},{src}");
             }
             Msg("已导出：" + sfd.FileName);

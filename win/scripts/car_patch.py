@@ -211,6 +211,31 @@ def _skipped_entries(gid, profile=None):
     return out
 
 
+def _skipped_summary(skipped, with_reason=False, limit=0):
+    """按首次出现顺序合并同 sub 的跳过项（重复项附 ×N），避免长文案重复并被截断。"""
+    order = []
+    counts = {}
+    reasons = {}
+    for x in skipped:
+        sub = x.get("sub", "")
+        if sub not in counts:
+            order.append(sub)
+            counts[sub] = 0
+            reasons[sub] = x.get("reason", "")
+        counts[sub] += 1
+        if not reasons[sub] and x.get("reason"):
+            reasons[sub] = x.get("reason", "")
+    parts = []
+    for sub in order:
+        label = sub + (" ×%d" % counts[sub] if counts[sub] > 1 else "")
+        if with_reason:
+            parts.append("%s（%s）" % (label, reasons[sub]))
+        else:
+            parts.append(label)
+    s = "；".join(parts)
+    return s[:limit] if limit else s
+
+
 def _entry_shared(a, b):
     """两条补丁是否指向同一处、同一目标字节（跨组共用，可幂等叠加）。
 
@@ -265,35 +290,53 @@ def _enabled_groups_state():
     return set()
 
 
-def _other_engaged(other_gid, d, group_patches):
-    """其它组是否有「不属于本组任何共享条目」的已打补丁条目 → 它仍依赖共享字节。
+def _unique_entry_indices(gid, eff=None):
+    """该组不与任何其它组共享的独有条目下标。"""
+    eff = eff if eff is not None else _eff_patches(gid)
+    return [i for i, q in enumerate(eff) if not _entry_shared_with_other(gid, q)]
 
-    只按字节看共享条目本身无法区分是谁打的：把与本组任一补丁完全相同
-    （同符号同目标字节）的条目都排除，再看该组有没有自己的其它条目处于 new 状态。
+
+def _other_engaged(other_gid, d):
+    """其它组是否有自己的独有条目处于已打补丁状态（与 _classify 语义一致）。
+
+    跨组共享字节无法区分是谁打的，不能当作该组自身已启用的证据；
+    只有独有条目为 new 才能证明该组正在生效。
     """
-    for i, q in enumerate(_eff_patches(other_gid)):
-        if any(_entry_shared(gp, q) for gp in group_patches):
-            continue
+    eff = _eff_patches(other_gid)
+    for i in _unique_entry_indices(other_gid, eff):
+        q = eff[i]
         cur = (d.get("bt", {}).get("%s_%d" % (other_gid, i)) or "").lower()
         if cur == (q.get("new") or "").lower():
             return True
     return False
 
 
-def _other_uses_shared(other_gid, d, group_patches, enabled_groups):
+def _all_entries_new(gid, d):
+    eff = _eff_patches(gid)
+    if not eff:
+        return False
+    for i, q in enumerate(eff):
+        cur = (d.get("bt", {}).get("%s_%d" % (gid, i)) or "").lower()
+        if cur != (q.get("new") or "").lower():
+            return False
+    return True
+
+
+def _other_uses_shared(other_gid, d, enabled_groups):
     """其它组是否仍需要与本次回滚共用的一处字节。
 
-    - 一般组：排除与本组共享的条目后，若还有自己的已打条目（new），说明它在用；
+    - 一般组（有独有条目）：只看它自己的独有条目是否已打补丁（new），
+      不会被第三组写入的跨组共享字节误触发；
     - 纯并集组（有效条目全部与其它组共用，如 fsd-cn 的 media = theater ∪ otahide）：
-      字节层面无法区分是谁打的，只有 trs_state 明确记录该组已启用时才认为它在用，
-      否则 theater + otahide 同时启用后回滚任一组会被从未启用的 media 死锁。
+      字节层面无法区分是谁打的，必须 trs_state 明确记录该组已启用且磁盘上
+      该组全部有效条目均为 new 才认为它在用，防止过期 .trs_state.json 误拦回滚。
     """
     eff = _eff_patches(other_gid)
     if not eff:
         return False
-    if not any(not _entry_shared_with_other(other_gid, q) for q in eff):
-        return other_gid in enabled_groups
-    return _other_engaged(other_gid, d, group_patches)
+    if _unique_entry_indices(other_gid, eff):
+        return _other_engaged(other_gid, d)
+    return other_gid in enabled_groups and _all_entries_new(other_gid, d)
 
 
 def _file_sizes(vars_):
@@ -606,8 +649,7 @@ def apply_lib(gid):
     if not pats:
         if skipped:
             steps.append({"step": "本构建安全跳过 %d 项" % len(skipped), "ok": True,
-                          "detail": "；".join("%s（%s）" % (x["sub"], x["reason"])
-                                             for x in skipped)[:300]})
+                          "detail": _skipped_summary(skipped, with_reason=True, limit=300)})
         return {"ok": False, "all_skipped": True, "steps": steps, "skipped": skipped,
                 "msg": "本构建下本组没有可应用的补丁条目（全部安全跳过），已中止"}
 
@@ -672,7 +714,7 @@ def apply_lib(gid):
                 "msg": "本构建下本组没有可应用的补丁条目（全部安全跳过），已中止"}
     if skipped:
         steps.append({"step": "本构建安全跳过 %d 项" % len(skipped), "ok": True,
-                      "detail": "；".join("%s（%s）" % (x["sub"], x["reason"]) for x in skipped)[:300]})
+                      "detail": _skipped_summary(skipped, with_reason=True, limit=300)})
     cmds = [_hexdd(FILES[p["var"]]["copy"], p["off"], p["new"]) for p in pats]
     ok, o, e = ssh_ok(" && ".join(cmds), timeout=90)
     steps.append({"step": "写入补丁（%d 处）" % len(pats), "ok": ok,
@@ -717,7 +759,7 @@ def apply_lib(gid):
     msg = "已启用「%s」。车机重启后挂载失效，需回本页重跑。" % TITLES[gid]
     if skipped:
         msg += " 本构建安全跳过 %d 项：%s" % (
-            len(skipped), "；".join(x["sub"] for x in skipped))
+            len(skipped), _skipped_summary(skipped))
     return {"ok": True, "msg": msg,
             "steps": steps, "checks": checks, "skipped": skipped}
 
@@ -738,7 +780,7 @@ def revert_lib(gid):
     skipped = _skipped_entries(gid)
     if skipped:
         steps.append({"step": "本构建安全跳过 %d 项" % len(skipped), "ok": True,
-                      "detail": "；".join(x["sub"] for x in skipped)[:200]})
+                      "detail": _skipped_summary(skipped, limit=200)})
 
     # 其它组的状态先探测（用于判断共享字节是否仍被别的组需要）
     others = [x for x in ALL_IDS if KINDS[x] == "lib" and x != gid]
@@ -757,7 +799,7 @@ def revert_lib(gid):
         # 避免回滚 A 组时把 B 组的补丁一起抹掉
         shared_others = [oid for oid in others
                          if any(_entry_shared(p, q) for q in _eff_patches(oid))]
-        if shared_others and any(_other_uses_shared(oid, d2, pats, enabled_groups)
+        if shared_others and any(_other_uses_shared(oid, d2, enabled_groups)
                                  for oid in shared_others):
             kept += 1
             continue

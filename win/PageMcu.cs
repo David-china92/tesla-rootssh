@@ -754,9 +754,18 @@ internal static class PageMcu
                         if (sub != "") subs.Add(sub);
                     }
                     if (subs.Count == 0) continue;
+                    var order = new List<string>();
+                    var counts = new Dictionary<string, int>();
+                    foreach (var s in subs)
+                    {
+                        if (!counts.ContainsKey(s)) { order.Add(s); counts[s] = 0; }
+                        counts[s]++;
+                    }
+                    var merged = new List<string>();
+                    foreach (var s in order) merged.Add(counts[s] > 1 ? s + " ×" + counts[s] : s);
                     if (sb.Length > 0) sb.Append('\n');
                     sb.Append("⚠️ ").Append(gp.Name).Append(" 安全跳过 ").Append(subs.Count).Append(" 项");
-                    sb.Append("：").Append(string.Join("；", subs));
+                    sb.Append("：").Append(string.Join("；", merged));
                 }
             }
             var s = sb.ToString();

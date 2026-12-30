@@ -489,7 +489,18 @@ extension Backend {
             for gid in groups.keys.sorted() {
                 guard let g = groups[gid] as? [String: Any],
                       let sk = g["skipped"] as? [[String: Any]], !sk.isEmpty else { continue }
-                let subs = sk.compactMap { $0["sub"] as? String }.filter { !$0.isEmpty }
+                var order: [String] = []
+                var counts: [String: Int] = [:]
+                for x in sk {
+                    let sub = (x["sub"] as? String) ?? ""
+                    if sub.isEmpty { continue }
+                    if counts[sub] == nil { order.append(sub); counts[sub] = 0 }
+                    counts[sub, default: 0] += 1
+                }
+                let subs = order.map { s -> String in
+                    let n = counts[s] ?? 1
+                    return n > 1 ? "\(s) ×\(n)" : s
+                }
                 let line = "⚠️ \(gid) 安全跳过 \(sk.count) 项" + (subs.isEmpty ? "" : "：" + subs.joined(separator: "；"))
                 out += (out.isEmpty ? "" : "\n") + line
             }

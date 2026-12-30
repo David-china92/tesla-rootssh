@@ -1123,7 +1123,7 @@ def apply_webcam_full(do_restart=True):
                 rk, ro, re_ = ssh_ok("sv start %s 2>/dev/null || sv restart %s 2>/dev/null; sleep 3; "
                                      "sv status %s 2>/dev/null | head -1" % (svc, svc, svc), timeout=90)
                 steps.append({"step": "启动 %s" % svc, "ok": rk, "detail": (ro or re_).strip()})
-            continue
+            break
         n_ok = sum(1 for x in pr["written"] if x["ok"])
         misslist = pr.get("missing") or []
         if not misslist:
@@ -1144,7 +1144,7 @@ def apply_webcam_full(do_restart=True):
                 rk, ro, re_ = ssh_ok("sv start %s 2>/dev/null || sv restart %s 2>/dev/null; sleep 3; "
                                      "sv status %s 2>/dev/null | head -1" % (svc, svc, svc), timeout=90)
                 steps.append({"step": "启动 %s" % svc, "ok": rk, "detail": (ro or re_).strip()})
-            continue
+            break
 
         mq, mo, _ = ssh_ok("awk -v t=%s '$2==t{print \"m\"}' /proc/mounts" % orig, timeout=20)
         if "m" not in (mo or ""):

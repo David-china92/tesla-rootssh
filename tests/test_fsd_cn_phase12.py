@@ -339,17 +339,66 @@ class TestPhase1SymsAndReloc(unittest.TestCase):
         pr = {"ok": False, "written": [],
               "skipped": [{"name": "x", "status": "miss: nope"}],
               "missing": [{"name": "x", "sym": "_Zx", "error": "nope"}]}
+        pr_ok = {"ok": True, "written": [{"name": "x", "off": 0, "ok": True, "bytes": "b001c39090"}],
+                 "skipped": [], "missing": []}
         with mock.patch.object(mcu_mod, "tunnel_up", return_value=True), \
                 mock.patch.object(mcu_mod, "ssh_ok", side_effect=fake_ssh_ok), \
-                mock.patch.object(mcu_mod, "_patch_sym_entries", return_value=(pr, None)), \
+                mock.patch.object(mcu_mod, "_patch_sym_entries",
+                                  side_effect=[(pr, None), (pr_ok, None), (pr_ok, None)]) as mp, \
                 mock.patch.object(mcu_mod, "note_state"):
             res = mcu_mod.apply_webcam_full(do_restart=True)
         self.assertFalse(res["ok"])
+        # 第一个文件失败后立即中止，不再调用后续库也零挂载
+        self.assertEqual(mp.call_count, 1)
         self.assertFalse(any("mount --bind" in c for c in cmds))
+        self.assertFalse(any(mcu_mod.GUI_COPY in c or mcu_mod.VAPI_COPY in c for c in cmds))
+        self.assertFalse(any("sv restart qtcar 2>" in c or "sv restart qtcar-vehicle" in c
+                             for c in cmds))
         self.assertFalse(any("remote_photobooth_enabled" in c for c in cmds))
         self.assertFalse(any("FEATURE_CamViewerServiceEnabled" in c for c in cmds))
         # 停过的 qtcar-carserver 必须拉回来
         self.assertTrue(any("sv start qtcar-carserver" in c for c in cmds))
+
+    def test_apply_webcam_full_stops_after_second_file_failure(self):
+        cmds = []
+
+        def fake_ssh_ok(cmd, timeout=90):
+            cmds.append(cmd)
+            if "echo __NO_XPIN__" in cmd:
+                return True, "__NO_XPIN__\n", ""
+            if cmd.startswith("test -f "):
+                return True, "ok\n", ""
+            if "awk -v t=" in cmd and "{print 1}" in cmd:
+                return True, ("1\n" if mcu_mod.BINPATH in cmd else ""), ""
+            if "sv status " in cmd:
+                return True, "run: qtcar-carserver: (pid 1) 2s\n", ""
+            if "sv stop " in cmd:
+                return True, "stopped\n", ""
+            if "mkdir -p /var/car-menu" in cmd:
+                return True, "ok\n", ""
+            if "sv start " in cmd or "sv restart " in cmd:
+                return True, "run: ok\n", ""
+            if "mount --bind" in cmd:
+                return True, "mounted\n", ""
+            return True, "ok\n", ""
+
+        pr_ok = {"ok": True, "written": [{"name": "x", "off": 0, "ok": True, "bytes": "b001c39090"}],
+                 "skipped": [], "missing": []}
+        pr_fail = {"ok": False, "written": [],
+                   "skipped": [{"name": "y", "status": "miss: nope"}],
+                   "missing": [{"name": "y", "sym": "_Zy", "error": "nope"}]}
+        with mock.patch.object(mcu_mod, "tunnel_up", return_value=True), \
+                mock.patch.object(mcu_mod, "ssh_ok", side_effect=fake_ssh_ok), \
+                mock.patch.object(mcu_mod, "_patch_sym_entries",
+                                  side_effect=[(pr_ok, None), (pr_fail, None), (pr_ok, None)]) as mp, \
+                mock.patch.object(mcu_mod, "note_state"):
+            res = mcu_mod.apply_webcam_full(do_restart=True)
+        self.assertFalse(res["ok"])
+        self.assertEqual(mp.call_count, 2)
+        # 第 1 个文件（QtCarServer）已正常挂载；第 2 个文件失败后不再碰 VAPI
+        self.assertTrue(any("mount --bind" in c and mcu_mod.PATCHED in c for c in cmds))
+        self.assertFalse(any(mcu_mod.VAPI_COPY in c for c in cmds))
+        self.assertFalse(any("sv restart qtcar-vehicle" in c for c in cmds))
 
 
 class TestPhase1LocateAndConfig(unittest.TestCase):
@@ -451,6 +500,20 @@ class TestPhase1LocateAndConfig(unittest.TestCase):
         it = d["items"][0]
         self.assertTrue(it["live_missing"])
         self.assertFalse(it["changed"])
+
+    def test_car_config_export_offline_marks_unknown_column_dash(self):
+        d = {"items": [{"editable": True, "key": "K1", "current": "false", "initial": None,
+                        "desc": "d", "module": "M", "kind": "Bool",
+                        "live_missing": False, "source": "offline"}]}
+        with tempfile.TemporaryDirectory() as td:
+            out = os.path.join(td, "cfg.csv")
+            with mock.patch.object(car_config, "dump", return_value=d), \
+                    mock.patch.object(car_config, "ensure_backup"):
+                car_config.export_csv(out)
+            with open(out, encoding="utf-8-sig") as f:
+                lines = f.read().splitlines()
+        self.assertTrue(lines[0].endswith("车机是否有此键"))
+        self.assertTrue(lines[1].endswith(",-"), lines[1])
 
 
 class TestPhase2DataAndProfiles(unittest.TestCase):
@@ -582,7 +645,7 @@ class TestPhase2DataAndProfiles(unittest.TestCase):
             shared_others = [oid for oid in others
                              if any(car_patch._entry_shared(p, q)
                                     for q in car_patch._eff_patches(oid, "fsd-cn"))]
-            if shared_others and any(car_patch._other_uses_shared(oid, d_other, eff, set())
+            if shared_others and any(car_patch._other_uses_shared(oid, d_other, set())
                                      for oid in shared_others):
                 kept_expected += 1
         with mock.patch.object(car_patch, "_layout", return_value={}), \
@@ -870,6 +933,61 @@ class TestPhase2DataAndProfiles(unittest.TestCase):
             self.assertNotIn(gid, dev.enabled)
             self.assertTrue(dev.umount_calls, gid)
 
+    def test_all_group_pairs_apply_revert_no_deadlock(self):
+        groups = ["vent", "theater", "drivemodes", "otahide", "fsd", "extras", "media"]
+        for g1 in groups:
+            for g2 in groups:
+                if g1 == g2:
+                    continue
+                dev = _FakeLibDevice()
+                a1 = self._with_ctx(self._lib_ctx(dev), lambda: car_patch.apply_lib(g1))
+                self.assertTrue(a1["ok"], (g1, g2, a1))
+                a2 = self._with_ctx(self._lib_ctx(dev), lambda: car_patch.apply_lib(g2))
+                self.assertTrue(a2["ok"], (g1, g2, a2))
+                r1 = self._with_ctx(self._revert_ctx(dev), lambda: car_patch.revert_lib(g1))
+                self.assertTrue(r1["ok"], (g1, g2, r1))
+                r2 = self._with_ctx(self._revert_ctx(dev), lambda: car_patch.revert_lib(g2))
+                self.assertTrue(r2["ok"], (g1, g2, r2))
+                for gid in (g1, g2):
+                    for p in car_patch._eff_patches(gid, "fsd-cn"):
+                        self.assertEqual(dev.overlay[(p["var"], int(p["off"]))],
+                                         p["old"].lower(), (g1, g2, gid, p))
+                self.assertEqual(dev.enabled, set(), (g1, g2))
+                vars_ = sorted(set(car_patch._group_vars(g1)) | set(car_patch._group_vars(g2)))
+                self.assertEqual(sorted(set(dev.umount_calls)),
+                                 sorted(car_patch.FILES[v]["path"] for v in vars_), (g1, g2))
+                for v in vars_:
+                    self.assertTrue(any(("rm -f %s" % car_patch.FILES[v]["copy"]) in c
+                                        for c in dev.cmds), (g1, g2, v))
+
+    def test_stale_trs_state_media_does_not_block_theater_revert(self):
+        dev = _FakeLibDevice(applied=["theater"])
+        dev.enabled.add("media")   # 重启后残留的旧记录：media 3..5 磁盘上仍是 old
+        res = self._with_ctx(self._revert_ctx(dev), lambda: car_patch.revert_lib("theater"))
+        self.assertTrue(res["ok"], res)
+        for gid in ("theater", "media"):
+            for p in car_patch._eff_patches(gid, "fsd-cn"):
+                self.assertEqual(dev.overlay.get((p["var"], int(p["off"])), p["old"].lower()),
+                                 p["old"].lower(), (gid, p))
+        self.assertEqual(dev.umount_calls, [car_patch.FILES["CG"]["path"]])
+        self.assertTrue(any(("rm -f %s" % car_patch.FILES["CG"]["copy"]) in c
+                            for c in dev.cmds))
+        # 纯并集分支：即使 trs_state 记着 media，磁盘未全 new 也不得阻拦
+        d = dev.probe(["media"])[0]
+        self.assertFalse(car_patch._other_uses_shared("media", d, {"media"}))
+
+    def test_skipped_summary_dedups_repeated_subs(self):
+        items = [{"sub": "Boombox", "reason": "r"}, {"sub": "Boombox", "reason": "r"},
+                 {"sub": "Other", "reason": "s"}]
+        self.assertEqual(car_patch._skipped_summary(items, with_reason=True, limit=300),
+                         "Boombox ×2（r）；Other（s）")
+        self.assertEqual(car_patch._skipped_summary(items), "Boombox ×2；Other")
+        st = car_patch._skipped_entries("theater", "fsd-cn")
+        self.assertEqual(len(st), 9)
+        summary = car_patch._skipped_summary(st)
+        self.assertEqual(summary.count("Boombox"), 1)
+        self.assertIn("×9", summary)
+
     def test_pure_union_media_enabled_keeps_shared_bytes(self):
         dev = _FakeLibDevice(applied=["media", "theater"])
         res = self._with_ctx(self._revert_ctx(dev), lambda: car_patch.revert_lib("theater"))
@@ -889,6 +1007,7 @@ class TestPhase2DataAndProfiles(unittest.TestCase):
         self.assertIn("同偏移共用条目", sw)
         self.assertNotIn("当前构建（fsd-cn）不支持路口鸟瞰", sw)
         self.assertIn('g["skipped"]', sw)
+        self.assertIn("×\\(n)", sw)
         with open(os.path.join(ROOT, "win", "PageMcu.cs"), encoding="utf-8") as f:
             cs = f.read()
         self.assertIn("junc_supported", cs)
@@ -898,6 +1017,7 @@ class TestPhase2DataAndProfiles(unittest.TestCase):
         self.assertNotIn("当前构建（fsd-cn）不支持路口鸟瞰", cs)
         self.assertIn("PreferredHeight", cs)
         self.assertIn('TryGetProperty("skipped"', cs)
+        self.assertIn('s + " ×"', cs)
         for gid in ("vent", "theater", "drivemodes", "otahide", "summon"):
             self.assertIn(tesla_groups.BY_ID[gid]["title"], cs)
         with open(os.path.join(ROOT, "win", "PageConfig.cs"), encoding="utf-8") as f:
@@ -905,6 +1025,8 @@ class TestPhase2DataAndProfiles(unittest.TestCase):
         self.assertIn("live_missing", pc)
         self.assertIn("本构建无此键", pc)
         self.assertIn("车机是否有此键", pc)
+        self.assertIn("offlineMode", pc)
+        self.assertIn('(offlineMode ? "-" : "是")', pc)
         # 除 car_config 平台差异外共享 Python 文件逐字节一致
         for fn in ("tesla_groups.py", "car_patch.py", "mcu_mod.py", "qtcarserver.py", "restore.py"):
             with open(os.path.join(MAC_DIR, fn), "rb") as f:
@@ -925,7 +1047,8 @@ class TestRestoreSkipped(unittest.TestCase):
                 return {"ok": False, "all_skipped": True,
                         "msg": "本构建下本组没有可应用的补丁条目（全部安全跳过），已中止"}
             return {"ok": True, "msg": "已启用 extras", "steps": [],
-                    "skipped": [{"sub": "x", "reason": "r"}]}
+                    "skipped": [{"sub": "重复项", "reason": "r"},
+                                {"sub": "重复项", "reason": "r"}]}
 
         with mock.patch.object(restore.trs_state, "get",
                                return_value={"groups": ["summon", "extras"]}), \
@@ -935,6 +1058,7 @@ class TestRestoreSkipped(unittest.TestCase):
         self.assertTrue(res["ok"], res)
         self.assertEqual(calls, ["summon", "extras"])
         self.assertTrue(any("安全跳过" in w for w in res["warnings"]))
+        self.assertTrue(any("重复项 ×2" in w for w in res["warnings"]))
         summon_step = [s for s in res["steps"] if "禁用后台服务" in s["step"] or "召唤" in s["step"]]
         self.assertTrue(summon_step and summon_step[0]["ok"])
 

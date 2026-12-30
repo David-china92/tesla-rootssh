@@ -89,7 +89,7 @@ def restore():
             results.append(r)
             continue
         if r.get("skipped"):
-            subs = "；".join(x.get("sub", "") for x in r["skipped"])
+            subs = car_patch._skipped_summary(r["skipped"])
             warnings.append("%s 安全跳过 %d 项：%s" % (name, len(r["skipped"]), subs))
         steps.append({"step": name, "ok": ok, "detail": d[:200]})
         results.append(r)
