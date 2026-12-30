@@ -173,6 +173,16 @@ def _save_layout(lay):
     return ok
 
 
+def _invalidate_layout():
+    global _LAYOUT
+    _LAYOUT = None
+
+
+def _persist_pairs():
+    """持久副本校验用的 (原厂库, 副本) 列表（CG/CV/CU 三份共享副本）。"""
+    return [(f["path"], f["copy"]) for f in FILES.values()]
+
+
 def _pkey(p):
     return "%s|%d|%s" % (p["var"], p["off"], p["old"].lower())
 
@@ -393,9 +403,11 @@ def _other_uses_shared(other_gid, d, enabled_groups):
 
 
 def _file_sizes(vars_):
-    # 副本优先（打补丁后的尺寸）；副本还没建时退回原厂库尺寸，保证车机重启/首次使用也能识别构建
+    # 原厂库优先：未挂载时以原厂库尺寸为准（/home 持久副本可能是旧固件留下的陈旧副本，
+    # 不能拿它的尺寸识别构建）；已挂载时 stat 原路径同样看到挂载后的副本。
+    # 原厂文件读不到时才退回副本尺寸。
     cmd = "; ".join("printf '%%s %%s\\n' %s \"$(stat -c %%s %s 2>/dev/null || stat -c %%s %s 2>/dev/null)\""
-                    % (v, FILES[v]["copy"], FILES[v]["path"])
+                    % (v, FILES[v]["path"], FILES[v]["copy"])
                     for v in vars_)
     ok, o, _ = ssh_ok(cmd, timeout=30)
     out = {}
@@ -531,9 +543,14 @@ def _reloc_if_unknown(ids, d):
 
 # ---------------------------------------------------------------- 探测（一次 ssh 拿全）
 
-def _probe(ids, profile=None):
-    """一次 ssh 取回所有组需要的字节与挂载状态。返回 (dict, err)。"""
-    global _PROFILE
+def _probe(ids, profile=None, _cleanup_rounds=0):
+    """一次 ssh 取回所有组需要的字节与挂载状态。返回 (dict, err)。
+
+    同时带回归一化校验所需的信息（原厂库 size:mtime 指纹、orig_meta.json、
+    旧路径 /var/car-menu 残留/挂载）：发现陈旧副本（跨固件 OTA）或旧路径残留时
+    先清理/重建再重探一次，避免在旧固件副本字节上误报状态。
+    """
+    global _PROFILE, _LAYOUT
     prof = profile or _PROFILE
     lib_ids = [i for i in ids if KINDS[i] == "lib"]
     vars_ = sorted({v for i in lib_ids for v in _group_vars(i)})
@@ -543,6 +560,8 @@ def _probe(ids, profile=None):
         lines.append("printf 'SZ %%s %%s\\n' %s \"$(stat -c %%s %s 2>/dev/null)\""
                      % (var, f["copy"]))
         lines.append("printf 'OG %%s %%s\\n' %s \"$(stat -c %%s %s 2>/dev/null)\""
+                     % (var, f["path"]))
+        lines.append("printf 'OM %%s %%s\\n' %s \"$(stat -c %%Y %s 2>/dev/null)\""
                      % (var, f["path"]))
         lines.append("printf 'MT %%s %%s\\n' %s \"$(awk -v t=%s '$2==t{print 1}' /proc/mounts "
                      "2>/dev/null)\"" % (var, f["path"]))
@@ -565,13 +584,26 @@ def _probe(ids, profile=None):
                          "\"$(grep -c '%s' %s 2>/dev/null)\""
                          % (base, new, ODIN_W, base, new,
                             [x[0] for x in ODIN_FILES if x[1] == base][0]))
+    lines.append("awk 'index($1, \"/var/car-menu/\")==1 || $1==\"/var/car-menu\" "
+                 "{print \"LG\", $1, $2}' /proc/mounts 2>/dev/null")
+    lines.append("printf 'LD %s\\n' \"$([ -e /var/car-menu ] && echo 1 || echo 0)\"")
+    lines.append("echo __MB__")
+    lines.append("cat %s 2>/dev/null" % mcu_mod.ORIG_META)
+    lines.append("echo")
+    lines.append("echo __ME__")
     lines.append("echo __E__")
     ok, o, e = ssh_ok("; ".join(lines), timeout=120)
     if not ok or "__B__" not in o:
         return None, (e or "无输出")
     body = o.split("__B__", 1)[1].split("__E__", 1)[0]
+    meta_txt = ""
+    if "__MB__" in body and "__ME__" in body:
+        meta_txt = body.split("__MB__", 1)[1].split("__ME__", 1)[0]
+        body = body.split("__MB__", 1)[0]
 
-    d = {"sz": {}, "og": {}, "mt": {}, "bt": {}, "no": {}}
+    d = {"sz": {}, "og": {}, "om": {}, "mt": {}, "bt": {}, "no": {},
+         "meta": mcu_mod._parse_orig_meta(meta_txt),
+         "legacy_mounts": [], "legacy_dir": False}
     for line in body.splitlines():
         p = line.split()
         if not p:
@@ -581,6 +613,8 @@ def _probe(ids, profile=None):
             d["sz"][p[1]] = p[2]
         elif tag == "OG" and len(p) >= 3:
             d["og"][p[1]] = p[2]
+        elif tag == "OM" and len(p) >= 3:
+            d["om"][p[1]] = p[2]
         elif tag == "MT" and len(p) >= 3:
             d["mt"][p[1]] = p[2]
         elif tag == "BT" and len(p) >= 4:
@@ -595,19 +629,52 @@ def _probe(ids, profile=None):
             d["stub_file"] = p[1]
         elif tag == "NO" and len(p) >= 4:
             d["no"][p[1]] = (p[2], p[3])
+        elif tag == "LG" and len(p) >= 3:
+            d["legacy_mounts"].append((p[1], p[2]))
+        elif tag == "LD" and len(p) >= 2:
+            d["legacy_dir"] = p[1] == "1"
     # 构建识别：副本尺寸优先，副本还没建时用原厂库尺寸；若识别出的 profile 与本次
     # 取 BT 字节时用的不同（例如刚重启、调用方没先 _refresh_profile），BT 的偏移/索引
     # 已按旧 profile 生成，必须按新 profile 重探一次，避免 d["bt"] 与 _PROFILE 错位
     sizes = {}
     for var in vars_:
-        val = d["sz"].get(var) or d["og"].get(var) or ""
+        if d["mt"].get(var):
+            val = d["sz"].get(var) or d["og"].get(var) or ""
+        else:
+            # 未挂载时以原厂库 OG 尺寸为准（/home 持久副本可能是旧固件留下的陈旧副本）
+            val = d["og"].get(var) or d["sz"].get(var) or ""
         if val:
             sizes[var] = val
     if sizes:
         detected = detect_profile(sizes)
         _PROFILE = detected
         if profile is None and detected != prof:
-            return _probe(ids, profile=detected)
+            return _probe(ids, profile=detected, _cleanup_rounds=_cleanup_rounds)
+    if _cleanup_rounds < 2:
+        stale_info = []
+        if vars_:
+            infos = []
+            for var in vars_:
+                f = FILES[var]
+                og = d["og"].get(var) or ""
+                om = d["om"].get(var) or ""
+                fp = ("%s:%s" % (og, om)) if (og and om) else ""
+                infos.append({"orig": f["path"], "copy": f["copy"], "fp": fp,
+                              "exists": bool(d["sz"].get(var)),
+                              "mounted": bool(d["mt"].get(var))})
+            for orig, copy in mcu_mod.stale_copies(infos, d["meta"]):
+                fp = next((x["fp"] for x in infos if x["orig"] == orig), "")
+                stale_info.append({"orig": orig, "copy": copy, "fp": fp})
+        legacy_need = bool(d["legacy_mounts"]) or bool(d["legacy_dir"])
+        if stale_info or legacy_need:
+            if legacy_need:
+                mcu_mod.legacy_cleanup()
+            if stale_info:
+                mcu_mod.cleanup_stale_copies(
+                    stale_info, d["meta"], (LAYOUT, mcu_mod.GUI_GUARD, mcu_mod.NOFLASH_OFF))
+                _LAYOUT = None
+                mcu_mod._DYN_CACHE.clear()
+            return _probe(ids, profile=profile, _cleanup_rounds=_cleanup_rounds + 1)
     return d, ""
 
 
@@ -732,6 +799,11 @@ def apply_lib(gid, restart=True):
     steps = []
 
     vars_ = _group_vars(gid)
+    mounted_vars = []
+
+    def _svcs():
+        return sorted({FILES[v]["svc"] for v in mounted_vars})
+
     # 先刷新构建 profile 并核对是否有可应用条目：整组安全跳过（如 fsd-cn 的 summon）
     # 时立即返回，不关 xpin、不复制几十 MB 副本，避免留下孤儿 lib*.patch
     _refresh_profile(vars_)
@@ -747,7 +819,27 @@ def apply_lib(gid, restart=True):
     ok, det, _skipped = mcu_mod.xpin_off()
     steps.append({"step": "关闭 xpin", "ok": ok, "detail": det})
     if not ok:
-        return {"ok": False, "msg": "关闭 xpin 失败：%s" % det, "steps": steps}
+        return {"ok": False, "msg": "关闭 xpin 失败：%s" % det, "steps": steps, "services": []}
+
+    # 安全时机：清旧 /var/car-menu + 校验 /home 持久副本与当前 /usr 固件同源
+    # （OTA 升级后旧固件副本不能复用，否则会把旧 .so 覆盖到新固件上）
+    lg = mcu_mod.legacy_cleanup()
+    if lg.get("mounts") or lg.get("removed") or not lg.get("ok"):
+        steps.append({"step": "清理旧路径 /var/car-menu", "ok": bool(lg.get("ok")),
+                      "detail": lg.get("detail") or ""})
+        if not lg.get("ok"):
+            return {"ok": False, "msg": "清理旧路径 /var/car-menu 失败：%s"
+                    % (lg.get("detail") or ""), "steps": steps, "services": []}
+    sc = mcu_mod.sync_copies(_persist_pairs(),
+                             (LAYOUT, mcu_mod.GUI_GUARD, mcu_mod.NOFLASH_OFF))
+    if sc.get("stale"):
+        steps.append({"step": "清理陈旧的库补丁副本（固件已变，按当前原厂库重建）",
+                      "ok": bool(sc.get("ok")), "detail": sc.get("detail") or ""})
+        if not sc.get("ok"):
+            return {"ok": False, "msg": "清理陈旧副本失败：%s"
+                    % (sc.get("detail") or ""), "steps": steps, "services": []}
+        _invalidate_layout()
+        mcu_mod._DYN_CACHE.clear()
 
     # 副本不存在才从原版复制（之后一直复用同一份，六组叠加）
     ens = ["mkdir -p /home/tesla/car-menu"]
@@ -759,12 +851,13 @@ def apply_lib(gid, restart=True):
     steps.append({"step": "准备副本（%s）" % " / ".join(vars_), "ok": ok,
                   "detail": (o or e).strip()[:200]})
     if not ok:
-        return {"ok": False, "msg": "复制副本失败：%s" % e, "steps": steps}
+        return {"ok": False, "msg": "复制副本失败：%s" % e, "steps": steps, "services": []}
+    mcu_mod.record_copy_meta(sc)
 
     # 逐处核对：必须是「原版」或「已打过」之一；对不上说明换构建 → 按 .dynsym 重定位后再核对
     d, err = _probe([gid])
     if d is None:
-        return {"ok": False, "msg": "读取副本失败：%s" % err, "steps": steps}
+        return {"ok": False, "msg": "读取副本失败：%s" % err, "steps": steps, "services": []}
     pats = _eff_patches(gid)
     skipped = _skipped_entries(gid)
 
@@ -797,6 +890,7 @@ def apply_lib(gid, restart=True):
                         "无法按 .dynsym 重定位，这个构建仍需适配，已中止" % (len(bad), len(pats), nosym))
                        if nosym else
                        ("有 %d 处字节与预期不符，按 .dynsym 重定位后仍对不上，已中止" % len(bad)),
+                "services": [],
                 "checks": [{"id": k + 1, "expect": b, "got": "", "ok": False}
                            for k, b in enumerate(bad[:8])]}
 
@@ -811,7 +905,7 @@ def apply_lib(gid, restart=True):
     steps.append({"step": "写入补丁（%d 处）" % len(pats), "ok": ok,
                   "detail": (o or e).strip()[-200:]})
     if not ok:
-        return {"ok": False, "msg": "写补丁失败：%s" % e, "steps": steps}
+        return {"ok": False, "msg": "写补丁失败：%s" % e, "steps": steps, "services": []}
 
     d2, err2 = _probe([gid])
     checks = []
@@ -825,21 +919,32 @@ def apply_lib(gid, restart=True):
                   "detail": "%d/%d 处一致" % (sum(1 for x in checks if x["ok"]), len(checks))})
     if not allok:
         return {"ok": False, "msg": "回读字节不符，已中止（未挂载）", "steps": steps,
-                "checks": checks}
+                "checks": checks, "services": []}
 
     for var in vars_:
         f = FILES[var]
-        # 已经挂着的别再挂一层：叠加第二组时 mount --bind 同一对会再叠一层，
-        # 回滚时只卸一次就留下残层（后面 umount 又会踩到它）。
-        ok, o, e = ssh_ok("if awk -v t=%s '$2==t' /proc/mounts | grep -q .; then echo mounted; "
-                          "else mount --bind %s %s && mount -o remount,bind,exec,nosuid,nodev %s "
-                          "2>/dev/null && awk -v t=%s '$2==t{print \"mounted\"}' /proc/mounts; fi"
-                          % (f["path"], f["copy"], f["path"], f["path"], f["path"]), timeout=60)
+        # 同一份副本已挂着就不叠层；挂着别的来源（如旧路径 /var/car-menu）先卸掉再切新副本。
+        # remount,bind,exec 失败时回滚刚挂上的层，避免留下 noexec 层阻断库加载。
+        ok, o, e = ssh_ok(
+            "if awk -v t=%s -v c=%s '$2==t && $1==c' /proc/mounts | grep -q .; then echo mounted; "
+            "else "
+            "if awk -v t=%s '$2==t' /proc/mounts | grep -q .; then "
+            "i=0; while [ $i -lt 8 ] && [ \"$(awk -v t=%s '$2==t' /proc/mounts | wc -l | tr -d ' ')\" != 0 ]; "
+            "do umount %s 2>/dev/null || umount -l %s 2>/dev/null; sleep 1; i=$((i+1)); done; "
+            "fi; "
+            "if mount --bind %s %s; then "
+            "if mount -o remount,bind,exec,nosuid,nodev %s; then "
+            "awk -v t=%s '$2==t{print \"mounted\"}' /proc/mounts; "
+            "else umount %s 2>/dev/null; echo remount_failed; fi; "
+            "fi; fi"
+            % (f["path"], f["copy"], f["path"], f["path"], f["path"], f["path"],
+               f["copy"], f["path"], f["path"], f["path"], f["path"]), timeout=90)
         steps.append({"step": "bind-mount %s" % var, "ok": ok and "mounted" in o,
                       "detail": (o or e).strip()})
         if not (ok and "mounted" in o):
             return {"ok": False, "msg": "bind-mount 失败（xpin 未关或只读）：%s" % e,
-                    "steps": steps}
+                    "steps": steps, "services": _svcs()}
+        mounted_vars.append(var)
 
     if restart:
         for svc in sorted({FILES[v]["svc"] for v in vars_}):
@@ -853,7 +958,8 @@ def apply_lib(gid, restart=True):
         msg += " 本构建安全跳过 %d 项：%s" % (
             len(skipped), _skipped_summary(skipped))
     return {"ok": True, "msg": msg,
-            "steps": steps, "checks": checks, "skipped": skipped}
+            "steps": steps, "checks": checks, "skipped": skipped,
+            "services": _svcs()}
 
 
 # ---------------------------------------------------------------- 回滚（库组）
@@ -959,6 +1065,11 @@ def revert_lib(gid):
 
 def apply_noelon():
     steps = []
+    # 顺手清理老版本遗留的 /var/car-menu（释放 /var 空间；失败不挡 noelon 本身）
+    lg = mcu_mod.legacy_cleanup()
+    if lg.get("mounts") or lg.get("removed") or not lg.get("ok"):
+        steps.append({"step": "清理旧路径 /var/car-menu", "ok": bool(lg.get("ok")),
+                      "detail": lg.get("detail") or ""})
     # 桩脚本：与上游同样四行（echo 提示 + sleep 2147483647 挂住不退出）
     stub_lines = [
         "#!/bin/sh",

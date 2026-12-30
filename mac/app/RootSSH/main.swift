@@ -1802,7 +1802,8 @@ struct MCUView: View {
                     }.padding(6)
                 } label: { Label("E. 车机重启后一键恢复", systemImage: "clock.arrow.circlepath") }
 
-                Text("注意：xpin、bind-mount、标志文件 / 补丁副本在车机重启后失效，重启后需重跑；"
+                Text("注意：xpin、bind-mount、标志文件在车机重启后失效，重启后需重跑（补丁副本保留在 /home/tesla/car-menu，"
+                     + "固件升级后会自动校验并清理陈旧副本）；"
                      + "固件升级会覆盖 QtCarServer / libQtCarGUI / libApVizGodot，补丁偏移可能变化，"
                      + "先看上面的状态是否「未知」。哨兵回放的实时画面（Live Camera）另有 App 端地区判断，本页不覆盖。")
                     .font(.caption2).foregroundStyle(.secondary)

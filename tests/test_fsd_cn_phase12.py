@@ -351,7 +351,9 @@ class TestPhase1SymsAndReloc(unittest.TestCase):
         # 第一个文件失败后立即中止，不再调用后续库也零挂载
         self.assertEqual(mp.call_count, 1)
         self.assertFalse(any("mount --bind" in c for c in cmds))
-        self.assertFalse(any(mcu_mod.GUI_COPY in c or mcu_mod.VAPI_COPY in c for c in cmds))
+        self.assertFalse(any(("cp -f" in c or "chmod " in c)
+                             and (mcu_mod.GUI_COPY in c or mcu_mod.VAPI_COPY in c)
+                             for c in cmds))
         self.assertFalse(any("sv restart qtcar 2>" in c or "sv restart qtcar-vehicle" in c
                              for c in cmds))
         self.assertFalse(any("remote_photobooth_enabled" in c for c in cmds))
@@ -397,7 +399,8 @@ class TestPhase1SymsAndReloc(unittest.TestCase):
         self.assertEqual(mp.call_count, 2)
         # 第 1 个文件（QtCarServer）已正常挂载；第 2 个文件失败后不再碰 VAPI
         self.assertTrue(any("mount --bind" in c and mcu_mod.PATCHED in c for c in cmds))
-        self.assertFalse(any(mcu_mod.VAPI_COPY in c for c in cmds))
+        self.assertFalse(any(("cp -f" in c or "chmod " in c) and mcu_mod.VAPI_COPY in c
+                             for c in cmds))
         self.assertFalse(any("sv restart qtcar-vehicle" in c for c in cmds))
 
 
@@ -912,6 +915,7 @@ class TestPhase2DataAndProfiles(unittest.TestCase):
                     mock.patch.object(car_patch, "_probe", return_value=(bad, "")), \
                     mock.patch.object(car_patch, "_ensure_layout", return_value=(0, ["x"])) as me, \
                     mock.patch.object(car_patch, "ssh_ok", return_value=(True, "ok", "")), \
+                    mock.patch.object(car_patch.mcu_mod, "ssh_ok", return_value=(True, "ok", "")), \
                     mock.patch.object(car_patch.mcu_mod, "xpin_off", return_value=(True, "ok", [])):
                 res = car_patch.apply_lib(gid)
             self.assertTrue(me.called, gid)
@@ -933,6 +937,7 @@ class TestPhase2DataAndProfiles(unittest.TestCase):
     def _lib_ctx(self, dev):
         return self._revert_ctx(dev) + [
             mock.patch.object(car_patch, "_refresh_profile", return_value="fsd-cn"),
+            mock.patch.object(car_patch.mcu_mod, "ssh_ok", side_effect=dev.ssh),
             mock.patch.object(car_patch.mcu_mod, "xpin_off", return_value=(True, "ok", [])),
         ]
 
@@ -1127,6 +1132,9 @@ class TestRestoreSkipped(unittest.TestCase):
         with mock.patch.object(restore.trs_state, "get",
                                return_value={"groups": ["summon", "extras"]}), \
                 mock.patch.object(restore.mcu_mod, "tunnel_up", return_value=True), \
+                mock.patch.object(restore.mcu_mod, "legacy_cleanup",
+                                  return_value={"ok": True, "skipped": True, "mounts": [],
+                                                "removed": False, "detail": ""}), \
                 mock.patch.object(restore, "_detect_custom", return_value={}), \
                 mock.patch.object(restore, "_restart_services_once",
                                   return_value={"ok": True, "msg": "ok"}), \

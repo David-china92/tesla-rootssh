@@ -3,17 +3,19 @@
 """车机重启后一键恢复已安装的补丁与自定义组件（bind-mount / xpin / 标志文件全丢）。
 
 读 /home/tesla/.trs_state.json（/home 重启保留），把记录里启用过的模块按序重放：
-  1) B 区 库补丁组（groups 里的每个 id，noelon 只做一次）——先只写补丁/挂载，不重启
+  0) 清理旧路径 /var/car-menu（旧版本副本与旧挂载源）
+  1) B 区 库补丁组（groups 里的每个 lib 组）——先只写补丁/挂载，不重启
   2) A 区 哨兵回放（mcu 或 live）、摄像头能力全放开（webcam_full）、
      不闪灯（noflash；A 区 apply 已在共享副本上补回，只有单开它时才单跑）
   3) C 区 SR 增强（sr 门限值）
-  4) 所有 QtCar 补丁写完后，统一重启受影响服务一次（不再每组重启）
+  4) 所有 QtCar 补丁写完后，统一重启本轮实际写入/挂载涉及的服务一次（不再每组重启）
   5) 重建录像标志文件 / 刷新摄像头开关（服务重启后）
   6) EAP 无模块（eap）
   7) 自定义组件（不写状态文件，按车机上是否存在自动恢复）：
      - Tailscale（/home/tailscale-kit）
      - MCU2-Model-Manager / 全屏 UI（/home/thirdparty/apviz-models）
      - AllPlay（/home/allplay-tesla）
+  8) B 区 noelon（必须放在 A 区之后：避免 sleep 桩污染 /tmp/hl_run.orig 原版备份）
 """
 import os
 import sys
@@ -109,75 +111,140 @@ def _restart_services_once(services):
             "steps": steps}
 
 
-def _restore_post_restart(has_mcu, has_live, webcam_full):
-    """服务重启后再写一次录像标志文件与摄像头 DataValue，避免被重启清理。"""
+def _post_restart_cmd(has_mcu, has_live, webcam_full):
+    """拼 _restore_post_restart 的车机命令。返回 (命令段列表, {期望输出标记: 含义})。"""
     flags = []
     if has_mcu or webcam_full:
         flags.append(mcu_mod.FLAG)
     if webcam_full:
         flags.append(mcu_mod.FLAG_PHOTO)
-    cmds = []
+    parts = []
+    wants = []
     if flags:
-        cmds.append("mkdir -p /tmp/dashcam")
-        for f in flags:
-            cmds.append("printf '\\n' > %s" % f)
-        cmds.append("chown tesla:tesla %s 2>/dev/null" % " ".join(flags))
-        cmds.append("chmod 770 %s 2>/dev/null" % " ".join(flags))
+        fl = " ".join(flags)
+        # 标志文件写失败就短路到不了 FLAGS_OK；chown/chmod 用 || true 不短路后续开关写入
+        mk = ["mkdir -p /tmp/dashcam"] + ["printf '\\n' > %s" % f for f in flags]
+        parts.append(" && ".join(mk) + " && echo FLAGS_OK")
+        parts.append("chown tesla:tesla %s 2>/dev/null || true" % fl)
+        parts.append("chmod 770 %s 2>/dev/null || true" % fl)
+        wants.append(("FLAGS_OK", "标志文件"))
     if has_mcu or webcam_full:
-        cmds.append("/usr/local/bin/sdv FEATURE_CamViewerServiceEnabled true")
-        cmds.append("/usr/local/bin/sdv GUI_CamViewerServiceEnabled true")
+        parts.append("i=0; m=0; while [ $i -lt 5 ]; do "
+                     "/usr/local/bin/sdv FEATURE_CamViewerServiceEnabled true >/dev/null 2>&1 && "
+                     "/usr/local/bin/sdv GUI_CamViewerServiceEnabled true >/dev/null 2>&1 "
+                     "&& { m=1; break; }; sleep 1; i=$((i+1)); done; echo \"MSG=$m\"")
+        wants.append(("MSG=1", "sdv 持久开关"))
     if has_mcu or has_live:
-        cmds.append("/usr/local/bin/sdv %s true" % mcu_mod.CAM_DV)
-    if not cmds:
+        # CAM_DV 复用 mcu_mod.apply_live 的重试 + lv 回读逻辑（Debug 服务可能刚起）
+        parts.append("i=0; c=0; while [ $i -lt 10 ]; do "
+                     "/usr/local/bin/sdv %s true >/dev/null 2>&1; sleep 1; "
+                     "v=$(/usr/local/bin/lv %s 2>/dev/null); "
+                     "case \"$v\" in *true*) c=1; break;; esac; i=$((i+1)); done; "
+                     "echo \"CAM=$c\"" % (mcu_mod.CAM_DV, mcu_mod.CAM_DV))
+        wants.append(("CAM=1", "CAM_DV 回读"))
+    return parts, wants
+
+
+def _restore_post_restart(has_mcu, has_live, webcam_full):
+    """服务重启后再写一次录像标志文件与摄像头 DataValue，避免被重启清理。
+
+    - sdv（含 CAM_DV）带重试 + lv 回读校验；
+    - chown/chmod 不短路后续开关写入（|| true）；
+    - 各段都跑完，缺任一期望标记都算失败并指明缺哪一项。
+    """
+    parts, wants = _post_restart_cmd(has_mcu, has_live, webcam_full)
+    if not parts:
         return {"ok": True, "msg": "无需刷新摄像头标志", "steps": []}
-    cmds.append("echo POST_OK")
-    ok, out, err = mcu_mod.ssh_ok(" && ".join(cmds), timeout=60)
-    ok = ok and "POST_OK" in (out or "")
-    return {"ok": ok, "msg": "摄像头标志文件与开关已刷新" if ok else "刷新摄像头标志/开关失败：" + _tail(out, err),
-            "steps": [{"step": "刷新摄像头标志/开关", "ok": ok, "detail": _tail(out, err)}]}
+    cmd = "; ".join(parts + ["echo POST_OK"])
+    ok, out, err = mcu_mod.ssh_ok(cmd, timeout=150)
+    text = out or ""
+    missing = [label for tag, label in wants if tag not in text]
+    good = bool(ok and "POST_OK" in text and not missing)
+    detail = _tail(out, err)
+    if missing:
+        detail = ("未通过：%s；" % "、".join(missing) + detail)[-200:]
+    steps = [{"step": "刷新摄像头标志/开关（含重试与回读）", "ok": good, "detail": detail}]
+    return {"ok": good,
+            "msg": "摄像头标志文件与开关已刷新（含回读校验）" if good
+                   else "刷新摄像头标志/开关失败：" + detail,
+            "steps": steps}
 
 
 def _wait_qtcar_ready(timeout=60):
-    """等 QtCar 的 X 显示真正可用且 PID 连续 2 秒稳定，再进入模型/全屏恢复。"""
+    """等 QtCar 的 X 显示真正可用且 PID 连续 2 秒稳定，再进入模型/全屏恢复。
+
+    - 按真实耗时（date +%s）计时，避免每次 xwininfo 变慢时 60 轮超出 ssh 超时；
+    - 缺 xwininfo 时退化为 pidof QtCar + /tmp/.X11-unix/X0 socket 检测；
+    - 兼容 BusyBox `timeout` 需要 `-t` 的写法，缺 timeout 时直接 xwininfo。
+    """
     cmd = r'''
-i=0; last=""; stable=0
-while [ "$i" -lt %d ]; do
+end=$(( $(date +%%s) + %d ))
+last=""; stable=0
+HAVE_X=0; command -v xwininfo >/dev/null 2>&1 && HAVE_X=1
+TO=""
+if command -v timeout >/dev/null 2>&1; then
+  if timeout 1 true >/dev/null 2>&1; then TO="timeout 1";
+  elif timeout -t 1 true >/dev/null 2>&1; then TO="timeout -t 1"; fi
+fi
+while [ "$(date +%%s)" -lt "$end" ]; do
   p=$(pidof QtCar 2>/dev/null | awk '{print $1}')
-  if [ -n "$p" ] && [ "$p" = "$last" ] && [ -S /tmp/.X11-unix/X0 ] && \
-     DISPLAY=:0.0 timeout 2 xwininfo -root >/dev/null 2>&1; then
-    stable=$((stable+1))
+  if [ -n "$p" ] && [ "$p" = "$last" ] && [ -S /tmp/.X11-unix/X0 ]; then
+    if [ "$HAVE_X" = 1 ]; then
+      if DISPLAY=:0.0 $TO xwininfo -root >/dev/null 2>&1; then
+        stable=$((stable+1))
+      else
+        stable=0
+      fi
+    else
+      stable=$((stable+1))
+    fi
   else
     stable=0
   fi
   if [ "$stable" -ge 2 ]; then echo "QTCAR_READY pid=$p"; exit 0; fi
   last=$p
   sleep 1
-  i=$((i+1))
 done
 echo QTCAR_TIMEOUT
 exit 1
 ''' % int(timeout)
-    rc, out, err = mcu_mod.ssh(cmd, timeout=int(timeout) + 15)
+    rc, out, err = mcu_mod.ssh(cmd, timeout=int(timeout) + 20)
     return (rc == 0 and "QTCAR_READY" in (out or "")), _tail(out, err)
 
 
 def _restore_tailscale():
+    """恢复 Tailscale：幂等（pid 已存活就不重跑 start 脚本）、显式关闭 xpin、
+    bind-mount/remount 失败不再被 || true 吞掉。"""
+    steps = []
+    xok, xdet, _skipped = mcu_mod.xpin_off()
+    steps.append({"step": "关闭 xpin（Tailscale 挂载/执行需要）", "ok": xok,
+                  "detail": str(xdet)[:160]})
+    if not xok:
+        return {"ok": False, "msg": "关闭 xpin 失败，未恢复 Tailscale：%s" % xdet, "steps": steps}
     cmd = r'''
 set -u
 TS=/home/tailscale-kit
 if [ ! -f "$TS/bin/tailscaled" ]; then echo TK_MISSING; exit 2; fi
 mkdir -p /tmp/tailscale-kit
 if ! awk '$2=="/tmp/tailscale-kit"' /proc/mounts 2>/dev/null | grep -q .; then
-  mount --bind "$TS" /tmp/tailscale-kit 2>/dev/null || true
-  mount -o remount,bind,exec,nosuid,nodev /tmp/tailscale-kit 2>/dev/null || true
+  if ! mount --bind "$TS" /tmp/tailscale-kit; then echo TK_MOUNT_FAIL; exit 3; fi
 fi
-sh /tmp/tailscale-kit/bin/start-tailscaled.sh
-P=$(cat /tmp/tailscale-kit/run/tailscaled.pid 2>/dev/null)
+if ! mount -o remount,bind,exec,nosuid,nodev /tmp/tailscale-kit; then
+  echo TK_REMOUNT_FAIL; exit 3
+fi
+P=$(cat "$TS/run/tailscaled.pid" 2>/dev/null || cat /tmp/tailscale-kit/run/tailscaled.pid 2>/dev/null)
+ALREADY=0
+if [ -n "$P" ] && kill -0 "$P" 2>/dev/null; then
+  ALREADY=1
+else
+  sh /tmp/tailscale-kit/bin/start-tailscaled.sh
+  P=$(cat /tmp/tailscale-kit/run/tailscaled.pid 2>/dev/null)
+fi
 if [ -n "$P" ] && kill -0 "$P" 2>/dev/null; then
   if [ -d /sys/fs/cgroup/memory/system ]; then
     echo "$P" > /sys/fs/cgroup/memory/system/cgroup.procs 2>/dev/null || true
   fi
-  echo "TK_OK pid=$P cgroup=$(grep memory /proc/$P/cgroup 2>/dev/null)"
+  echo "TK_OK pid=$P already=$ALREADY cgroup=$(grep memory /proc/$P/cgroup 2>/dev/null)"
   exit 0
 fi
 echo TK_FAIL
@@ -186,9 +253,18 @@ exit 1
     rc, out, err = mcu_mod.ssh(cmd, timeout=80)
     ok = rc == 0 and "TK_OK" in (out or "")
     detail = _tail(out, err)
-    steps = [{"step": "恢复 Tailscale", "ok": ok, "detail": detail}]
-    return {"ok": ok, "msg": "Tailscale 已启动（已迁入 system cgroup）" if ok else "Tailscale 恢复失败：" + detail,
-            "steps": steps}
+    if ok and "already=1" in (out or ""):
+        msg = "Tailscale 已在运行（进程存活已确认，并已迁入 system cgroup）"
+    elif ok:
+        msg = "Tailscale 已启动（已迁入 system cgroup）"
+    elif "TK_MOUNT_FAIL" in (out or ""):
+        msg = "Tailscale 恢复失败：bind-mount /tmp/tailscale-kit 失败：" + detail
+    elif "TK_REMOUNT_FAIL" in (out or ""):
+        msg = "Tailscale 恢复失败：remount,bind,exec /tmp/tailscale-kit 失败：" + detail
+    else:
+        msg = "Tailscale 恢复失败：" + detail
+    steps.append({"step": "恢复 Tailscale", "ok": ok, "detail": detail})
+    return {"ok": ok, "msg": msg, "steps": steps}
 
 
 def _restore_allplay():
@@ -222,57 +298,84 @@ exit 1
 
 
 def _restore_model():
-    """等 QtCar 就绪 → 注册图标 → 启动进程 → 按 state.json 恢复全屏运行时。"""
+    """等 QtCar 就绪 → 注册图标 → 启动进程 → 按 state.json 恢复全屏运行时。
+
+    - 缺 mcu2ctl helper（用户自行安装的上游 MCU2-Model-Manager）不再硬失败：
+      注册与启动照常执行，仅在全屏 UI 需要开启时跳过并明确警告；
+    - 返回 qtcar_restarted=True 表示 action_register() 的 register.sh 重启过 QtCar，
+      调用方据此在注册完成后再补跑 _restore_post_restart()，避免标志/开关被二次重启清掉。
+    """
     import model_manager as mm
     steps = []
+    warnings = []
+
+    def _ret(ok, msg, restarted=False):
+        return {"ok": ok, "msg": msg, "steps": steps, "warnings": warnings,
+                "qtcar_restarted": bool(restarted)}
+
     ready, detail = _wait_qtcar_ready(60)
     steps.append({"step": "等待 QtCar 就绪", "ok": ready, "detail": detail})
     if not ready:
-        return {"ok": False, "msg": "等待 QtCar 就绪超时，未恢复车辆模型/全屏", "steps": steps}
+        return _ret(False, "等待 QtCar 就绪超时，未恢复车辆模型/全屏")
 
     st = mm._status_dict()
     if not st.get("ok"):
         steps.append({"step": "读取车辆模型状态", "ok": False, "detail": str(st.get("msg") or "")[:200]})
-        return {"ok": False, "msg": "读取车辆模型状态失败：" + str(st.get("msg") or ""), "steps": steps}
-    if not st.get("installed") or not st.get("helper"):
-        return {"ok": False, "msg": "车辆模型已安装，但缺少全屏控制组件（helper）", "steps": steps}
+        return _ret(False, "读取车辆模型状态失败：" + str(st.get("msg") or ""))
+    if not st.get("installed"):
+        return _ret(False, "未检测到已安装的 MCU2-Model-Manager，未恢复车辆模型/全屏")
+
+    qtcar_restarted = False
 
     if not st.get("registered"):
         r = mm.action_register()
         _append_steps(steps, r)
         if not r.get("ok"):
-            return {"ok": False, "msg": "注册「车辆模型」应用栏图标失败：" + str(r.get("msg") or ""), "steps": steps}
+            return _ret(False, "注册「车辆模型」应用栏图标失败：" + str(r.get("msg") or ""),
+                        qtcar_restarted)
+        qtcar_restarted = True   # register.sh 会重启 QtCar
         ready, detail = _wait_qtcar_ready(45)
         steps.append({"step": "注册后等待 QtCar 就绪", "ok": ready, "detail": detail})
         if not ready:
-            return {"ok": False, "msg": "注册图标后等待 QtCar 就绪超时", "steps": steps}
+            return _ret(False, "注册图标后等待 QtCar 就绪超时", qtcar_restarted)
         st = mm._status_dict()
 
     if not st.get("running"):
         r = mm.action_start()
         _append_steps(steps, r)
         if not r.get("ok"):
-            return {"ok": False, "msg": "启动车辆模型进程失败：" + str(r.get("msg") or ""), "steps": steps}
+            return _ret(False, "启动车辆模型进程失败：" + str(r.get("msg") or ""),
+                        qtcar_restarted)
         st = mm._status_dict()
 
     want_fs = bool(st.get("fullscreen_state"))
     kind = st.get("fullscreen_kind") or ""
     if want_fs and not st.get("fullscreen_runtime"):
-        if kind == "unsupported":
+        if not st.get("helper"):
+            w = ("缺少 mcu2ctl 全屏控制组件（helper），已跳过全屏 UI 恢复"
+                 "（应用注册与启动不受影响）")
+            warnings.append(w)
+            steps.append({"step": "恢复全屏 UI", "ok": True, "detail": w})
+        elif kind == "unsupported":
             steps.append({"step": "恢复全屏 UI", "ok": True, "detail": "当前固件不支持全屏 UI，安全跳过"})
         else:
             r = mm.action_fullscreen(True)
             _append_steps(steps, r)
             if not r.get("ok"):
-                return {"ok": False, "msg": "恢复全屏 UI 失败：" + str(r.get("msg") or ""), "steps": steps}
+                return _ret(False, "恢复全屏 UI 失败：" + str(r.get("msg") or ""),
+                            qtcar_restarted)
 
     st = mm._status_dict()
     want_fs = bool(st.get("fullscreen_state"))
     fs_kind = st.get("fullscreen_kind") or ""
-    fs_ok = (not want_fs) or bool(st.get("fullscreen_runtime")) or fs_kind == "unsupported"
+    has_helper = bool(st.get("helper"))
+    fs_ok = ((not want_fs) or bool(st.get("fullscreen_runtime"))
+             or fs_kind == "unsupported" or not has_helper)
     ok = bool(st.get("ok") and st.get("running") and st.get("registered") and fs_ok)
     if ok:
-        if want_fs and st.get("fullscreen_runtime"):
+        if want_fs and not has_helper:
+            msg = "车辆模型已启动并注册（缺少 mcu2ctl 全屏控制组件，已跳过全屏 UI）"
+        elif want_fs and st.get("fullscreen_runtime"):
             msg = "车辆模型已启动并注册，全屏 UI 已恢复"
         elif want_fs and fs_kind == "unsupported":
             msg = "车辆模型已启动并注册（当前固件不支持全屏 UI，已跳过）"
@@ -284,7 +387,7 @@ def _restore_model():
     steps.append({"step": "校验车辆模型与全屏状态", "ok": ok,
                   "detail": "running=%s registered=%s fullscreen_runtime=%s state=%s" % (
                       st.get("running"), st.get("registered"), st.get("fullscreen_runtime"), want_fs)})
-    return {"ok": ok, "msg": msg, "steps": steps}
+    return _ret(ok, msg, qtcar_restarted)
 
 
 def restore():
@@ -309,88 +412,111 @@ def restore():
         warnings.append(warn)
         steps.append({"step": "冲突检查（noelon 与实时哨兵）", "ok": True, "detail": warn})
 
-    need_services = set()
-    if has_mcu:
-        need_services.update(["qtcar-carserver", "qtcar", "hermes-livestream"])
-    elif has_live:
-        need_services.add("hermes-livestream")
-    if st.get("webcam_full"):
-        need_services.update(["qtcar-carserver", "qtcar", "qtcar-vehicle"])
-    if st.get("noflash") and not has_mcu:
-        need_services.add("qtcar-carserver")
-    for gid in groups:
-        if gid == "noelon" or gid not in car_patch.KINDS:
-            continue
-        for var in car_patch._group_vars(gid):
-            need_services.add(car_patch.FILES[var]["svc"])
-
-    plan = []
-    # 先批量写 B 区库补丁（restart=False），把整轮恢复的 QtCar 重启合并到最后一次
-    for gid in groups:
-        if gid == "noelon":
-            plan.append(("B区 禁用后台服务", lambda: car_patch.apply_noelon()))
-        elif gid in car_patch.KINDS:
-            plan.append(("B区 " + (_title(gid)), (lambda g=gid: car_patch.apply_lib(g, restart=False))))
-    if has_mcu:
-        # mcu_mod.apply() 第 9 步已经调 apply_live()，live 不用再单独跑一遍
-        plan.append(("A区 哨兵回放", lambda: mcu_mod.apply(do_restart=False)))
-    elif has_live:
-        plan.append(("A区 实时哨兵", lambda: _live(do_restart=False)))
-    if st.get("webcam_full"):
-        plan.append(("摄像头能力全放开", lambda: mcu_mod.apply_webcam_full(do_restart=False)))
-    if st.get("noflash") and not has_mcu:
-        # A 区 apply() 共享副本被重置时会自己补回不闪灯字节（第 4b 步），所以 mcu 在就不用单跑；
-        # 单开「能力全放开」/ 只单开不闪灯时，共享副本是新建的，得单独打一次。
-        plan.append(("不闪灯", lambda: mcu_mod.apply_noflash(do_restart=False)))
-    if st.get("sr"):
-        plan.append(("C区 SR 增强", lambda: sr_enhance.apply(side=int(st["sr"]))))
-    if need_services:
-        plan.append(("统一重启 QtCar 服务", lambda: _restart_services_once(need_services)))
-    if has_mcu or has_live or st.get("webcam_full"):
-        plan.append(("刷新摄像头标志/开关",
-                     lambda: _restore_post_restart(has_mcu, has_live, bool(st.get("webcam_full")))))
-    if st.get("eap"):
-        plan.append(("EAP 无模块", lambda: eap_mod.apply()))
-
-    # 自定义组件：按车机上是否安装自动恢复，不要求写入 .trs_state.json
-    if custom.get("tailscale"):
-        plan.append(("自定义 Tailscale", _restore_tailscale))
-    if custom.get("model"):
-        plan.append(("自定义 车辆模型/全屏", _restore_model))
-    if custom.get("allplay"):
-        plan.append(("自定义 AllPlay", _restore_allplay))
+    # 清理旧路径 /var/car-menu（老版本副本 + 旧挂载源），释放 /var 空间并避免挂载错位
+    try:
+        lg = mcu_mod.legacy_cleanup()
+    except Exception as e:  # noqa: BLE001
+        lg = {"ok": False, "mounts": [], "removed": False, "detail": str(e)}
+    if lg.get("mounts") or lg.get("removed") or not lg.get("ok"):
+        steps.append({"step": "清理旧路径 /var/car-menu", "ok": bool(lg.get("ok")),
+                      "detail": (lg.get("detail") or "")[:200]})
 
     results = []
-    for name, fn in plan:
+    modules = []
+    need_services = set()
+
+    def run_step(name, fn):
         try:
             r = fn()
         except Exception as e:  # noqa: BLE001
             r = {"ok": False, "msg": str(e)}
         ok = bool(r.get("ok"))
         d = r.get("msg") or ""
+        modules.append(name)
+        # 按实际成功写入/挂载的模块动态收集受影响服务（全跳过组不会触发重启）
+        for s in (r.get("services") or []):
+            if s:
+                need_services.add(s)
         # 构建下整组安全跳过（例如 fsd-cn 的 summon 全部条目未适配）不算恢复失败
         if not ok and r.get("all_skipped"):
             steps.append({"step": name, "ok": True, "detail": ("本构建安全跳过：" + d)[:200]})
             warnings.append("%s 在当前构建安全跳过（未写入）" % name)
             results.append(r)
-            continue
+            return r
         if r.get("skipped"):
             subs = car_patch._skipped_summary(r["skipped"])
             warnings.append("%s 安全跳过 %d 项：%s" % (name, len(r["skipped"]), subs))
         steps.append({"step": name, "ok": ok, "detail": d[:200]})
         results.append(r)
+        return r
+
+    # 1) B 区库补丁组（批处理：先只写/挂载，不重启，整轮统一重启一次）
+    for gid in groups:
+        if gid == "noelon" or gid not in car_patch.KINDS:
+            continue
+        run_step("B区 " + _title(gid), (lambda g=gid: car_patch.apply_lib(g, restart=False)))
+    # 2) A 区（defer_restart 让 sdv / CAM_DV 等延后到统一重启后再写，避免服务未起误报）
+    if has_mcu:
+        # mcu_mod.apply() 第 9 步已经调 apply_live()，live 不用再单独跑一遍
+        run_step("A区 哨兵回放",
+                 lambda: mcu_mod.apply(do_restart=False, defer_restart=True))
+    elif has_live:
+        run_step("A区 实时哨兵", lambda: _live(do_restart=False, defer_restart=True))
+    if st.get("webcam_full"):
+        run_step("摄像头能力全放开",
+                 lambda: mcu_mod.apply_webcam_full(do_restart=False, defer_restart=True))
+    if st.get("noflash") and not has_mcu:
+        # A 区 apply() 共享副本被重置时会自己补回不闪灯字节（第 4b 步），所以 mcu 在就不用单跑；
+        # 单开「能力全放开」/ 只单开不闪灯时，共享副本是新建的，得单独打一次。
+        run_step("不闪灯",
+                 lambda: mcu_mod.apply_noflash(do_restart=False, defer_restart=True))
+    if st.get("sr"):
+        run_step("C区 SR 增强", lambda: sr_enhance.apply(side=int(st["sr"])))
+    # 3) 统一重启一次：只重启本轮确实有模块写入/挂载的服务
+    if need_services:
+        run_step("统一重启 QtCar 服务", lambda: _restart_services_once(need_services))
+    post_needed = has_mcu or has_live or bool(st.get("webcam_full"))
+    if post_needed:
+        run_step("刷新摄像头标志/开关",
+                 lambda: _restore_post_restart(has_mcu, has_live, bool(st.get("webcam_full"))))
+    if st.get("eap"):
+        run_step("EAP 无模块", lambda: eap_mod.apply())
+
+    # 4) 自定义组件：按车机上是否安装自动恢复，不要求写入 .trs_state.json
+    if custom.get("tailscale"):
+        run_step("自定义 Tailscale", _restore_tailscale)
+    model_restarted = False
+    if custom.get("model"):
+        r = run_step("自定义 车辆模型/全屏", _restore_model)
+        for w in (r.get("warnings") or []):
+            warnings.append(w)
+        if r.get("qtcar_restarted"):
+            model_restarted = True
+    if custom.get("allplay"):
+        run_step("自定义 AllPlay", _restore_allplay)
+    # 模型注册（register.sh）会重启 QtCar：重启后标志文件/开关可能被清掉，补跑一次刷新
+    if model_restarted and post_needed:
+        run_step("刷新摄像头标志/开关（模型注册重启 QtCar 后）",
+                 lambda: _restore_post_restart(has_mcu, has_live, bool(st.get("webcam_full"))))
+    # 5) noelon 必须在 A 区（mcu/live）之后：apply_live 首次会把
+    #    /etc/sv/hermes-livestream/run 备份到 /tmp/hl_run.orig，noelon 先挂 sleep 桩
+    #    会被当成原版备份，导致 A 区 RunSandbox 校验失败。
+    if has_noelon:
+        run_step("B区 禁用后台服务", lambda: car_patch.apply_noelon())
+
     bad = [s["step"] for s in steps if not s["ok"]]
-    msg = ("已恢复 %d 个模块" % len(plan) if not bad
+    msg = ("已恢复 %d 个模块" % len(modules) if not bad
            else "有 %d 个模块失败：%s" % (len(bad), ", ".join(bad)))
     if warnings:
         msg += "；" + " ".join(warnings)
     return {"ok": not bad, "steps": steps, "msg": msg,
-            "modules": [n for n, _ in plan], "warnings": warnings}
+            "modules": modules, "warnings": warnings}
 
 
-def _live(do_restart=True):
-    st, ok = mcu_mod.apply_live(do_restart=do_restart)
-    return {"ok": ok, "steps": st, "msg": "实时哨兵已恢复" if ok else "实时哨兵恢复失败"}
+def _live(do_restart=True, defer_restart=False):
+    st, ok = mcu_mod.apply_live(do_restart=do_restart, defer_restart=defer_restart)
+    return {"ok": ok, "steps": st, "msg": "实时哨兵已恢复" if ok else "实时哨兵恢复失败",
+            "services": [mcu_mod.HERMES_SVC] if ok else []}
 
 
 def _title(gid):

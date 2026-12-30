@@ -14,6 +14,15 @@ import restore  # noqa: E402
 import model_manager  # noqa: E402
 
 
+def _fake_legacy():
+    return {"ok": True, "skipped": True, "mounts": [], "removed": False, "detail": ""}
+
+
+def _lib_services(gid):
+    return sorted({restore.car_patch.FILES[v]["svc"]
+                   for v in restore.car_patch._group_vars(gid)})
+
+
 class TestCustomDetection(unittest.TestCase):
     def test_detect_custom_parses_presence(self):
         out = "TAILSCALE=1\nALLPLAY=0\nMODEL=1\n"
@@ -38,6 +47,7 @@ class TestRestoreCustomPlan(unittest.TestCase):
 
         with mock.patch.object(restore.trs_state, "get", return_value={}), \
                 mock.patch.object(restore.mcu_mod, "tunnel_up", return_value=True), \
+                mock.patch.object(restore.mcu_mod, "legacy_cleanup", return_value=_fake_legacy()), \
                 mock.patch.object(restore, "_detect_custom",
                                   return_value={"tailscale": True, "model": True, "allplay": True}), \
                 mock.patch.object(restore, "_restore_tailscale", side_effect=fake("tailscale")), \
@@ -53,6 +63,7 @@ class TestRestoreCustomPlan(unittest.TestCase):
 
         with mock.patch.object(restore.trs_state, "get", return_value={"groups": []}), \
                 mock.patch.object(restore.mcu_mod, "tunnel_up", return_value=True), \
+                mock.patch.object(restore.mcu_mod, "legacy_cleanup", return_value=_fake_legacy()), \
                 mock.patch.object(restore, "_detect_custom",
                                   return_value={"tailscale": False, "model": False, "allplay": False}), \
                 mock.patch.object(restore, "_restore_tailscale",
@@ -80,11 +91,13 @@ class TestRestoreCustomPlan(unittest.TestCase):
         with mock.patch.object(restore.trs_state, "get",
                                return_value={"groups": ["media", "summon"]}), \
                 mock.patch.object(restore.mcu_mod, "tunnel_up", return_value=True), \
+                mock.patch.object(restore.mcu_mod, "legacy_cleanup", return_value=_fake_legacy()), \
                 mock.patch.object(restore, "_detect_custom", return_value={}), \
                 mock.patch.object(restore.car_patch, "apply_lib",
                                   side_effect=lambda gid, restart=True: (
                                       events.append(("apply", gid, restart))
-                                      or {"ok": True, "msg": gid, "steps": []})), \
+                                      or {"ok": True, "msg": gid, "steps": [],
+                                          "services": _lib_services(gid)})), \
                 mock.patch.object(restore, "_restart_services_once",
                                   side_effect=lambda svcs: (
                                       events.append(("restart", sorted(svcs)))
@@ -100,19 +113,27 @@ class TestRestoreCustomPlan(unittest.TestCase):
         with mock.patch.object(restore.trs_state, "get",
                                return_value={"mcu": 1, "webcam_full": 1, "groups": ["media", "extras"]}), \
                 mock.patch.object(restore.mcu_mod, "tunnel_up", return_value=True), \
+                mock.patch.object(restore.mcu_mod, "legacy_cleanup", return_value=_fake_legacy()), \
                 mock.patch.object(restore, "_detect_custom", return_value={}), \
                 mock.patch.object(restore.car_patch, "apply_lib",
                                   side_effect=lambda gid, restart=True: (
                                       events.append(("apply", gid, restart))
-                                      or {"ok": True, "msg": gid, "steps": []})), \
+                                      or {"ok": True, "msg": gid, "steps": [],
+                                          "services": _lib_services(gid)})), \
                 mock.patch.object(restore.mcu_mod, "apply",
                                   side_effect=lambda **kw: (
-                                      events.append(("mcu", kw.get("do_restart")))
-                                      or {"ok": True, "msg": "mcu", "steps": []})), \
+                                      events.append(("mcu", kw.get("do_restart"),
+                                                     kw.get("defer_restart")))
+                                      or {"ok": True, "msg": "mcu", "steps": [],
+                                          "services": ["qtcar-carserver", "qtcar",
+                                                       "hermes-livestream"]})), \
                 mock.patch.object(restore.mcu_mod, "apply_webcam_full",
                                   side_effect=lambda **kw: (
-                                      events.append(("webcam", kw.get("do_restart")))
-                                      or {"ok": True, "msg": "webcam", "steps": []})), \
+                                      events.append(("webcam", kw.get("do_restart"),
+                                                     kw.get("defer_restart")))
+                                      or {"ok": True, "msg": "webcam", "steps": [],
+                                          "services": ["qtcar-carserver", "qtcar",
+                                                       "qtcar-vehicle"]})), \
                 mock.patch.object(restore, "_restart_services_once",
                                   side_effect=lambda svcs: (
                                       events.append(("restart", sorted(svcs)))
@@ -123,8 +144,8 @@ class TestRestoreCustomPlan(unittest.TestCase):
                                       or {"ok": True, "msg": "post", "steps": []})):
             res = restore.restore()
         self.assertTrue(res["ok"], res)
-        self.assertIn(("mcu", False), events)
-        self.assertIn(("webcam", False), events)
+        self.assertIn(("mcu", False, True), events)
+        self.assertIn(("webcam", False, True), events)
         rest = [e for e in events if e[0] == "restart"]
         self.assertEqual(len(rest), 1)
         self.assertEqual(rest[0][1], ["hermes-livestream", "qtcar", "qtcar-carserver", "qtcar-vehicle"])
