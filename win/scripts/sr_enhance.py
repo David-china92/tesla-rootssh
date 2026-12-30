@@ -719,7 +719,7 @@ def status():
         "md_lib": nl > 0,
         "md_zip": nz > 0,
         "svc": "run:" in (st.get("SV") or ""),
-        "xpin_off": st.get("XP") == "0",
+        "xpin_off": st.get("XP") in ("0", "NA"),  # NA = 无 xpin 模块（fsd-cn），等同已关
         "orig_lib_exposed": info["lib_state"] == "orig",
         "orig_zip_exposed": info["zip_state"] == "orig",
         "lib_patched": info["lib_state"] == "patched",

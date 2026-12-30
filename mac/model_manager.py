@@ -116,6 +116,7 @@ fi
 printf 'RUNNING=%%s\n' "$RUNNING"
 printf 'REGISTERED=%%s\n' "$([ -d "$W" ] && echo 1 || echo 0)"
 printf 'MODEL_MOUNTED=%%s\n' "$(awk '$2=="%(model)s"{n=1} END{print n+0}' /proc/mounts 2>/dev/null)"
+printf 'MODEL_MOUNT_SRC=%%s\n' "$(awk -v t="%(model)s" '$5==t{src=$4} END{print src}' /proc/self/mountinfo 2>/dev/null)"
 printf 'VERSION=%%s\n' "$(cat "$H/.mcu2mm-version" 2>/dev/null)"
 printf 'STATE_B64=%%s\n' "$(base64 "$H/data/state/state.json" 2>/dev/null | tr -d '\n')"
 printf 'APVIZ_SVC=%%s\n' "$(sv status apviz 2>/dev/null | head -n 1)"
@@ -156,6 +157,15 @@ def _run_helper(args, timeout=30):
     return rc, out, err
 
 
+def _is_sr_zip_mount(mount_src):
+    """区分 ap_visualization.zip 的挂载源是不是 C 区 SR 增强（而非自定义 3D 模型）。"""
+    s = (mount_src or "").strip()
+    if not s:
+        return False
+    return (s.endswith("/car-menu/ap_visualization.patch")
+            or s.endswith("/car-menu/ap_visualization.new"))
+
+
 def _state_from_probe(vals):
     state = {}
     b64 = vals.get("STATE_B64") or ""
@@ -182,7 +192,10 @@ def _status_dict():
     helper = vals.get("HELPER") == "1"
     running = vals.get("RUNNING") == "1"
     registered = vals.get("REGISTERED") == "1"
-    mounted = vals.get("MODEL_MOUNTED") == "1"
+    raw_mounted = vals.get("MODEL_MOUNTED") == "1"
+    mount_src = vals.get("MODEL_MOUNT_SRC") or ""
+    sr_zip_mounted = raw_mounted and _is_sr_zip_mount(mount_src)
+    mounted = raw_mounted and not sr_zip_mounted
     arch = vals.get("ARCH") or ""
     version = vals.get("VERSION") or ("0.2.0" if installed else "")
     fs = {"ok": False, "kind": "unknown", "state": bool(state.get("fullscreen_ui")),
@@ -218,6 +231,8 @@ def _status_dict():
             msg = "已安装且进程运行中，但应用栏图标尚未注册；请点「注册到应用栏」（会重启 QtCar，停车操作）。"
         elif mounted:
             msg = "已安装并运行，当前显示自定义模型%s。" % (("：" + active) if active else "")
+        elif sr_zip_mounted:
+            msg = "已安装并运行，当前显示原厂 3D 模型（ap_visualization.zip 正由 C 区 SR 增强挂载）。"
         else:
             msg = "已安装并运行，当前显示原厂 3D 模型。"
     else:
@@ -232,6 +247,7 @@ def _status_dict():
         "running": running,
         "registered": registered,
         "model_mounted": mounted,
+        "sr_zip_mounted": sr_zip_mounted,
         "version": version,
         "active_model": active,
         "fullscreen_kind": fs.get("kind") or "unknown",
@@ -428,6 +444,12 @@ def action_factory():
         return _fail(st.get("msg") or "读取车机状态失败", steps)
     if not st.get("installed") or not st.get("helper"):
         return _fail("尚未安装本页打包的 v%s（含 mcu2ctl 控制组件）" % VERSION, steps)
+    if st.get("sr_zip_mounted") and not st.get("model_mounted"):
+        return _fail(
+            "当前挂载在 ap_visualization.zip 上的是 C 区 SR 增强资源包，并非自定义 3D 模型；"
+            "已中止以免误卸 SR 增强（如需卸除 SR 增强请到「车机补丁 → C 区」点回滚）。",
+            steps,
+        )
     was_running = bool(st.get("running"))
     if was_running:
         rc, out, err = mcu_mod.ssh("sh %s/scripts/stop.sh" % q(HOME_DIR), timeout=30)

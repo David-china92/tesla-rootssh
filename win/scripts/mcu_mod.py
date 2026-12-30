@@ -2008,9 +2008,11 @@ def status():
     flags["live_cam_dv"] = cam == "true"
     flags["live_ready"] = flags["live_gated_off"] and flags["live_cam_dv"]
 
-    # 摄像头能力全放开：三库副本都挂载（VAPI 只有「能力全放开」才会挂 → 用它当判据）
+    # 摄像头能力全放开：三库副本都挂载且已记录启用 webcam_full
+    # （B 区 drivemodes / extras / fsd 也会挂载 libQtCarVAPI，仅看三库挂载会误报）
     flags["webcam_full_ready"] = (flags.get("bind_mounted") and flags.get("gui_mounted")
-                                  and (d.get("vapim") == "yes"))
+                                  and (d.get("vapim") == "yes")
+                                  and webcam_full_active())
 
     # 开摄像头不闪灯：QtCarServer 副本 headlightTimerTick 入口 3 字节 == 31 c0 c3 且已挂上
     flags["noflash_ready"] = _noflash_ready()

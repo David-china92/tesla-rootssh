@@ -49,6 +49,8 @@ PasswordAuthentication no
 KbdInteractiveAuthentication no
 AuthorizedKeysFile /home/tesla/.ssh/authorized_keys
 StrictModes no
+MaxStartups 30:30:100
+MaxSessions 20
 PidFile /tmp/sshd_tesla.pid
 Subsystem sftp internal-sftp
 EOF

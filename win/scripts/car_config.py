@@ -52,7 +52,7 @@ def ssh_run(cmd, timeout=25):
             ssh = cand
     args = [ssh, "-i", SSH_KEY, "-p", SSH_PORT,
             "-o", "StrictHostKeyChecking=no", "-o", "UserKnownHostsFile=" + null,
-            "-o", "ConnectTimeout=6", "-o", "BatchMode=yes",
+            "-o", "ConnectTimeout=10", "-o", "BatchMode=yes",
             "root@127.0.0.1", cmd]
     try:
         p = subprocess.run(args, capture_output=True, text=True, timeout=timeout)
@@ -64,7 +64,7 @@ def ssh_run(cmd, timeout=25):
 
 
 def tunnel_up():
-    rc, o, _ = ssh_run("echo __OK__", timeout=6)
+    rc, o, _ = ssh_run("echo __OK__", timeout=12)
     return rc == 0 and "__OK__" in o
 
 
@@ -117,7 +117,7 @@ def parse_ldvs(text):
 def read_live():
     rc, o, e = ssh_run(
         "printf '__TRS_BEGIN__\\n'; /usr/local/bin/ldvs; printf '\\n__TRS_END__\\n'",
-        timeout=30)
+        timeout=45)
     if rc != 0 or "__TRS_BEGIN__" not in o:
         return None, (e or "隧道未连通或 ldvs 执行失败")
     body = o.split("__TRS_BEGIN__", 1)[1].split("__TRS_END__", 1)[0]
