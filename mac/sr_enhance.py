@@ -1002,6 +1002,17 @@ def apply(do_restart=True, side=2):
         return fail("解析 zip 失败：%s" % zerr)
     step("算写入表", True, "ELF 头 8 KB；zip 4 个条目：%s" % "; ".join(zinfo))
 
+    # 2b) 清理未被挂载的旧副本：/var 只有 237.9 MB，旧 .patch（约 122 MB）和新 .new
+    # （约 128 MB）不能同时放下；不先删旧副本，克隆到一半必报 No space left on device。
+    # 此时旧挂载层已在第 1 步清掉，apviz 跑的是原版库，删除旧副本不影响画面。
+    if nl2 != 0:
+        step("清理旧副本", False, "仍有 %d 层旧挂载未清，无法安全删除旧副本" % nl2)
+        return fail("旧挂载仍有 %d 层未清，已中止（未删除任何旧副本）" % nl2)
+    ok, o, e = ssh_ok("rm -f %s %s %s %s && echo CLEANED" % (CA, CZ, NA, NZ), timeout=60)
+    step("清理旧副本", ok and "CLEANED" in (o or ""), (o or e).strip()[:120])
+    if not ok:
+        return fail("清理旧 SR 副本失败：%s" % e)
+
     # 3) 车机上克隆两份副本（拷的是原版，此刻 apviz 还在跑）
     ok, o, e = ssh_ok("mkdir -p %s; cp -f %s %s && chmod 644 %s && "
                       "cp -f %s %s && chmod 644 %s && echo COPIED"
