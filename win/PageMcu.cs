@@ -119,6 +119,9 @@ internal static class PageMcu
                 MaximumSize = new Size(760, 0)
             };
             row.Row.Controls.Add(d);
+            // 长文案折行时按实际 PreferredHeight 撑开行高，避免末行贴近/压住分割线
+            int rh = Math.Max(70, 24 + d.PreferredHeight + 10);
+            row.Row.Height = rh;
 
             row.State = new Label
             {
@@ -132,14 +135,14 @@ internal static class PageMcu
 
             var sep = new Panel
             {
-                Location = new Point(0, 66), Width = 1044, Height = 1,
+                Location = new Point(0, rh - 4), Width = 1044, Height = 1,
                 BackColor = Color.FromArgb(52, 54, 60)
             };
             row.Row.Controls.Add(sep);
 
             pb.Controls.Add(row.Row);
             rows.Add(row);
-            ry += 74;
+            ry += rh + 4;
         }
 
         var cgOut = OutBox(new Point(0, ry + 6), 1044, 130, true);
@@ -590,13 +593,13 @@ internal static class PageMcu
         yield return ("vent", "副驾出风关闭 / 车辆欢迎动画",
             "把 VehicleUtils::supportsVentShutoff() 改成恒 true，中国区也能关副驾出风；supportsVehicleIntro() 仅原版构建可用（fsd-cn 已无该符号，安全跳过，不影响出风关闭）。");
         yield return ("theater", "剧场 / 全档位视频 / 剧场全屏 / 个性喇叭",
-            "放开剧场可点与全档位视频播放、挡内剧场全屏按钮（符号定位，双构建通用）；Boombox 9 处目前仅原版构建可用，fsd-cn 自动安全跳过。");
+            "放开剧场可点与全档位视频播放、挡内剧场全屏按钮（符号定位，双构建通用）；Boombox 9 处双构建适配（fsd-cn 对应 ExternalSpeakerSettings / ExternalSoundDropdown 内站点，跳转距离按该构建布局修正）。");
         yield return ("drivemodes", "加速模式 / 牵引力控制 / TLSSC / 自动换挡 / AP 限速 / USS 十区",
-            "牵引力滑块 / TLSSC（GUI+VAPI）/ 自动换挡（GUI+VAPI）/ AP 限速 / USS 十区（符号/双构建表适配）；加速模式 4 处与 TLSSC 国家位图在 fsd-cn 尚未 100% 定位，安全跳过。");
+            "牵引力滑块 / TLSSC（GUI+VAPI）/ 自动换挡（GUI+VAPI）/ AP 限速 / USS 十区（符号/双构建表适配）；加速模式 4 处双构建适配，TLSSC 国家批准在 fsd-cn 为显式国家比较（无 1 字节位图），改 isStopsApprovedCountryCode 恒 true 覆盖 CN；USS 十区改回 RUBBERBAND_status 在 fsd-cn 原厂已满足，安全跳过。");
         yield return ("otahide", "关闭 OTA / 屏蔽更新弹窗与图标",
             "canUpdate 恒返回 0（挡住倒计时与 gostaged）；fsd-cn 4 处按 .dynsym 符号重定位，原版后 3 处为函数内站点（ScheduleStatusBarItem::updateAvailableChanged / SoftwareUpdateStatusItem::updateIcon / SoftwareUpdateManager::gearChanged）。");
         yield return ("summon", "智能召唤距离限值 1000m / 配置变化不自动重启",
-            "readDasSmartSummonMessage 把 Travel/Proximity 限值固定 1000.0f；配置变化触发器恒真，改配置不再重启 QtCar 进程（fsd-cn 两处内部站点待适配，当前安全跳过）。");
+            "readDasSmartSummonMessage 把 Travel/Proximity 限值固定 1000.0f；配置变化触发器恒真，改配置不再重启 QtCar 进程（双构建适配：fsd-cn 为 SSE 指令流，按原厂反汇编定位两处 float 写入与 Utils quit 调用站点）。");
         yield return ("fsd", "FSD 控制权 / FSD 全能力放开",
             "VehicleUtils / DasUtils 共 12 个 FSD 相关判定恒 true（GUI + VAPI 各 12 处，共 24 处）：FSD 控制权、批准区域、FSD 应用、允许 FSD 控制、允许自动启用 FSD、驻车启动 FSD、FSD 面板启动、驻车启动偏好、FSD 目的地行为、DAS 驻车启动、DAS 全自动驾驶、DAS 全自动驾驶启用。");
         yield return ("extras", "本车额外可用功能（符号定位）",

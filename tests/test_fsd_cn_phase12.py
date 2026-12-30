@@ -551,8 +551,8 @@ class TestPhase2DataAndProfiles(unittest.TestCase):
 
     def test_fsd_cn_effective_counts_and_skips(self):
         exp = {
-            "vent": (1, 1), "theater": (3, 9), "drivemodes": (18, 6),
-            "otahide": (4, 0), "summon": (0, 3), "fsd": (24, 0),
+            "vent": (1, 1), "theater": (12, 0), "drivemodes": (23, 1),
+            "otahide": (4, 0), "summon": (3, 0), "fsd": (24, 0),
             "extras": (17, 0), "media": (6, 0),
         }
         for gid, (neff, nskip) in exp.items():
@@ -569,7 +569,7 @@ class TestPhase2DataAndProfiles(unittest.TestCase):
         self.assertIn(("CV", 7537822), dm)
         self.assertEqual(dm[("CV", 7537822)]["old"], "83e001")
         self.assertIn(("CV", 9494911), dm)
-        self.assertEqual(dm[("CV", 9494911)]["old"], "0f85e3000000")
+        self.assertEqual(dm[("CV", 9494911)]["old"], "0f85db000000")
         self.assertEqual(dm[("CV", 9494911)]["new"], "909090909090")
         self.assertIn(("CV", 7212768), dm)
         self.assertEqual(dm[("CV", 7212768)]["sym"], "_ZN12VehicleUtils19isSmartShiftAllowedEv")
@@ -578,6 +578,70 @@ class TestPhase2DataAndProfiles(unittest.TestCase):
             self.assertEqual(len(car_patch._eff_patches(gid, "default")),
                              len(tesla_groups.BY_ID[gid]["patches"]), gid)
             self.assertEqual(car_patch._skipped_entries(gid, "default"), [], gid)
+
+    def test_phase12_rest_fsd_cn_adapted_sites_exact(self):
+        def emap(gid):
+            return {(p["var"], int(p["off"])): p
+                    for p in car_patch._eff_patches(gid, "fsd-cn")}
+
+        # 智能召唤：SSE 两处 1000.0f + Utils quit 调用点
+        sm = emap("summon")
+        self.assertEqual(
+            (sm[("CG", 44353809)]["old"], sm[("CG", 44353809)]["new"]),
+            ("0f57c06685c90f859b0100006683fa10f30f1143180f867afbffff",
+             "c7431800007a446683fa10909090909090909090900f867afbffff"))
+        self.assertEqual(
+            (sm[("CG", 44353840)]["old"], sm[("CG", 44353840)]["new"]),
+            ("0f57c06685c90f856c0100006683fa16f30f11431c0f8662fbffff",
+             "c7431c00007a446683fa16909090909090909090900f8662fbffff"))
+        self.assertEqual((sm[("CU", 4675737)]["old"], sm[("CU", 4675737)]["new"]),
+                         ("e842eee3ff", "b801000000"))
+        for k in (("CG", 44353809), ("CG", 44353840), ("CU", 4675737)):
+            self.assertEqual(len(sm[k]["old"]), len(sm[k]["new"]), k)
+
+        # 剧场 Boombox 9 处
+        th = emap("theater")
+        exp_th = {
+            ("CG", 45055970): ("e8898861ff", "b801000000"),
+            ("CG", 45056091): ("e8108861ff", "b801000000"),
+            ("CG", 45056113): ("e8fa8761ff", "b801000000"),
+            ("CG", 45056381): ("e8ee8661ff", "b801000000"),
+            ("CG", 45057300): ("e8578361ff", "b801000000"),
+            ("CG", 44923482): ("e8f18d63ff", "31c0909090"),
+            ("CG", 44923962): ("e8118c63ff", "31c0909090"),
+            ("CG", 44923970): ("7504", "eb2c"),
+            ("CG", 45057565): ("e84e9361ff", "e82e9361ff"),
+        }
+        for k, (old, new) in exp_th.items():
+            self.assertIn(k, th)
+            self.assertEqual((th[k]["old"], th[k]["new"]), (old, new), k)
+
+        # 加速模式 4 处 + TLSSC 国家批准（显式比较函数恒 true）+ USS site1 原厂字节修正
+        dm = emap("drivemodes")
+        exp_acc = {
+            ("CG", 60524606): ("0f85bc000000", "909090909090"),
+            ("CG", 60524678): ("e8559375fe", "e9c7020000"),
+            ("CG", 60437074): ("be03000000", "be02000000"),
+            ("CG", 60437136): ("400fb6f68d4602c3", "b8020000009090c3"),
+            ("CG", 57850768): ("4154555348", "b001c39090"),
+        }
+        for k, (old, new) in exp_acc.items():
+            self.assertIn(k, dm)
+            self.assertEqual((dm[k]["old"], dm[k]["new"]), (old, new), k)
+            self.assertEqual(len(old), len(new), k)
+        self.assertEqual(dm[("CG", 57850768)]["sym"],
+                         "_ZN12VehicleUtils26isStopsApprovedCountryCodeEv")
+        self.assertEqual(dm[("CV", 9494911)]["old"], "0f85db000000")
+        # 仍跳过条目的证据保留
+        uss_sk = [x for x in car_patch._skipped_entries("drivemodes", "fsd-cn")
+                  if "USS" in x["sub"]]
+        self.assertEqual(len(uss_sk), 1)
+        self.assertIn("RUBBERBAND_status", uss_sk[0]["reason"])
+        self.assertIn("0xcb69e8", uss_sk[0]["reason"])
+        vent_sk = car_patch._skipped_entries("vent", "fsd-cn")
+        self.assertEqual(len(vent_sk), 1)
+        self.assertIn("supportsVehicleIntro", vent_sk[0]["reason"])
+        self.assertIn("strings", vent_sk[0]["reason"])
 
     def test_effective_entries_have_no_conflicting_overlaps(self):
         for prof in ("fsd-cn", "default"):
@@ -753,12 +817,15 @@ class TestPhase2DataAndProfiles(unittest.TestCase):
 
     def test_status_without_copy_recognizes_fsd_cn(self):
         cmds = []
+        eff_f = car_patch._eff_patches("summon", "fsd-cn")
 
         def fake_ssh(cmd, timeout=90):
             cmds.append(cmd)
             if "echo __B__" in cmd:
                 body = ["echo __B__", "OG CG 79864856", "OG CU 5391480",
                         "SZ CG ", "SZ CU ", "MT CG ", "MT CU ", "XP NA", "echo __E__"]
+                for i, p in enumerate(eff_f):
+                    body.insert(-1, "BT summon %d %s" % (i, p["old"]))
                 return True, "\n".join(body) + "\n", ""
             if "stat -c %s" in cmd:
                 return True, "CG 79864856\nCU 5391480\n", ""
@@ -772,21 +839,24 @@ class TestPhase2DataAndProfiles(unittest.TestCase):
         self.assertEqual(car_patch._PROFILE, "fsd-cn")
         g = st["groups"]["summon"]
         self.assertEqual(g["state"], "off")
-        self.assertEqual(g["patches"], 0)
+        self.assertEqual(g["patches"], 3)
         self.assertEqual(g["total_patches"], 3)
-        self.assertEqual(len(g.get("skipped") or []), 3)
+        self.assertIsNone(g.get("skipped"))
         # 无副本时也命中原厂库尺寸（回退 stat 原路径）
         self.assertTrue(any(car_patch.FILES["CG"]["path"] in c for c in cmds))
 
     def test_apply_lib_all_skipped_returns_before_copy_and_xpin(self):
         with mock.patch.object(car_patch, "_refresh_profile", return_value="fsd-cn"), \
+                mock.patch.object(car_patch, "_eff_patches", return_value=[]), \
+                mock.patch.object(car_patch, "_skipped_entries",
+                                  return_value=[{"sub": "x", "reason": "r"}]), \
                 mock.patch.object(car_patch, "_layout", return_value={}), \
                 mock.patch.object(car_patch, "ssh_ok") as ms, \
                 mock.patch.object(car_patch.mcu_mod, "xpin_off") as mx:
             res = car_patch.apply_lib("summon")
         self.assertFalse(res["ok"])
         self.assertTrue(res.get("all_skipped"))
-        self.assertEqual(len(res.get("skipped") or []), 3)
+        self.assertEqual(len(res.get("skipped") or []), 1)
         ms.assert_not_called()
         mx.assert_not_called()
 
@@ -874,7 +944,7 @@ class TestPhase2DataAndProfiles(unittest.TestCase):
             return fn()
 
     def test_single_group_revert_unmounts_and_cleans_copy(self):
-        for gid in ("vent", "theater", "drivemodes", "otahide", "extras", "media"):
+        for gid in ("vent", "theater", "drivemodes", "otahide", "fsd", "extras", "media", "summon"):
             dev = _FakeLibDevice(applied=[gid])
             res = self._with_ctx(self._revert_ctx(dev), lambda: car_patch.revert_lib(gid))
             self.assertTrue(res["ok"], (gid, res))
@@ -916,7 +986,7 @@ class TestPhase2DataAndProfiles(unittest.TestCase):
                             for c in dev.cmds))
 
     def test_apply_then_revert_roundtrip_fsd_cn_groups(self):
-        for gid in ("vent", "theater", "drivemodes", "otahide", "fsd", "extras", "media"):
+        for gid in ("vent", "theater", "drivemodes", "otahide", "fsd", "extras", "media", "summon"):
             dev = _FakeLibDevice()
             res = self._with_ctx(self._lib_ctx(dev), lambda: car_patch.apply_lib(gid))
             self.assertTrue(res["ok"], (gid, res))
@@ -934,7 +1004,7 @@ class TestPhase2DataAndProfiles(unittest.TestCase):
             self.assertTrue(dev.umount_calls, gid)
 
     def test_all_group_pairs_apply_revert_no_deadlock(self):
-        groups = ["vent", "theater", "drivemodes", "otahide", "fsd", "extras", "media"]
+        groups = ["vent", "theater", "drivemodes", "otahide", "fsd", "extras", "media", "summon"]
         for g1 in groups:
             for g2 in groups:
                 if g1 == g2:
@@ -982,19 +1052,22 @@ class TestPhase2DataAndProfiles(unittest.TestCase):
         self.assertEqual(car_patch._skipped_summary(items, with_reason=True, limit=300),
                          "Boombox ×2（r）；Other（s）")
         self.assertEqual(car_patch._skipped_summary(items), "Boombox ×2；Other")
-        st = car_patch._skipped_entries("theater", "fsd-cn")
-        self.assertEqual(len(st), 9)
+        st = car_patch._skipped_entries("vent", "fsd-cn")
+        self.assertEqual(len(st), 1)
         summary = car_patch._skipped_summary(st)
-        self.assertEqual(summary.count("Boombox"), 1)
-        self.assertIn("×9", summary)
+        self.assertEqual(summary.count("supportsVehicleIntro"), 1)
 
     def test_pure_union_media_enabled_keeps_shared_bytes(self):
         dev = _FakeLibDevice(applied=["media", "theater"])
         res = self._with_ctx(self._revert_ctx(dev), lambda: car_patch.revert_lib("theater"))
         self.assertTrue(res["ok"], res)
         # media 明确在 trs_state 里启用 → 它的 3 处共享字节必须保留，避免破坏 media
+        shared = {(p["var"], int(p["off"]))
+                  for p in car_patch._eff_patches("media", "fsd-cn")}
         for p in car_patch._eff_patches("theater", "fsd-cn"):
-            self.assertEqual(dev.overlay[(p["var"], int(p["off"]))], p["new"].lower())
+            want = (p["new"] if (p["var"], int(p["off"])) in shared else p["old"]).lower()
+            self.assertEqual(dev.overlay[(p["var"], int(p["off"]))], want,
+                             (p["var"], p["off"]))
         self.assertTrue(any(s["step"].startswith("保留共用补丁字节（3 处）")
                             for s in res["steps"]), res["steps"])
 
@@ -1018,8 +1091,9 @@ class TestPhase2DataAndProfiles(unittest.TestCase):
         self.assertIn("PreferredHeight", cs)
         self.assertIn('TryGetProperty("skipped"', cs)
         self.assertIn('s + " ×"', cs)
-        for gid in ("vent", "theater", "drivemodes", "otahide", "summon"):
-            self.assertIn(tesla_groups.BY_ID[gid]["title"], cs)
+        for gid in car_patch.ALL_IDS:
+            self.assertIn(car_patch.TITLES[gid], cs, gid)
+            self.assertIn(car_patch.DESCS[gid], cs, gid)
         with open(os.path.join(ROOT, "win", "PageConfig.cs"), encoding="utf-8") as f:
             pc = f.read()
         self.assertIn("live_missing", pc)
