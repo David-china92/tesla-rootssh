@@ -601,6 +601,120 @@ class TestStatusRevertRuntime(unittest.TestCase):
         self.assertFalse(r["steps"][-1]["ok"])
 
 
+class TestJunctionCameraContract(unittest.TestCase):
+    """锁定 orig 与 fsd-cn 的路口鸟瞰契约：防止误套用旧 SceneCamera 偏移破坏 mPose。"""
+
+    def test_orig_junc_code_and_keylist_contract(self):
+        c2 = LSD.junc_code(2)
+        c3 = LSD.junc_code(3)
+        self.assertEqual(len(c2), 129)
+        self.assertEqual(len(c3), 129)
+        diffs = [i for i in range(len(c2)) if c2[i] != c3[i]]
+        self.assertEqual(diffs, [LSD.JUNC_IMM])
+        self.assertEqual(c2[LSD.JUNC_IMM], 2)
+        self.assertEqual(c3[LSD.JUNC_IMM], 3)
+        with self.assertRaises(ValueError):
+            LSD.junc_code(4)
+        writes = LSD.junc_writes(2)
+        self.assertEqual(len(writes), 3)
+        self.assertEqual(writes[0], (LSD.JUNC_VA - 0x1000, c2))
+        # orig adds 4 keychecks when side != 0; fsd-cn currently disables junc
+        self.assertEqual(len(SR._keylist(0, SR.PROFILE_ORIG)), 6)
+        self.assertEqual(len(SR._keylist(2, SR.PROFILE_ORIG)), 10)
+        self.assertEqual(len(SR._keylist(3, SR.PROFILE_ORIG)), 10)
+        self.assertFalse(SR.PROFILE_FSD_CN["junc"])
+        self.assertEqual(len(SR._keylist(0, SR.PROFILE_FSD_CN)), 6)
+        self.assertEqual(len(SR._keylist(2, SR.PROFILE_FSD_CN)), 6)
+        self.assertEqual(len(SR._keylist(3, SR.PROFILE_FSD_CN)), 6)
+
+    def test_fsd_cn_code_page_free_tail_and_rel32(self):
+        code_end = SR.FSD_CN_CODE + SR.FSD_CN_CODE_SIZE
+        page_end = (code_end + 0xFFF) & ~0xFFF
+        self.assertEqual(code_end, 0x2624A0)
+        self.assertEqual(page_end - code_end, 2912)
+        for hook_va in (0x140AD9, 0x13FB22, 0x140651, 0x13F765):
+            rel = code_end - (hook_va + 5)
+            self.assertTrue(-0x80000000 <= rel <= 0x7FFFFFFF, hex(hook_va))
+
+    def test_fsd_cn_sample_verified_offsets_configs_and_guard(self):
+        if not os.path.exists(SAMPLE_LIB):
+            self.skipTest("fsd-cn lib sample not present")
+        with open(SAMPLE_LIB, "rb") as f:
+            b = f.read()
+        self.assertEqual(_sha(b), SR.FSD_CN_ORIG_LIB)
+        # SceneValues getters share exact offsets with orig
+        self.assertEqual(b[0x15B910 - 0x1000 : 0x15B917 - 0x1000].hex(), "8b87842c0000c3")
+        self.assertEqual(b[0x15DFB0 - 0x1000 : 0x15DFB9 - 0x1000].hex(), "f30f1087282c0000c3")
+        self.assertEqual(b[0x15DE00 - 0x1000 : 0x15DE08 - 0x1000].hex(), "0fb687492c0000c3")
+        self.assertEqual(b[0x15DB80 - 0x1000 : 0x15DB89 - 0x1000].hex(), "f30f1087342c0000c3")
+        self.assertEqual(b[0x15EB10 - 0x1000 : 0x15EB16 - 0x1000].hex(), "b801000000c3")
+        # FSDWideIntersectionDetection: active() and hysteresis (+6 until > 300, -1 decay)
+        self.assertEqual(b[0x13FFA0 - 0x1000 : 0x13FFA5 - 0x1000].hex(), "0fb64706c3")
+        self.assertEqual(b[0x13FF2D - 0x1000 : 0x13FF30 - 0x1000].hex(), "83ea01")
+        self.assertEqual(b[0x13FF4C - 0x1000 : 0x13FF54 - 0x1000].hex(), "8d56066681fa2c01")
+        # SceneCamera::update native pose 0x13 / 0x14 path and rel32 targets
+        self.assertEqual(b[0x140AD9 - 0x1000 : 0x140AE0 - 0x1000].hex(), "498bbd08070000")
+        self.assertEqual(b[0x140B41 - 0x1000 : 0x140B46 - 0x1000].hex(), "e8faa0f5ff")
+        call_disp = struct.unpack_from("<i", b, 0x140B41 - 0x1000 + 1)[0]
+        self.assertEqual(0x140B41 + 5 + call_disp, 0x9AC40)
+        self.assertEqual(b[0x140B46 - 0x1000 : 0x140B55 - 0x1000].hex(), "0fb6c0be1400000029c6e9fcfaffff")
+        jmp_disp = struct.unpack_from("<i", b, 0x140B50 - 0x1000 + 1)[0]
+        self.assertEqual(0x140B50 + 5 + jmp_disp, 0x140651)
+        # SceneCamera layout guard: 0x1b60=int32 mPose, 0x1b64=int32 mPrevPose, 0x1b68=float
+        self.assertEqual(b[0x13F8F6 - 0x1000 : 0x13F8FD - 0x1000].hex(), "4589b5641b0000")
+        self.assertEqual(b[0x13F904 - 0x1000 : 0x13F90B - 0x1000].hex(), "418985601b0000")
+        self.assertEqual(b[0x13E8C0 - 0x1000 : 0x13E8CA - 0x1000].hex(), "c783681b000000803b45")
+        self.assertEqual(b[0x13FC01 - 0x1000 : 0x13FC0A - 0x1000].hex(), "f3410f118d681b0000")
+        self.assertEqual(b[0x13FA2C - 0x1000 : 0x13FA37 - 0x1000].hex(), "41c785681b000000000000")
+        self.assertEqual(b[0x13FB22 - 0x1000 : 0x13FB2C - 0x1000].hex(), "4d8da5f01b00004c89e7")
+        # SceneCameraPose predicates (0x13 in poseDriving, not in poseMultiLane/poseTopdown)
+        self.assertEqual(b[0x146FC0 - 0x1000 : 0x146FCA - 0x1000].hex(), "83ef1083ff040f96c0c3")
+        self.assertEqual(b[0x146F40 - 0x1000 : 0x146F4A - 0x1000].hex(), "83ef1283e7fd0f94c0c3")
+        self.assertEqual(b[0x146F20 - 0x1000 : 0x146F3A - 0x1000].hex(),
+                         "83ff0f7f0b83ff0d0f9fc0c30f1f400083ef1583ff050f96c0c3")
+        # .rodata float constants (no +0x1000 VA shift)
+        self.assertEqual(struct.unpack_from("<f", b, 0x8C440)[0], 25.0)
+        self.assertEqual(struct.unpack_from("<f", b, 0x8C5B0)[0], 3000.0)
+        self.assertEqual(struct.unpack_from("<f", b, 0x8C238)[0], 40.0)
+        # Config key bindings resolved from static ctor 0x1412c0
+        def _cstr(va):
+            return b[va:b.index(b"\0", va)].decode("ascii")
+        def _lea_tgt(va):
+            off = va - 0x1000
+            return va + 7 + struct.unpack_from("<i", b, off + 3)[0]
+        self.assertEqual(_cstr(_lea_tgt(0x1412C2)), "cluster/camera_autosteer")
+        self.assertEqual(_lea_tgt(0x1412CD), 0x232900)
+        self.assertEqual(_lea_tgt(0x140BFA), 0x232900)
+        self.assertEqual(b[0x1412F8 - 0x1000 : 0x1412FA - 0x1000].hex(), "31d2")
+        self.assertEqual(_cstr(_lea_tgt(0x1414EF)), "cluster/enable_camera_peek_behind")
+        self.assertEqual(_lea_tgt(0x1414E3), 0x232780)
+        self.assertEqual(_lea_tgt(0x14087B), 0x232780)
+        self.assertEqual(b[0x141500 - 0x1000 : 0x141502 - 0x1000].hex(), "31d2")
+        self.assertEqual(_cstr(_lea_tgt(0x141686)), "cluster/min_time_between_driving_pose_ms")
+        self.assertEqual(_lea_tgt(0x141692), 0x232640)
+        self.assertEqual(_lea_tgt(0x13FC3D), 0x232640)
+        # build_lib on fsd-cn keeps identical output for side=0/2/3 while junc=False
+        out0, log0 = SR.build_lib(b, side=0)
+        out2, log2 = SR.build_lib(b, side=2)
+        out3, log3 = SR.build_lib(b, side=3)
+        self.assertEqual(_sha(out0), SR.FSD_CN_NEW_LIB)
+        self.assertEqual(out0, out2)
+        self.assertEqual(out0, out3)
+        self.assertFalse(any("路口鸟瞰" in ln for ln in log0))
+        self.assertTrue(any("跳过" in ln for ln in log2))
+        self.assertTrue(any("跳过" in ln for ln in log3))
+
+    def test_orig_junc_code_disassembles_cleanly(self):
+        text = _disasm_code_page(LSD.junc_code(2))
+        if text is None:
+            self.skipTest("llvm-objdump not available")
+        # Base address in _disasm_code_page is FSD_CN_CODE, so just verify instruction stream
+        self.assertIn("mov\tbyte ptr [r13 + 0x1b62]", text)
+        self.assertIn("cmp\tdword ptr [rax + 0x2c84], 0x2", text)
+        self.assertIn("0x41c80000", text)
+        self.assertIn("mov\tesi, 0x13", text)
+
+
 class TestMacWinParity(unittest.TestCase):
     def test_sr_scripts_byte_identical(self):
         for fname in ("sr_enhance.py", "lane_smooth_data.py"):
