@@ -194,6 +194,7 @@ internal static class PageMcu
         var dHook = Chip("开机自启", 290, 40); pd.Controls.Add(dHook);
         var dSummon = Chip("召唤就绪", 390, 40); pd.Controls.Add(dSummon);
         var dAutopark = Chip("自动泊车", 500, 40); pd.Controls.Add(dAutopark);
+        var dGaveup = Chip("VAPI 被抹回·已停写", 610, 40); pd.Controls.Add(dGaveup); dGaveup.Visible = false;
 
         var bEapRefresh = Ui.Btn("读取现状", 100); bEapRefresh.Location = new Point(0, 78); pd.Controls.Add(bEapRefresh);
         var bEapApply = Ui.Primary("启用 EAP", 110); bEapApply.Location = new Point(108, 78); pd.Controls.Add(bEapApply);
@@ -256,6 +257,14 @@ internal static class PageMcu
                     ChipSet(dHook, "开机自启", fl.GetValueOrDefault("eap_hook"));
                     ChipSet(dSummon, "召唤就绪", fl.GetValueOrDefault("eap_summon"));
                     ChipSet(dAutopark, "自动泊车", fl.GetValueOrDefault("eap_autopark"));
+                    bool gaveup = fl.GetValueOrDefault("eap_vapi_gaveup");
+                    dGaveup.Visible = gaveup;
+                    if (gaveup)
+                    {
+                        dGaveup.Text = "⚠ VAPI 被抹回·已停写（防重启循环）";
+                        dGaveup.ForeColor = Color.FromArgb(230, 160, 60);
+                        dGaveup.BackColor = Color.FromArgb(60, 46, 30);
+                    }
                 }
             }
             SetBusy(bsD, eSpin, false);

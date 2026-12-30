@@ -558,5 +558,120 @@ class TestAgyReviewFixes(unittest.TestCase):
             agent_server.log("test line")
 
 
+class TestSync5e2e086(unittest.TestCase):
+    """回归：上游 5e2e086（issue #15 #16 #17 #18）与本地 fsd-cn 适配合并。"""
+
+    def test_eap_vapi_backoff_keepalive_and_status_flags(self):
+        import inspect
+        ka = eap_mod._keepalive_rendered()
+        self.assertIn("vapi_guard()", ka)
+        self.assertIn('VAPI_N="$D/.vapi.retry"', ka)
+        self.assertIn('VAPI_NEXT="$D/.vapi.next"', ka)
+        self.assertIn('VAPI_GAVEUP="$D/.vapi.gaveup"', ka)
+        self.assertIn('if [ "$n" -ge 4 ]; then', ka)
+        self.assertIn('echo 5 > "$VAPI_N"; : > "$VAPI_GAVEUP"', ka)
+        self.assertIn("1) dly=30;; 2) dly=60;; 3) dly=120;; *) dly=300;;", ka)
+        self.assertIn('vapi_guard "$v"', ka)
+        # 本地 %LDVS% 占位替换与 record_orig 空文件保护仍然生效
+        self.assertNotIn("%LDVS%", ka)
+        self.assertIn('LDVS="/usr/local/bin/ldvs"', ka)
+        self.assertIn('[ -s "$ORIG" ] && return 0', ka)
+
+        out = "__B__\neapdir=yes\nka=yes\nvapi=Basic\nvretry=5\nvgaveup=yes\n__E__\n"
+        with mock.patch.object(eap_mod, "tunnel_up", return_value=True), \
+                mock.patch.object(eap_mod, "ssh_ok", return_value=(True, out, "")):
+            st = eap_mod.status()
+        self.assertTrue(st["ok"])
+        self.assertTrue(st["flags"]["eap_vapi_gaveup"])
+        self.assertEqual(st["flags"]["eap_vapi_retry"], 5)
+        self.assertIn("keepalive", st["msg"])
+
+        # apply 重置、revert 清理退避标记文件
+        apply_src = inspect.getsource(eap_mod.apply)
+        self.assertIn("rm -f %s %s/.vapi.retry %s/.vapi.next %s/.vapi.gaveup", apply_src)
+        revert_src = inspect.getsource(eap_mod.revert)
+        self.assertIn("rm -f %s/.vapi.retry %s/.vapi.next %s/.vapi.gaveup", revert_src)
+
+    def test_otahide_entry_new_and_reloc_merges_with_fsd_cn(self):
+        otahide = car_patch.BY_ID["otahide"]["patches"]
+        self.assertEqual(otahide[1]["sym"], "_ZN21ScheduleStatusBarItem22updateAvailableChangedEv")
+        self.assertEqual(otahide[1]["entry_new"], "c3909090")
+        self.assertEqual(otahide[2]["sym"], "_ZN24SoftwareUpdateStatusItem10updateIconEv")
+        self.assertEqual(otahide[2]["entry_new"], "c3909090")
+        self.assertEqual(otahide[3]["sym"], "_ZN21SoftwareUpdateManager11gearChangedEv")
+        self.assertEqual(otahide[3]["new"], "c3909090")
+
+        p = otahide[1]
+        key = car_patch._pkey(p)
+        lay = {"otahide": {"sz": {"CG": "1"}, "n": 1,
+                           "map": {key: {"off": 12345, "old": "4157415641", "new": "c3909090"}}}}
+        with mock.patch.object(car_patch, "_layout", return_value=lay):
+            eff = car_patch._eff_patches("otahide")
+        hit = [x for x in eff if x["off"] == 12345][0]
+        self.assertEqual(hit["old"], "4157415641")
+        self.assertEqual(hit["new"], "c3909090")
+        self.assertTrue(hit.get("reloc"))
+
+        # _ensure_layout entry_new 分支：内置偏移对不上 → 改用符号入口 ret；
+        # 内置偏移本来就命中（本构建）→ 不改行为
+        saved = {}
+
+        def fake_save(lay_):
+            saved.update(lay_)
+            return True
+
+        fake_group = {"id": "otahide", "patches": [p]}
+        common = dict(
+            _layout={},
+            _file_sizes={"CG": "123"},
+            _sym_off=({"off": 500, "old": "4157415641aabb", "size": 10}, None),
+            _elf_layout={},
+        )
+        with mock.patch.dict(car_patch.BY_ID, {"otahide": fake_group}), \
+                mock.patch.object(car_patch, "_layout", return_value=common["_layout"]), \
+                mock.patch.object(car_patch, "_file_sizes", return_value=common["_file_sizes"]), \
+                mock.patch.object(car_patch.mcu_mod, "_elf_layout", return_value=common["_elf_layout"]), \
+                mock.patch.object(car_patch.mcu_mod, "_sym_off", return_value=common["_sym_off"]), \
+                mock.patch.object(car_patch.mcu_mod, "_rd", return_value=b"\x90\x90\x90"), \
+                mock.patch.object(car_patch, "_save_layout", side_effect=fake_save):
+            n, notes = car_patch._ensure_layout("otahide", ["CG"], force=True)
+        self.assertEqual(n, 1)
+        self.assertEqual(saved["otahide"]["map"][key],
+                         {"off": 500, "old": "41574156", "new": "c3909090"})
+
+        saved.clear()
+        with mock.patch.dict(car_patch.BY_ID, {"otahide": fake_group}), \
+                mock.patch.object(car_patch, "_layout", return_value={}), \
+                mock.patch.object(car_patch, "_file_sizes", return_value={"CG": "123"}), \
+                mock.patch.object(car_patch.mcu_mod, "_elf_layout", return_value={}), \
+                mock.patch.object(car_patch.mcu_mod, "_sym_off", return_value=common["_sym_off"]), \
+                mock.patch.object(car_patch.mcu_mod, "_rd", return_value=b"\x0f\x95\xc2"), \
+                mock.patch.object(car_patch, "_save_layout", side_effect=fake_save):
+            n2, notes2 = car_patch._ensure_layout("otahide", ["CG"], force=True)
+        self.assertEqual(n2, 0)
+        self.assertEqual(saved["otahide"]["map"], {})
+
+    def test_fixip_cgroup_migration_and_gaveup_ui(self):
+        block = ('if [ -d /sys/fs/cgroup/memory/apps ]; then\n'
+                 '  echo $$ > /sys/fs/cgroup/memory/apps/cgroup.procs 2>/dev/null || true\n'
+                 '  log "cgroup=$(cat /proc/self/cgroup 2>/dev/null | grep memory: )"\n'
+                 'fi')
+        for p in (os.path.join(MAC_DIR, "fixip.template.sh"),
+                  os.path.join(WIN_DIR, "fixip.template.sh")):
+            with open(p, encoding="utf-8") as f:
+                txt = f.read()
+            self.assertIn(block, txt, p)
+            self.assertLess(txt.index("memory/apps/cgroup.procs"),
+                            txt.index("mkdir -p /home/tesla/.ssh /root/.ssh"), p)
+        with open(os.path.join(MAC_DIR, "app", "RootSSH", "main.swift"), encoding="utf-8") as f:
+            sw = f.read()
+        self.assertIn('eflags["eap_vapi_gaveup"]', sw)
+        self.assertIn("VAPI 被反复抹回", sw)
+        with open(os.path.join(ROOT, "win", "PageMcu.cs"), encoding="utf-8") as f:
+            cs = f.read()
+        self.assertIn("eap_vapi_gaveup", cs)
+        self.assertIn("VAPI 被抹回·已停写", cs)
+
+
 if __name__ == "__main__":
     unittest.main()

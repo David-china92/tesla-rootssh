@@ -97,14 +97,47 @@ setdv() {  # key value
   "$SDV" "$1" "$2" >/dev/null 2>&1
 }
 
+# VAPI_autopilot 写 Enhanced 会触发 libQtCarUtils 的「配置变化 → 重启进程」
+# (CarConfigChangeProcessRestarter)。车本身授权是 Basic（VAPI_autopilotBase=Basic）时
+# 写进去又会被抹回，5 秒后 keepalive 再写 → 无限重启循环（issue #16：~19 秒一轮、
+# 4 分 52 秒 16 次）。所以这里按退避重试，连续被抹回 5 次就停手并留日志。
+VAPI_N="$D/.vapi.retry"     # 已写次数（连续被抹回）
+VAPI_NEXT="$D/.vapi.next"   # 下次允许重写的时间（epoch 秒）
+VAPI_GAVEUP="$D/.vapi.gaveup"
+
+vapi_guard() {  # $1 = 当前读到的 VAPI_autopilot 值
+  v=$1; n=$(cat "$VAPI_N" 2>/dev/null || echo 0); now=$(date +%s)
+  next=$(cat "$VAPI_NEXT" 2>/dev/null || echo 0)
+  case "$v" in
+    Enhanced|SelfDriving|2|3)
+      # 保持住了 Enhanced 且已过退避窗 → 清零重试计数（只认真正的稳定，不认刚写完那一下）
+      if [ "$n" -gt 0 ] && [ "$now" -ge "$next" ]; then
+        echo 0 > "$VAPI_N"; rm -f "$VAPI_NEXT" "$VAPI_GAVEUP"
+        log "VAPI_autopilot 已保持 Enhanced，清零重试计数"
+      fi
+      return 0 ;;
+  esac
+  [ -f "$VAPI_GAVEUP" ] && return 0
+  [ "$now" -lt "$next" ] && return 0    # 退避窗口内：先不写，避免又触发重启
+  if [ "$n" -ge 4 ]; then
+    echo 5 > "$VAPI_N"; : > "$VAPI_GAVEUP"
+    log "VAPI_autopilot 连续被抹回 $n 次（was $v）：停手，避免 QtCar 重启循环。先开 B 区 summon（配置变化不自动重启）或停用 EAP"
+    return 0
+  fi
+  "$SDV" VAPI_autopilot 2 >/dev/null 2>&1
+  n=$((n + 1)); echo "$n" > "$VAPI_N"
+  case "$n" in
+    1) dly=30;; 2) dly=60;; 3) dly=120;; *) dly=300;;
+  esac
+  echo $((now + dly)) > "$VAPI_NEXT"
+  log "set VAPI_autopilot 2 (was $v)；第 $n 次，${dly}s 后再试"
+}
+
 once() {
   record_orig
-  # 1) VAPI_autopilot：Enhanced / SelfDriving 不动，其它写 Enhanced(2)
+  # 1) VAPI_autopilot：Enhanced / SelfDriving 不动，其它写 Enhanced(2)（带退避）
   v=$("$LDVS" 2>/dev/null | grep -E '^VAPI_autopilot,' | head -1 | cut -d, -f2)
-  case "$v" in
-    Enhanced|SelfDriving|2|3) ;;
-    *) "$SDV" VAPI_autopilot 2 >/dev/null 2>&1; log "set VAPI_autopilot 2 (was $v)";;
-  esac
+  vapi_guard "$v"
   # 2) 必选 EAP 开关
   for kv in %EAP_FEATURES%; do
     k=${kv%%=*}; val=${kv#*=}
@@ -185,9 +218,12 @@ def status():
         "echo \"vapi=$(%s 2>/dev/null | grep -E '^VAPI_autopilot,' | head -1 | cut -d, -f2)\";"
         "echo \"summon=$(%s 2>/dev/null | grep -E '^GUI_actuallySmartSummonAvailable,' | head -1 | cut -d, -f2)\";"
         "echo \"autopark=$(%s 2>/dev/null | grep -E '^GUI_useAutopark2,' | head -1 | cut -d, -f2)\";"
+        "echo \"vretry=$(cat %s/.vapi.retry 2>/dev/null)\";"
+        "echo \"vgaveup=$([ -f %s/.vapi.gaveup ] && echo yes || echo no)\";"
+        "echo \"vbase=$(%s 2>/dev/null | grep -E '^VAPI_autopilotBase,' | head -1 | cut -d, -f2)\";"
         "echo __E__"
     ) % (EAP_DIR, EAP_SH, EAP_DISABLED, "eap-keepalive", FIXIP,
-         EAP_PID, EAP_PID, LDVS, LDVS, LDVS)
+         EAP_PID, EAP_PID, LDVS, LDVS, LDVS, EAP_DIR, EAP_DIR, LDVS)
     ok, o, e = ssh_ok(cmd, timeout=40)
     if not ok or "__B__" not in (o or ""):
         return {"ok": False, "msg": "读取车机状态失败：%s" % (e or "无输出")}
@@ -198,6 +234,7 @@ def status():
             k, _, v = line.partition("=")
             d[k.strip()] = v.strip()
     vapi = (d.get("vapi") or "").strip()
+    nretry = (d.get("vretry") or "").strip()
     flags = {
         "eap_dir": d.get("eapdir") == "yes",
         "eap_installed": d.get("ka") == "yes",
@@ -207,8 +244,16 @@ def status():
         "eap_enhanced": vapi in ("Enhanced", "SelfDriving", "2", "3"),
         "eap_summon": (d.get("summon") or "") == "true",
         "eap_autopark": (d.get("autopark") or "") == "true",
+        # VAPI_autopilot 被网关反复抹回 → keepalive 已按退避停手（避免 QtCar 重启循环）
+        "eap_vapi_gaveup": (d.get("vgaveup") or "") == "yes",
+        "eap_vapi_retry": int(nretry) if nretry.isdigit() else 0,
     }
-    return {"ok": True, "flags": flags, "raw": d}
+    out = {"ok": True, "flags": flags, "raw": d}
+    if flags["eap_vapi_gaveup"]:
+        out["msg"] = ("VAPI_autopilot 被网关反复抹回 Basic，keepalive 已按退避停手（写一次就会触发 "
+                      "QtCar 重启，避免循环重启）。要彻底解决：先开 B 区 summon「配置变化不自动重启」"
+                      "再重开 EAP，或直接停用 EAP。")
+    return out
 
 
 def _install_autostart_hook():
@@ -274,10 +319,12 @@ def apply(do_autostart=True):
     steps = []
 
     ka = _keepalive_rendered()
-    # 写目录 + keepalive 脚本（base64 避免引号/换行转义坑）
+    # 写目录 + keepalive 脚本（base64 避免引号/换行转义坑）；重启用时清掉上次的退避计数
     cmd = ("mkdir -p %s && printf '%%s' %s | base64 -d > %s && chmod 755 %s && "
-           "rm -f %s && printf '%%s' %s | base64 -d > %s && echo ok"
+           "rm -f %s %s/.vapi.retry %s/.vapi.next %s/.vapi.gaveup && "
+           "printf '%%s' %s | base64 -d > %s && echo ok"
            % (EAP_DIR, _q(_b64(ka)), EAP_SH, EAP_SH, EAP_DISABLED,
+              EAP_DIR, EAP_DIR, EAP_DIR,
               _q(_b64("# no_confirm_ulc=false\nspeed_limit_from_signs=false\n")), EAP_CONF))
     ok, o, e = ssh_ok(cmd, timeout=60)
     steps.append({"step": "写入 eap-keepalive.sh / eap.conf", "ok": ok and "ok" in (o or ""),
@@ -358,7 +405,8 @@ def revert():
     hok, hdet = _remove_autostart_hook()
     steps.append({"step": "移除开机自启钩子", "ok": hok, "detail": hdet[:200]})
 
-    ok, o, e = ssh_ok("mkdir -p %s && : > %s && echo done" % (EAP_DIR, EAP_DISABLED), timeout=30)
+    ok, o, e = ssh_ok("mkdir -p %s && : > %s && rm -f %s/.vapi.retry %s/.vapi.next %s/.vapi.gaveup "
+                      "&& echo done" % (EAP_DIR, EAP_DISABLED, EAP_DIR, EAP_DIR, EAP_DIR), timeout=30)
     steps.append({"step": "置 disabled（哨兵）", "ok": ok, "detail": (o or e).strip()})
 
     bad = [s for s in steps if not s["ok"]]

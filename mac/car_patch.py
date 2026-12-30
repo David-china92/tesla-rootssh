@@ -131,6 +131,9 @@ def _eff_patches(gid):
         if hit:
             e["off"] = int(hit["off"])
             e["old"] = hit["old"]
+            if hit.get("new"):
+                # 入口式重定位（原条目是函数体内的指令补丁，换构建后改成「函数入口直接 ret」）
+                e["new"] = hit["new"]
             e["reloc"] = True
         out.append(e)
     return out
@@ -179,6 +182,22 @@ def _ensure_layout(gid, vars_, force=False):
             notes.append("%s: %s" % (sym, err))
             continue
         if r["off"] == p["off"]:
+            continue
+        entry_new = p.get("entry_new")
+        if entry_new:
+            # 函数体内的指令补丁（如 otahide 的 3 处状态表达式）在新构建上按原偏移找不到；
+            # 但函数本身有导出符号 → 改到函数入口直接 ret（等价于「这个更新就永远不发生」）。
+            # 上游 fsd-cn 实测（issue #8）就是用入口 c3909090，行为一致。
+            # 内置偏移本来就能对上（本构建）时仍用内置的指令级补丁，别改行为。
+            aoff = mcu_mod._rd(copy, p["off"], len(p["old"]) // 2)
+            if aoff is not None and aoff.hex() in (p["old"].lower(), p["new"].lower()):
+                continue
+            n = len(entry_new) // 2
+            old = (r["old"] or "")[:n * 2]
+            if len(old) != n * 2:
+                notes.append("%s: 入口字节不够长" % sym)
+                continue
+            m[_pkey(p)] = {"off": r["off"], "old": old, "new": entry_new}
             continue
         old = (r["old"] or "")[:len(p["old"])]
         # 只接受入口字节长度一致（_probe 只读 len(new) 字节做比对，old 太长会永不匹配）

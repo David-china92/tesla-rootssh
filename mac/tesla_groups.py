@@ -90,9 +90,9 @@ GROUPS = [
         "desc": 'canUpdate 恒返回 0（挡住倒计时与 gostaged），并屏蔽更新弹窗与状态栏更新图标。',
         "patches": [
             {"sub": 'SoftwareInstallPopup::canUpdate 恒 0（唯一门控点）', "var": 'CG', "off": 40052272, "old": '41564155', "sym": '_ZN20SoftwareInstallPopup9canUpdateEv', "new": '31c0c390'},
-            {"sub": '屏蔽更新弹窗与状态栏图标（3 处）', "var": 'CG', "off": 40704503, "old": '0f95c2', "new": '31d290'},
-            {"sub": '屏蔽更新弹窗与状态栏图标（3 处）', "var": 'CG', "off": 55252345, "old": '400f9fc6', "new": '31f69090'},
-            {"sub": '屏蔽更新弹窗与状态栏图标（3 处）', "var": 'CG', "off": 44677392, "old": '41554154', "new": 'c3909090'},
+            {"sub": '屏蔽更新弹窗与状态栏图标（3 处）', "var": 'CG', "off": 40704503, "old": '0f95c2', "sym": '_ZN21ScheduleStatusBarItem22updateAvailableChangedEv', "entry_new": 'c3909090', "new": '31d290'},
+            {"sub": '屏蔽更新弹窗与状态栏图标（3 处）', "var": 'CG', "off": 55252345, "old": '400f9fc6', "sym": '_ZN24SoftwareUpdateStatusItem10updateIconEv', "entry_new": 'c3909090', "new": '31f69090'},
+            {"sub": '屏蔽更新弹窗与状态栏图标（3 处）', "var": 'CG', "off": 44677392, "old": '41554154', "sym": '_ZN21SoftwareUpdateManager11gearChangedEv', "new": 'c3909090'},
         ],
     },
     {

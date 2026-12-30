@@ -1679,6 +1679,12 @@ struct MCUView: View {
                             chip(eflags["eap_hook"] as? Bool ?? false, "开机自启")
                             chip(eflags["eap_summon"] as? Bool ?? false, "召唤就绪")
                             chip(eflags["eap_autopark"] as? Bool ?? false, "自动泊车")
+                            if (eflags["eap_vapi_gaveup"] as? Bool ?? false) {
+                                Text("⚠ VAPI 被反复抹回，keepalive 已退避停写（防重启循环）")
+                                    .font(.caption).padding(.horizontal, 8).padding(.vertical, 4)
+                                    .background(Color.orange.opacity(0.16), in: Capsule())
+                                    .foregroundStyle(Color.orange)
+                            }
                             Spacer()
                             Button { Task { await backend.eapRefresh() } } label: {
                                 Label("读取现状", systemImage: "arrow.clockwise")
