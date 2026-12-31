@@ -309,6 +309,7 @@ final class Backend: ObservableObject {
         cancel.keyEquivalent = "\r"
         ok.keyEquivalent = ""
         return alert.runModal() == .alertSecondButtonReturn
+    }
 
     /// lvm_usb.py --inspect 的 JSON → 一行可读的判读。
     /// 最关键的是 ran：LBA 131329 首字节 'L' = 越界写命中过（加载器跑过）。
@@ -1607,7 +1608,7 @@ struct HomeView: View {
                                 .disabled(backend.busy || backend.selectedDisk.isEmpty)
                         }
                     }.padding(4)
-                } label: { Label("2. 200.11 及以下车机 · REMOVE_CMD 盘（只写末尾 N-2 扇区，不会清空现有文件）", systemImage: "sdcard") }
+                } label: { Label("2. 200.11 及以下车机 · REMOVE_CMD 盘（只写末尾 N-2 扇区，不保证保留现有文件，仅用专用空盘）", systemImage: "sdcard") }
 
                 GroupBox {
                     VStack(alignment: .leading, spacing: 8) {
@@ -1765,7 +1766,7 @@ struct ConfigView: View {
                     .font(.caption).foregroundStyle(.secondary)
                 Spacer()
                 if let c = backend.cfg {
-                    Text("显示 \(filtered.count)/\(c.total)   |   可改 \(c.editable)   |   已改 \(c.changed)"
+                    Text("显示 \(filtered.count)/\(c.total)   |   可改 \(rows.filter(\.editable).count)   |   已改 \(changes.count)"
                          + ((c.liveMissing ?? 0) > 0 ? "   |   本构建无 \(c.liveMissing ?? 0)" : ""))
                         .font(.caption).bold()
                 }
@@ -2850,12 +2851,6 @@ struct RootSSHApp: App {
             j += "\"cdhash\": \"\(cd)\", "
             j += "\"adhoc\": \(s.adhoc), "
             j += "\"bundle_id\": \"\(bid)\", "
-            // 几何信息：ioctl 双节点 / IOKit / diskutil 哪条读到、另一条 errno 是什么
-            let gd = DiskWriter.geometryDiag(dev)
-            let gsrc = DiskWriter.esc(gd.g?.source ?? "")
-            let gerr = DiskWriter.esc(gd.err)
-            let gtotal = gd.g?.total ?? 0
-            let gbps = gd.g?.bps ?? 0
             j += "\"ok\": \(okv), "
             j += "\"path\": \"\(pp)\", "
             j += "\"errs\": \"\(er)\", "

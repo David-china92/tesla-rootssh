@@ -160,8 +160,10 @@ internal static class PageMcu
         var subC = Ui.Sub1("原理：libApVizGodot 打 18 处 dd 补丁 + 10 处 hook + 注入 lane_smooth 代码页（车道灰底稳定、"
                          + "标线平滑淡入淡出），ap_visualization.zip 改 shader 与三套配色（Type 4 横线修正）。"
                          + "在车机上原地构建（只回传 ELF 头 8 KB + zip 条目，几十 KB），apviz 全程照常跑，"
-                         + "仅最后换挂载那几秒是停的。路口鸟瞰：原构建另打 3 块代码（0x141b10 决策块 + 两处跳板）；"
-                          + "fsd-cn 构建自动安全跳过路口鸟瞰（junc_supported=false），其余 SR 增强照常生效。");
+                         + "仅最后换挂载那几秒是停的。路口鸟瞰：左右车道数之和 ≥ 门限且停止线距离 0~25 m 时切 SR 鸟瞰视角（pose 0x13）；"
+                         + "原构建另打 3 块代码（0x141b10 决策块 + 两处跳板）；"
+                         + "fsd-cn 构建使用纯 SSE2 尾桩（0x2624a0，245 B + 两处跳板，6 帧进/15 帧出滞后防抖，保留 UICarModel 校验，覆盖 Model 3 / Y / Cybertruck）；"
+                         + "其余不支持该能力的构建（junc_supported=false）会自动跳过。");
         subC.Location = new Point(0, 0); subC.MaximumSize = new Size(1040, 0); pc.Controls.Add(subC);
         int cTop = subC.PreferredHeight + 8;
 
@@ -618,10 +620,6 @@ internal static class PageMcu
             "readDasSmartSummonMessage 把 Travel/Proximity 限值固定 1000.0f；配置变化触发器恒真，改配置不再重启 QtCar 进程（双构建适配：fsd-cn 为 SSE 指令流，按原厂反汇编定位两处 float 写入与 Utils quit 调用站点）。");
         yield return ("fsd", "FSD 控制权 / FSD 全能力放开",
             "VehicleUtils / DasUtils 共 12 个 FSD 相关判定恒 true（GUI + VAPI 各 12 处，共 24 处）：FSD 控制权、批准区域、FSD 应用、允许 FSD 控制、允许自动启用 FSD、驻车启动 FSD、FSD 面板启动、驻车启动偏好、FSD 目的地行为、DAS 驻车启动、DAS 全自动驾驶、DAS 全自动驾驶启用。");
-        yield return ("extras", "本车额外可用功能（符号定位）",
-            "按 .dynsym 符号重定位（原版与 fsd-cn 双构建通用）：副驾出风关闭 / 牵引力控制滑块 / 智能换挡 / TLSSC 红绿灯 5 项 / 屏蔽 OTA 更新门控。");
-        yield return ("media", "剧场核心 + OTA 图标隐藏（符号定位）",
-            "按 .dynsym 符号定位（双构建通用）：剧场可点 / 全挡位播放 / 挡内全屏 3 个判定恒 true；软件更新状态栏/图标更新 3 个 UI 方法置空。");
         yield return ("fullscreen", "全屏 UI（扩展可视化，无需车辆模型 App）",
             "静态放开 libQtCarGUI 的 supportsExtendedAutopilotViz（入口恒 true）与 allowExtendedAutopilotVizForCurrentShiftState（仅改函数内缓存配置判定为恒 1，完整保留倒车/挡位自动收回逻辑）；无需常驻 apviz-modelsd，QtCar 重启不掉全屏，启用/恢复后自动展开。");
         yield return ("noelon", "禁用后台服务 / 封堵远程执行面",

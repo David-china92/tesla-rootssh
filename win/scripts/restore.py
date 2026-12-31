@@ -479,6 +479,16 @@ def restore():
         results.append(r)
         return r
 
+    # 旧版本恢复记录里可能存在本版本已移除的组（如 fsd-cn 适配早期过渡版的
+    # extras / media）：不能默默跳过当作「已恢复」，必须明确报告未恢复并保留原记录，
+    # 让用户知道有项目没被重放（避免误以为恢复完成）。
+    unknown_groups = [gid for gid in groups
+                      if gid != "noelon" and gid not in car_patch.KINDS]
+    if unknown_groups:
+        steps.append({"step": "识别恢复记录里的未知/已移除组", "ok": False,
+                      "detail": "未恢复的旧版本记录组：" + "、".join(unknown_groups)
+                                + "（本版本已无该补丁组，可能是旧版本遗留记录；未执行恢复，原记录已保留）"})
+
     # 1) B 区库补丁组（批处理：先只写/挂载，不重启，整轮统一重启一次）
     for gid in groups:
         if gid == "noelon" or gid not in car_patch.KINDS:
@@ -543,12 +553,20 @@ def restore():
         run_step("B区 禁用后台服务", lambda: car_patch.apply_noelon())
 
     bad = [s["step"] for s in steps if not s["ok"]]
-    msg = ("已恢复 %d 个模块" % len(modules) if not bad
-           else "有 %d 个模块失败：%s" % (len(bad), ", ".join(bad)))
+    if unknown_groups:
+        msg = ("未完全恢复：%d 个模块已恢复，但旧版本记录里有 %d 个本版本已移除的组未恢复：%s（原记录已保留）"
+               % (len(modules), len(unknown_groups), "、".join(unknown_groups)))
+        other_bad = [b for b in bad if b != "识别恢复记录里的未知/已移除组"]
+        if other_bad:
+            msg += "；失败步骤：" + "、".join(other_bad)
+    else:
+        msg = ("已恢复 %d 个模块" % len(modules) if not bad
+               else "有 %d 个模块失败：%s" % (len(bad), ", ".join(bad)))
     if warnings:
         msg += "；" + " ".join(warnings)
     return {"ok": not bad, "steps": steps, "msg": msg,
-            "modules": modules, "warnings": warnings}
+            "modules": modules, "warnings": warnings,
+            "unrestored_groups": unknown_groups}
 
 
 def _live(do_restart=True, defer_restart=False):

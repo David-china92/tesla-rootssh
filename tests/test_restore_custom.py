@@ -257,3 +257,74 @@ class TestRestoreModel(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class TestLegacyRestoreRecords(unittest.TestCase):
+    """合并上游 v1.1.10 时移除了 fsd-cn 过渡版的 extras / media 两个组：
+    旧版本恢复记录里若仍带这些组，restore() 必须明确报告「未恢复」并保留原记录，
+    不能默默跳过并返回成功（否则用户会误以为恢复完成）。"""
+
+    def _run(self, groups):
+        with mock.patch.object(restore.trs_state, "get", return_value={"groups": groups}), \
+                mock.patch.object(restore.mcu_mod, "tunnel_up", return_value=True), \
+                mock.patch.object(restore.mcu_mod, "legacy_cleanup", return_value=_fake_legacy()), \
+                mock.patch.object(restore, "_detect_custom", return_value={}):
+            return restore.restore()
+
+    def test_removed_extras_group_reported_not_ok(self):
+        res = self._run(["extras"])
+        self.assertFalse(res["ok"], res)
+        self.assertEqual(res["unrestored_groups"], ["extras"])
+        self.assertEqual(res["modules"], [])
+        self.assertIn("extras", res["msg"])
+        self.assertTrue(any("未恢复" in (s.get("detail") or "") for s in res["steps"]), res["steps"])
+        self.assertTrue(any(s.get("ok") is False for s in res["steps"]), res["steps"])
+
+    def test_removed_media_group_reported_not_ok(self):
+        res = self._run(["media"])
+        self.assertFalse(res["ok"], res)
+        self.assertEqual(res["unrestored_groups"], ["media"])
+
+    def test_both_removed_groups_reported_not_ok(self):
+        res = self._run(["extras", "media"])
+        self.assertFalse(res["ok"], res)
+        self.assertEqual(sorted(res["unrestored_groups"]), ["extras", "media"])
+        self.assertEqual(res["modules"], [])
+
+    def test_valid_groups_still_restored_alongside_unknown(self):
+        applied = []
+
+        def fake_apply(gid, restart=True):
+            applied.append(gid)
+            return {"ok": True, "msg": gid, "steps": [], "services": []}
+
+        with mock.patch.object(restore.trs_state, "get",
+                               return_value={"groups": ["extras", "theater"]}), \
+                mock.patch.object(restore.mcu_mod, "tunnel_up", return_value=True), \
+                mock.patch.object(restore.mcu_mod, "legacy_cleanup", return_value=_fake_legacy()), \
+                mock.patch.object(restore, "_detect_custom", return_value={}), \
+                mock.patch.object(restore.car_patch, "apply_lib", side_effect=fake_apply):
+            res = restore.restore()
+        self.assertFalse(res["ok"], res)  # 有未恢复的旧组 → 不能报成功
+        self.assertEqual(applied, ["theater"])  # 仍要恢复能识别的组
+        self.assertEqual(res["unrestored_groups"], ["extras"])
+
+    def test_restore_does_not_rewrite_state_record(self):
+        # 原记录必须保留：restore() 不应写/清 .trs_state.json
+        for name in ("put", "set_flag", "group", "set_sr"):
+            self.assertFalse(hasattr(getattr(restore.trs_state, name), "__self__"))
+        res = self._run(["extras"])
+        self.assertFalse(res["ok"])
+        with mock.patch.object(restore.trs_state, "put") as put_m, \
+                mock.patch.object(restore.trs_state, "group") as grp_m:
+            res2 = self._run(["extras", "media"])
+        self.assertFalse(res2["ok"])
+        put_m.assert_not_called()
+        grp_m.assert_not_called()
+
+    def test_win_scripts_restore_identical(self):
+        with open(os.path.join(MAC_DIR, "restore.py"), "rb") as f:
+            a = f.read()
+        with open(os.path.join(ROOT, "win", "scripts", "restore.py"), "rb") as f:
+            b = f.read()
+        self.assertEqual(a, b)

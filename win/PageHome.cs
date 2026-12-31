@@ -73,7 +73,7 @@ internal static class PageHome
         y += 70;
 
         // 组2 专用 U 盘
-        var g2 = Ui.Group("2. 200.11 及以下车机 · REMOVE_CMD 盘（只写末尾 N-2 扇区，不会清空现有文件）"); g2.Location = new Point(20, y); Add(g2); y += 26;
+        var g2 = Ui.Group("2. 200.11 及以下车机 · REMOVE_CMD 盘（只写末尾 N-2 扇区，不保证保留现有文件，仅用专用空盘）"); g2.Location = new Point(20, y); Add(g2); y += 26;
         var dl = Ui.Text("U 盘"); dl.Location = new Point(24, y + 4); Add(dl);
         var disk = new ComboBox { DropDownStyle = ComboBoxStyle.DropDownList, Width = 460, Location = new Point(70, y) }; Add(disk);
         var dr = Ui.Btn("刷新 U 盘", 84); dr.Location = new Point(540, y); Add(dr);
