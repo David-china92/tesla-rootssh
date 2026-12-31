@@ -42,67 +42,212 @@ class SSHKeyTests(unittest.TestCase):
         self.assertEqual(ssh_keys._pub_material("   \n# only comment\n"), "")
 
     @unittest.skipUnless(HAS_KEYGEN, "需要 ssh-keygen")
-    def test_matching_keys_not_regenerated_and_private_mode_0600(self):
+    def test_readonly_matching_keys_not_modified_and_modes_preserved(self):
         with tempfile.TemporaryDirectory() as td:
             base = _copy_keys(os.path.join(td, "ssh"))
-            before = {n: Path(str(base / n) + ".pub").read_bytes()
-                      for n in ("id_tesla", "id_rev", "host_rev_key")}
-            priv_before = {n: (base / n).read_bytes()
-                           for n in ("id_tesla", "id_rev", "host_rev_key")}
+            before = {}
+            for n in ("id_tesla", "id_rev", "host_rev_key"):
+                priv = base / n
+                pub = Path(str(priv) + ".pub")
+                before[n] = (priv.read_bytes(), pub.read_bytes(),
+                             priv.stat().st_mode & 0o777, pub.stat().st_mode & 0o777)
             paths = ssh_keys.ensure_keys(base)
             self.assertEqual(set(paths), {"tesla", "rev", "host_rev"})
             self.assertEqual(paths["tesla"], base / "id_tesla")
             self.assertEqual(paths["rev"], base / "id_rev")
             self.assertEqual(paths["host_rev"], base / "host_rev_key")
             for n in ("id_tesla", "id_rev", "host_rev_key"):
-                self.assertEqual((base / n).read_bytes(), priv_before[n])
-                self.assertEqual(Path(str(base / n) + ".pub").read_bytes(), before[n])
-                self.assertEqual((base / n).stat().st_mode & 0o777, 0o600)
+                priv = base / n
+                pub = Path(str(priv) + ".pub")
+                self.assertEqual((priv.read_bytes(), pub.read_bytes(),
+                                  priv.stat().st_mode & 0o777,
+                                  pub.stat().st_mode & 0o777), before[n])
+            self.assertEqual(sorted(os.listdir(base)),
+                             ["host_rev_key", "host_rev_key.pub", "id_rev",
+                              "id_rev.pub", "id_tesla", "id_tesla.pub"])
 
     @unittest.skipUnless(HAS_KEYGEN, "需要 ssh-keygen")
-    def test_mismatched_pub_requires_explicit_replace_and_backs_up(self):
+    def test_mismatched_pub_raises_readonly_and_preserves_all_files(self):
         with tempfile.TemporaryDirectory() as td:
             base = _copy_keys(os.path.join(td, "ssh"))
-            tesla_priv = base / "id_tesla"
-            tesla_pub = base / "id_tesla.pub"
-            rev_priv_before = (base / "id_rev").read_bytes()
-            rev_pub_before = (base / "id_rev.pub").read_bytes()
-            host_before = (base / "host_rev_key").read_bytes()
-            priv_before = tesla_priv.read_bytes()
-            old_stat = tesla_pub.stat()
-            tesla_pub.write_text((base / "id_rev.pub").read_text(encoding="utf-8"),
-                                 encoding="utf-8")
-            os.utime(tesla_pub, ns=(old_stat.st_atime_ns, old_stat.st_mtime_ns + 1_000_000))
-            pub_before = tesla_pub.read_bytes()
-            # 默认不授权：不删除/改写，返回明确错误
+            priv = base / "id_tesla"
+            pub = base / "id_tesla.pub"
+            old_stat = pub.stat()
+            pub.write_text((base / "id_rev.pub").read_text(encoding="utf-8"),
+                           encoding="utf-8")
+            os.utime(pub, ns=(old_stat.st_atime_ns, old_stat.st_mtime_ns + 1_000_000))
+            priv_before = priv.read_bytes(); pub_before = pub.read_bytes()
+            priv_mode = priv.stat().st_mode & 0o777
+            pub_mode = pub.stat().st_mode & 0o777
+            listing = sorted(os.listdir(base))
             with self.assertRaises(ssh_keys.SSHKeyError) as cm:
                 ssh_keys.ensure_keys(base)
-            self.assertIn("不匹配", str(cm.exception))
-            self.assertIn("未自动删除", str(cm.exception))
-            self.assertIn("allow_replace=True", str(cm.exception))
-            self.assertEqual(tesla_priv.read_bytes(), priv_before)
-            self.assertEqual(tesla_pub.read_bytes(), pub_before)
-            self.assertFalse(Path(str(tesla_priv) + ".old").exists())
-            # 显式 allow_replace=True：先备份旧私钥/公钥(.old,0600)再替换
-            ssh_keys.ensure_keys(base, allow_replace=True)
-            self.assertNotEqual(tesla_priv.read_bytes(), priv_before)
-            self.assertEqual((base / "id_rev").read_bytes(), rev_priv_before)
-            self.assertEqual((base / "id_rev.pub").read_bytes(), rev_pub_before)
-            self.assertEqual((base / "host_rev_key").read_bytes(), host_before)
-            old_priv = Path(str(tesla_priv) + ".old")
-            old_pub = Path(str(tesla_pub) + ".old")
-            self.assertEqual(old_priv.read_bytes(), priv_before)
-            self.assertEqual(old_pub.read_bytes(), pub_before)
-            self.assertEqual(old_priv.stat().st_mode & 0o777, 0o600)
-            self.assertEqual(old_pub.stat().st_mode & 0o777, 0o600)
-            derived = subprocess.run(
-                ["ssh-keygen", "-y", "-f", str(tesla_priv)],
-                capture_output=True, text=True, timeout=15)
-            self.assertEqual(derived.returncode, 0, derived.stderr)
-            self.assertEqual(
-                ssh_keys._pub_material(derived.stdout),
-                ssh_keys._pub_material(tesla_pub.read_text(encoding="utf-8")),
-            )
+            msg = str(cm.exception)
+            self.assertIn("不匹配", msg)
+            self.assertIn("只读校验", msg)
+            self.assertIn("不会自动替换或覆盖", msg)
+            self.assertIn("请自行备份", msg)
+            self.assertEqual(priv.read_bytes(), priv_before)
+            self.assertEqual(pub.read_bytes(), pub_before)
+            self.assertEqual(priv.stat().st_mode & 0o777, priv_mode)
+            self.assertEqual(pub.stat().st_mode & 0o777, pub_mode)
+            self.assertEqual(sorted(os.listdir(base)), listing)
+            self.assertFalse(Path(str(priv) + ".old").exists())
+            self.assertFalse(Path(str(pub) + ".old").exists())
+
+    @unittest.skipUnless(HAS_KEYGEN, "需要 ssh-keygen")
+    def test_missing_pub_created_exclusive_0600_without_touching_private(self):
+        with tempfile.TemporaryDirectory() as td:
+            base = _copy_keys(os.path.join(td, "ssh"))
+            priv = base / "id_rev"
+            pub = base / "id_rev.pub"
+            priv_before = priv.read_bytes(); priv_mode = priv.stat().st_mode & 0o777
+            pub.unlink()
+            ssh_keys.ensure_keys(base)
+            self.assertEqual(priv.read_bytes(), priv_before)
+            self.assertEqual(priv.stat().st_mode & 0o777, priv_mode)
+            self.assertTrue(pub.exists())
+            self.assertEqual(pub.stat().st_mode & 0o777, 0o600)
+            keygen = shutil.which("ssh-keygen")
+            _txt, expected = ssh_keys._derive_pub_material(priv, keygen)
+            self.assertEqual(ssh_keys._pub_material(pub.read_text(encoding="utf-8")), expected)
+            self.assertEqual(sorted(os.listdir(base)),
+                             ["host_rev_key", "host_rev_key.pub", "id_rev",
+                              "id_rev.pub", "id_tesla", "id_tesla.pub"])
+
+    @unittest.skipUnless(HAS_KEYGEN, "需要 ssh-keygen")
+    def test_invalid_existing_pub_raises_readonly_without_overwriting(self):
+        with tempfile.TemporaryDirectory() as td:
+            base = _copy_keys(os.path.join(td, "ssh"))
+            priv = base / "id_tesla"
+            pub = base / "id_tesla.pub"
+            bad_pub = b"not-a-valid-public-key\n"
+            pub.write_bytes(bad_pub)
+            priv_before = priv.read_bytes(); listing = sorted(os.listdir(base))
+            with self.assertRaises(ssh_keys.SSHKeyError) as cm:
+                ssh_keys.ensure_keys(base)
+            msg = str(cm.exception)
+            self.assertIn("公钥已存在但内容无效", msg)
+            self.assertIn("只读校验", msg)
+            self.assertIn("不会自动覆盖", msg)
+            self.assertIn("请自行备份", msg)
+            self.assertEqual(priv.read_bytes(), priv_before)
+            self.assertEqual(pub.read_bytes(), bad_pub)
+            self.assertEqual(sorted(os.listdir(base)), listing)
+
+    @unittest.skipUnless(HAS_KEYGEN, "需要 ssh-keygen")
+    def test_missing_private_with_pub_raises_readonly_preserves_pub(self):
+        with tempfile.TemporaryDirectory() as td:
+            base = _copy_keys(os.path.join(td, "ssh"))
+            priv = base / "id_rev"
+            pub = base / "id_rev.pub"
+            pub_before = pub.read_bytes(); listing = sorted(os.listdir(base))
+            priv.unlink()
+            with self.assertRaises(ssh_keys.SSHKeyError) as cm:
+                ssh_keys.ensure_keys(base)
+            msg = str(cm.exception)
+            self.assertIn("缺少私钥但存在公钥", msg)
+            self.assertIn("只读校验", msg)
+            self.assertIn("请自行备份", msg)
+            self.assertFalse(priv.exists())
+            self.assertEqual(pub.read_bytes(), pub_before)
+            self.assertEqual(sorted(os.listdir(base)),
+                             [x for x in listing if x != "id_rev"])
+
+    @unittest.skipUnless(HAS_KEYGEN, "需要 ssh-keygen")
+    def test_generation_when_both_missing_created_0600_at_creation_time(self):
+        with tempfile.TemporaryDirectory() as td:
+            base = _copy_keys(os.path.join(td, "ssh"))
+            priv = base / "id_rev"
+            pub = base / "id_rev.pub"
+            other_before = {n: (base / n).read_bytes()
+                            for n in ("id_tesla", "id_tesla.pub",
+                                      "host_rev_key", "host_rev_key.pub")}
+            priv.unlink(); pub.unlink()
+            real_open = os.open
+            watched = []
+            def spy_open(path, flags, mode=0o777, *a, **kw):
+                fd = real_open(path, flags, mode, *a, **kw)
+                if str(path) in (str(priv), str(pub)):
+                    st = os.fstat(fd)
+                    watched.append((str(path), flags, mode, st.st_mode & 0o777))
+                return fd
+            with mock.patch.object(ssh_keys.os, "open", side_effect=spy_open):
+                ssh_keys.ensure_keys(base)
+            self.assertTrue(priv.exists() and pub.exists())
+            self.assertEqual(priv.stat().st_mode & 0o777, 0o600)
+            self.assertEqual(pub.stat().st_mode & 0o777, 0o600)
+            # 创建瞬间（os.open 返回 fd 立刻 fstat）就是 0600，且有 O_EXCL
+            self.assertEqual(len(watched), 2, watched)
+            by_path = {x[0]: x for x in watched}
+            for p in (priv, pub):
+                flags, mode, created_mode = by_path[str(p)][1:]
+                self.assertEqual(mode, 0o600)
+                self.assertEqual(created_mode, 0o600)
+                self.assertTrue(flags & os.O_EXCL)
+            keygen = shutil.which("ssh-keygen")
+            _txt, expected = ssh_keys._derive_pub_material(priv, keygen)
+            self.assertEqual(ssh_keys._pub_material(pub.read_text(encoding="utf-8")), expected)
+            for n, data in other_before.items():
+                self.assertEqual((base / n).read_bytes(), data)
+            self.assertEqual([f for f in os.listdir(base) if f.startswith(".sshkeys-")], [])
+            self.assertFalse(Path(str(priv) + ".old").exists())
+
+    @unittest.skipUnless(HAS_KEYGEN, "需要 ssh-keygen")
+    def test_missing_pub_exclusive_conflict_does_not_overwrite(self):
+        with tempfile.TemporaryDirectory() as td:
+            base = _copy_keys(os.path.join(td, "ssh"))
+            priv = base / "id_rev"
+            pub = base / "id_rev.pub"
+            priv_before = priv.read_bytes(); priv_mode = priv.stat().st_mode & 0o777
+            pub.unlink()
+            real_create = ssh_keys._create_exclusive_600
+            def conflict_on_pub(path, data):
+                if str(path) == str(pub) and not pub.exists():
+                    fd = os.open(str(pub), os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+                    try:
+                        os.write(fd, b"EXTERNAL-PUB\n")
+                    finally:
+                        os.close(fd)
+                return real_create(path, data)
+            with mock.patch.object(ssh_keys, "_create_exclusive_600", side_effect=conflict_on_pub):
+                with self.assertRaises(ssh_keys.SSHKeyError) as cm:
+                    ssh_keys.ensure_keys(base)
+            self.assertIn("公钥路径在创建前已出现", str(cm.exception))
+            self.assertIn("拒绝覆盖", str(cm.exception))
+            self.assertEqual(priv.read_bytes(), priv_before)
+            self.assertEqual(priv.stat().st_mode & 0o777, priv_mode)
+            self.assertEqual(pub.read_bytes(), b"EXTERNAL-PUB\n")
+
+    @unittest.skipUnless(HAS_KEYGEN, "需要 ssh-keygen")
+    def test_generation_or_publish_failure_leaves_no_partial_final_keys(self):
+        with tempfile.TemporaryDirectory() as td:
+            base = _copy_keys(os.path.join(td, "ssh"))
+            priv = base / "id_rev"
+            pub = base / "id_rev.pub"
+            priv.unlink(); pub.unlink()
+            real_run = subprocess.run
+            def fail_generate(args, *a, **kw):
+                if "-t" in args and "ed25519" in args:
+                    return mock.Mock(returncode=1, stdout="", stderr="simulated generate failure")
+                return real_run(args, *a, **kw)
+            with mock.patch.object(ssh_keys.subprocess, "run", side_effect=fail_generate):
+                with self.assertRaises(ssh_keys.SSHKeyError) as cm:
+                    ssh_keys.ensure_keys(base)
+            self.assertIn("生成 SSH 密钥失败", str(cm.exception))
+            self.assertFalse(priv.exists()); self.assertFalse(pub.exists())
+            self.assertEqual([f for f in os.listdir(base) if f.startswith(".sshkeys-")], [])
+            # 发布公钥时失败：清理本次刚创建的私钥，保持双方均不存在
+            real_create = ssh_keys._create_exclusive_600
+            def fail_pub(path, data):
+                if str(path) == str(pub):
+                    raise OSError(5, "simulated pub publish failure")
+                return real_create(path, data)
+            with mock.patch.object(ssh_keys, "_create_exclusive_600", side_effect=fail_pub):
+                with self.assertRaises(ssh_keys.SSHKeyError) as cm2:
+                    ssh_keys.ensure_keys(base)
+            self.assertIn("创建 SSH 密钥对失败", str(cm2.exception))
+            self.assertFalse(priv.exists()); self.assertFalse(pub.exists())
 
     @unittest.skipUnless(HAS_KEYGEN, "需要 ssh-keygen")
     def test_uncertain_stat_read_timeout_tool_error_preserve_originals(self):
@@ -110,8 +255,9 @@ class SSHKeyTests(unittest.TestCase):
             base = _copy_keys(os.path.join(td, "ssh"))
             priv = base / "id_tesla"
             pub = base / "id_tesla.pub"
-            priv_before = priv.read_bytes()
-            pub_before = pub.read_bytes()
+            priv_before = priv.read_bytes(); pub_before = pub.read_bytes()
+            priv_mode = priv.stat().st_mode & 0o777; pub_mode = pub.stat().st_mode & 0o777
+            listing = sorted(os.listdir(base))
             # 1) 文件属性读取失败
             real_stat = os.stat
             def stat_fail(path, *a, **kw):
@@ -122,6 +268,7 @@ class SSHKeyTests(unittest.TestCase):
                 with self.assertRaises(ssh_keys.SSHKeyError) as cm:
                     ssh_keys.ensure_keys(base)
             self.assertIn("无法读取 SSH 密钥文件属性", str(cm.exception))
+            self.assertIn("未改动任何现有文件", str(cm.exception))
             self.assertEqual(priv.read_bytes(), priv_before)
             self.assertEqual(pub.read_bytes(), pub_before)
             # 2) 校验进程超时
@@ -130,7 +277,8 @@ class SSHKeyTests(unittest.TestCase):
                 with self.assertRaises(ssh_keys.SSHKeyError) as cm:
                     ssh_keys.ensure_keys(base)
             self.assertIn("超时", str(cm.exception))
-            self.assertIn("保留原文件", str(cm.exception))
+            self.assertIn("无法确认", str(cm.exception))
+            self.assertIn("未改动任何现有文件", str(cm.exception))
             self.assertEqual(priv.read_bytes(), priv_before)
             self.assertEqual(pub.read_bytes(), pub_before)
             # 3) 校验进程非零/工具异常
@@ -140,7 +288,7 @@ class SSHKeyTests(unittest.TestCase):
                 with self.assertRaises(ssh_keys.SSHKeyError) as cm:
                     ssh_keys.ensure_keys(base)
             self.assertIn("无法确认", str(cm.exception))
-            self.assertIn("保留原文件", str(cm.exception))
+            self.assertIn("未改动任何现有文件", str(cm.exception))
             self.assertEqual(priv.read_bytes(), priv_before)
             self.assertEqual(pub.read_bytes(), pub_before)
             # 4) 公钥文本解码失败
@@ -152,185 +300,45 @@ class SSHKeyTests(unittest.TestCase):
             with self.assertRaises(ssh_keys.SSHKeyError) as cm:
                 ssh_keys.ensure_keys(base)
             self.assertIn("无法确认", str(cm.exception))
-            self.assertIn("保留原文件", str(cm.exception))
+            self.assertIn("未改动任何现有文件", str(cm.exception))
             self.assertEqual(priv.read_bytes(), priv_before)
             self.assertEqual(pub.read_bytes(), bad_pub)
+            self.assertEqual(priv.stat().st_mode & 0o777, priv_mode)
+            self.assertEqual(pub.stat().st_mode & 0o777, pub_mode)
+            self.assertEqual(sorted(os.listdir(base)), listing)
 
     @unittest.skipUnless(HAS_KEYGEN, "需要 ssh-keygen")
     def test_missing_pub_derive_failure_preserves_private(self):
         with tempfile.TemporaryDirectory() as td:
             base = _copy_keys(os.path.join(td, "ssh"))
-            priv = base / "id_rev"
-            pub = base / "id_rev.pub"
-            priv_before = priv.read_bytes()
+            priv = base / "id_tesla"
+            pub = base / "id_tesla.pub"
+            priv_before = priv.read_bytes(); priv_mode = priv.stat().st_mode & 0o777
             pub.unlink()
             real_run = subprocess.run
-            def fail_id_rev(args, *a, **kw):
-                if "-y" in args and any(str(x).endswith("id_rev") for x in args):
+            def fail_derive(args, *a, **kw):
+                if "-y" in args:
                     raise subprocess.TimeoutExpired(args, 15)
                 return real_run(args, *a, **kw)
-            with mock.patch.object(ssh_keys.subprocess, "run", side_effect=fail_id_rev):
+            with mock.patch.object(ssh_keys.subprocess, "run", side_effect=fail_derive):
                 with self.assertRaises(ssh_keys.SSHKeyError) as cm:
                     ssh_keys.ensure_keys(base)
             self.assertIn("超时", str(cm.exception))
             self.assertIn("已保留原私钥", str(cm.exception))
             self.assertEqual(priv.read_bytes(), priv_before)
+            self.assertEqual(priv.stat().st_mode & 0o777, priv_mode)
             self.assertFalse(pub.exists())
-            # 导出返回非零同样保留唯一私钥，不重建
-            def rc_id_rev(args, *a, **kw):
-                if "-y" in args and any(str(x).endswith("id_rev") for x in args):
+            def rc_derive(args, *a, **kw):
+                if "-y" in args:
                     return mock.Mock(returncode=255, stdout="", stderr="bad key")
                 return real_run(args, *a, **kw)
-            with mock.patch.object(ssh_keys.subprocess, "run", side_effect=rc_id_rev):
+            with mock.patch.object(ssh_keys.subprocess, "run", side_effect=rc_derive):
                 with self.assertRaises(ssh_keys.SSHKeyError) as cm2:
                     ssh_keys.ensure_keys(base)
             self.assertIn("返回非零", str(cm2.exception))
             self.assertIn("已保留原私钥", str(cm2.exception))
             self.assertEqual(priv.read_bytes(), priv_before)
             self.assertFalse(pub.exists())
-
-    @unittest.skipUnless(HAS_KEYGEN, "需要 ssh-keygen")
-    def test_partial_replace_failure_rolls_back_originals_byte_exact(self):
-        with tempfile.TemporaryDirectory() as td:
-            base = _copy_keys(os.path.join(td, "ssh"))
-            priv = base / "id_tesla"
-            pub = base / "id_tesla.pub"
-            old_stat = pub.stat()
-            pub.write_text((base / "id_rev.pub").read_text(encoding="utf-8"),
-                           encoding="utf-8")
-            os.utime(pub, ns=(old_stat.st_atime_ns, old_stat.st_mtime_ns + 1_000_000))
-            priv_before = priv.read_bytes()
-            pub_before = pub.read_bytes()
-            real_replace = os.replace
-            calls = {"n": 0}
-            def fail_second_replace(src, dst):
-                calls["n"] += 1
-                if calls["n"] == 2:
-                    raise OSError(5, "simulated partial replace failure")
-                return real_replace(src, dst)
-            with mock.patch.object(ssh_keys.os, "replace", side_effect=fail_second_replace):
-                with self.assertRaises(ssh_keys.SSHKeyError) as cm:
-                    ssh_keys.ensure_keys(base, allow_replace=True)
-            msg = str(cm.exception)
-            self.assertIn("替换 SSH 密钥对失败", msg)
-            self.assertIn("已回滚", msg)
-            self.assertIn("旧密钥备份", msg)
-            self.assertEqual(priv.read_bytes(), priv_before)
-            self.assertEqual(pub.read_bytes(), pub_before)
-            self.assertEqual(Path(str(priv) + ".old").read_bytes(), priv_before)
-            self.assertEqual(Path(str(pub) + ".old").read_bytes(), pub_before)
-            self.assertEqual(Path(str(priv) + ".old").stat().st_mode & 0o777, 0o600)
-            self.assertEqual(Path(str(pub) + ".old").stat().st_mode & 0o777, 0o600)
-            self.assertEqual([f for f in os.listdir(base) if f.startswith(".sshkeys-")], [])
-
-    @unittest.skipUnless(HAS_KEYGEN, "需要 ssh-keygen")
-    def test_replace_generation_or_partial_backup_failure_preserves_originals(self):
-        with tempfile.TemporaryDirectory() as td:
-            base = _copy_keys(os.path.join(td, "ssh"))
-            priv = base / "id_tesla"
-            pub = base / "id_tesla.pub"
-            old_stat = pub.stat()
-            pub.write_text((base / "id_rev.pub").read_text(encoding="utf-8"),
-                           encoding="utf-8")
-            os.utime(pub, ns=(old_stat.st_atime_ns, old_stat.st_mtime_ns + 1_000_000))
-            priv_before = priv.read_bytes()
-            pub_before = pub.read_bytes()
-            real_run = subprocess.run
-            def fail_generate(args, *a, **kw):
-                if "-t" in args and "ed25519" in args:
-                    return mock.Mock(returncode=1, stdout="", stderr="simulated generate failure")
-                return real_run(args, *a, **kw)
-            with mock.patch.object(ssh_keys.subprocess, "run", side_effect=fail_generate):
-                with self.assertRaises(ssh_keys.SSHKeyError) as cm:
-                    ssh_keys.ensure_keys(base, allow_replace=True)
-            self.assertIn("生成 SSH 密钥失败", str(cm.exception))
-            self.assertIn("原文件未修改", str(cm.exception))
-            self.assertEqual(priv.read_bytes(), priv_before)
-            self.assertEqual(pub.read_bytes(), pub_before)
-            # 备份到第二个文件时失败（模拟部分备份/替换中止）也不得改动原文件
-            real_backup = ssh_keys._backup_existing_file
-            calls = {"n": 0}
-            def fail_second_backup(path):
-                calls["n"] += 1
-                if calls["n"] == 2:
-                    raise ssh_keys.SSHKeyError("simulated second backup failure")
-                return real_backup(path)
-            with mock.patch.object(ssh_keys, "_backup_existing_file",
-                                   side_effect=fail_second_backup):
-                with self.assertRaises(ssh_keys.SSHKeyError) as cm2:
-                    ssh_keys.ensure_keys(base, allow_replace=True)
-            self.assertIn("simulated second backup failure", str(cm2.exception))
-            self.assertEqual(priv.read_bytes(), priv_before)
-            self.assertEqual(pub.read_bytes(), pub_before)
-
-    @unittest.skipUnless(HAS_KEYGEN, "需要 ssh-keygen")
-    def test_missing_private_with_pub_requires_explicit_replace_and_backs_up_pub(self):
-        with tempfile.TemporaryDirectory() as td:
-            base = _copy_keys(os.path.join(td, "ssh"))
-            priv = base / "id_rev"
-            pub = base / "id_rev.pub"
-            pub_before = pub.read_bytes()
-            priv.unlink()
-            with self.assertRaises(ssh_keys.SSHKeyError) as cm:
-                ssh_keys.ensure_keys(base)
-            self.assertIn("缺少私钥但存在公钥", str(cm.exception))
-            self.assertFalse(priv.exists())
-            self.assertEqual(pub.read_bytes(), pub_before)
-            ssh_keys.ensure_keys(base, allow_replace=True)
-            self.assertTrue(priv.exists())
-            self.assertEqual(Path(str(pub) + ".old").read_bytes(), pub_before)
-            self.assertEqual(Path(str(pub) + ".old").stat().st_mode & 0o777, 0o600)
-            derived = subprocess.run(
-                ["ssh-keygen", "-y", "-f", str(priv)],
-                capture_output=True, text=True, timeout=15)
-            self.assertEqual(derived.returncode, 0, derived.stderr)
-            self.assertEqual(
-                ssh_keys._pub_material(derived.stdout),
-                ssh_keys._pub_material(pub.read_text(encoding="utf-8")),
-            )
-
-    @unittest.skipUnless(HAS_KEYGEN, "需要 ssh-keygen")
-    def test_missing_pub_rebuilt_without_replacing_private(self):
-        with tempfile.TemporaryDirectory() as td:
-            base = _copy_keys(os.path.join(td, "ssh"))
-            priv = base / "id_rev"
-            pub = base / "id_rev.pub"
-            priv_before = priv.read_bytes()
-            pub.unlink()
-            ssh_keys.ensure_keys(base)
-            self.assertEqual(priv.read_bytes(), priv_before)
-            self.assertTrue(pub.exists())
-            derived = subprocess.run(
-                ["ssh-keygen", "-y", "-f", str(priv)],
-                capture_output=True, text=True, timeout=15)
-            self.assertEqual(derived.returncode, 0, derived.stderr)
-            self.assertEqual(
-                ssh_keys._pub_material(derived.stdout),
-                ssh_keys._pub_material(pub.read_text(encoding="utf-8")),
-            )
-
-    @unittest.skipUnless(HAS_KEYGEN, "需要 ssh-keygen")
-    def test_invalid_pub_content_safely_repaired_without_touching_private(self):
-        with tempfile.TemporaryDirectory() as td:
-            base = _copy_keys(os.path.join(td, "ssh"))
-            priv = base / "id_tesla"
-            pub = base / "id_tesla.pub"
-            priv_before = priv.read_bytes()
-            bad_pub = b"not-a-valid-public-key\n"
-            pub.write_bytes(bad_pub)
-            ssh_keys.ensure_keys(base)
-            self.assertEqual(priv.read_bytes(), priv_before)
-            derived = subprocess.run(
-                ["ssh-keygen", "-y", "-f", str(priv)],
-                capture_output=True, text=True, timeout=15)
-            self.assertEqual(derived.returncode, 0, derived.stderr)
-            self.assertEqual(
-                ssh_keys._pub_material(derived.stdout),
-                ssh_keys._pub_material(pub.read_text(encoding="utf-8")),
-            )
-            old_pub = Path(str(pub) + ".old")
-            self.assertEqual(old_pub.read_bytes(), bad_pub)
-            self.assertEqual(old_pub.stat().st_mode & 0o777, 0o600)
 
     def test_ssh_keygen_unavailable_skips_validation_without_error(self):
         with tempfile.TemporaryDirectory() as td:
@@ -340,11 +348,13 @@ class SSHKeyTests(unittest.TestCase):
                            encoding="utf-8")
             priv_before = (base / "id_tesla").read_bytes()
             pub_before = pub.read_bytes()
+            listing = sorted(os.listdir(base))
             with mock.patch.object(ssh_keys, "_keygen_exe",
                                    side_effect=ssh_keys.SSHKeyError("no ssh-keygen")):
                 ssh_keys.ensure_keys(base)
             self.assertEqual((base / "id_tesla").read_bytes(), priv_before)
             self.assertEqual(pub.read_bytes(), pub_before)
+            self.assertEqual(sorted(os.listdir(base)), listing)
 
     @unittest.skipUnless(HAS_KEYGEN, "需要 ssh-keygen")
     def test_pair_check_cache_avoids_repeated_keygen(self):
@@ -363,6 +373,18 @@ class SSHKeyTests(unittest.TestCase):
                 self.assertEqual(first, 3)
                 ssh_keys.ensure_keys(base)
                 self.assertEqual(calls["n"], first)
+
+    def test_no_auto_replace_or_backup_code_and_dual_scripts_identical(self):
+        with open(os.path.join(MAC, "ssh_keys.py"), encoding="utf-8") as f:
+            src = f.read()
+        with open(os.path.join(WIN_SCRIPTS, "ssh_keys.py"), encoding="utf-8") as f:
+            win_src = f.read()
+        self.assertEqual(src, win_src)
+        for token in ("allow_replace", ".old", "_replace_keypair",
+                      "_backup_existing_file", "_rollback_targets", "回滚"):
+            self.assertNotIn(token, src, token)
+        for token in ("O_EXCL", "0o600", "ok", "mismatch", "incomplete_pub", "uncertain"):
+            self.assertIn(token, src, token)
 
 
 class FixipAndTriggerTests(unittest.TestCase):

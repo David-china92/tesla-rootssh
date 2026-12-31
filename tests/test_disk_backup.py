@@ -2761,6 +2761,42 @@ class DeviceFlowTests(unittest.TestCase):
         self.assertEqual(cp6.returncode, 1, cp6.stderr)
         j6 = json.loads(cp6.stdout.strip().splitlines()[-1]); self.assertFalse(j6["ok"])
 
+    def test_no_name_with_uuid_media_name_separated_and_node_change_restore(self):
+        # 无 MediaName 但有可靠 UUID：media_name 留空（显示 model 仍可回退 diskN）
+        self.info["media_name"] = ""
+        self.info["model"] = "disk9"
+        self.info["media_id"] = usbdisk.media_identity(self.info)
+        r = usbdisk.write_tail("/dev/rdisk9", b"/bin/true")
+        backup_path = os.path.join(self.bdir, r["backup"])
+        with open(backup_path, "rb") as f:
+            header, _data = usbdisk.parse_backup(f.read())
+        self.assertEqual(header["media_name"], "")
+        self.assertEqual(header["identity_key"], usbdisk._norm_uuid(self.info["uuid"]))
+        # 模拟节点/显示名变化（disk9 -> disk8）；真实 media_name 仍缺失，强 UUID/几何未变 -> 可自动恢复
+        self.info["model"] = "disk8"
+        self.info["media_id"] = usbdisk.media_identity(self.info)
+        res = usbdisk.restore_auto("/dev/rdisk9")
+        self.assertEqual(res["write_state"], "成功")
+        self.assertEqual(self.read_dev(), self.initial)
+        # 有名称时仍按名称核对（重命名 -> uncertain）
+        named = dict(self.info); named["media_name"] = "NamedUSB"; named["model"] = "disk8"
+        named["media_id"] = usbdisk.media_identity(named)
+        layout_sha = image_layout_fp(self.initial, 512)
+        orig = self.initial[self.sector_off:self.sector_off + self.bps]
+        payload = usbdisk.build_payload_sector(b"/bin/true")
+        post = bytearray(orig); post[self.in_sector:self.in_sector + 512] = payload
+        raw_named = usbdisk.build_backup_bytes(orig, named, self.lba, self.in_sector,
+                                                self.sector_off, self.info["node"], layout_sha,
+                                                sha(post), sha(payload))
+        nh, nd = usbdisk.parse_backup(raw_named)
+        self.assertEqual(usbdisk._classify_backup_record(named, nh, nd)[0], "same")
+        renamed = dict(named); renamed["media_name"] = "OtherUSB"; renamed["model"] = "OtherUSB"
+        renamed["media_id"] = usbdisk.media_identity(renamed)
+        self.assertEqual(usbdisk._classify_backup_record(renamed, nh, nd)[0], "uncertain")
+        with self.assertRaises(ValueError):
+            usbdisk.validate_backup_for_disk(nh, nd, renamed, self.lba, self.in_sector,
+                                             self.sector_off)
+
     @unittest.skipUnless(sys.platform == "darwin" and shutil.which("swiftc"), "需要 macOS + swiftc")
     def test_swift_native_v6_layout_gpt_and_result_parser(self):
         td = tempfile.mkdtemp(prefix="dwtest")
@@ -2971,6 +3007,40 @@ let failKept = FileManager.default.fileExists(atPath: failPrev)
     && FileManager.default.fileExists(atPath: failOld)
     && FileManager.default.fileExists(atPath: failNew)
 print("FR=\(fr.ok)|\(failKept)")
+let holdS1 = bdir + "/.hold_s1"
+if FileManager.default.fileExists(atPath: s1.path) {
+    try? FileManager.default.moveItem(atPath: s1.path, toPath: holdS1)
+}
+let cleanBdir = (try? FileManager.default.contentsOfDirectory(atPath: bdir)) ?? []
+for f in cleanBdir where f.hasSuffix(".bak") {
+    try? FileManager.default.removeItem(atPath: bdir + "/" + f)
+}
+let nnKey = String(repeating: "1", count: 32)
+if let nn = DiskWriter.buildBackupBytes(data: [UInt8](repeating: 0x5A, count: 512),
+    dev: "/dev/disk9", identityKey: nnKey, mediaId: mid, mediaName: "", idSource: "uuid",
+    total: 65536, bps: 512, lba: 126, inSector: 0, sectorOff: 64512,
+    layoutSha: lsha, postSha: post, payloadSha: pay,
+    created: "2026-01-01T00:00:00", createdEpoch: 1767225600) {
+    try? nn.write(to: URL(fileURLWithPath: CommandLine.arguments[1] + ".noname.bak"))
+    let nb = bdir + "/swift_noname.bak"
+    try? nn.write(to: URL(fileURLWithPath: nb))
+    let un = DiskWriter.scanBackupUsage(mediaId: mid, identityKey: nnKey, mediaName: "",
+        total: 65536, bps: 512, lba: 126, inSector: 0, sectorOff: 64512, layoutSha: lsha)
+    print("SWIFTNONAME=\(un.state)|\(un.paths.count)")
+    try? FileManager.default.removeItem(atPath: nb)
+}
+if let pyData = try? Data(contentsOf: URL(fileURLWithPath: CommandLine.arguments[5])) {
+    let pb = bdir + "/py_noname.bak"
+    try? pyData.write(to: URL(fileURLWithPath: pb))
+    let up = DiskWriter.scanBackupUsage(mediaId: mid, identityKey: nnKey, mediaName: "",
+        total: 65536, bps: 512, lba: 126, inSector: 0, sectorOff: 64512, layoutSha: lsha)
+    print("PYNONAME=\(up.state)|\(up.paths.count)")
+    try? FileManager.default.removeItem(atPath: pb)
+}
+if FileManager.default.fileExists(atPath: holdS1) {
+    try? FileManager.default.moveItem(atPath: holdS1, toPath: s1.path)
+    chmod(s1.path, 0o600)
+}
 try? FileManager.default.removeItem(atPath: failPrev)
 try? FileManager.default.removeItem(atPath: failOld)
 try? FileManager.default.removeItem(atPath: failNew)
@@ -2998,7 +3068,18 @@ print("JSONENC=\(encArr == weirdFiles)|\((encObj?["ok"] as? Bool) == true)|\(enc
             self.assertEqual(cp.returncode, 0, cp.stderr)
             env = dict(os.environ)
             env["TESLA_ROOTSSH_BACKUP_DIR"] = bdir
-            run = subprocess.run([exe, disk_path, gpt_path, bad_gpt_path, bdir],
+            py_noname_path = os.path.join(td, "py_noname.bak")
+            nn_uuid = "11111111-1111-1111-1111-111111111111"
+            py_nn_info = make_info(total_bytes=65536, bps=512, name="", uuid=nn_uuid)
+            py_nn_info["media_name"] = ""; py_nn_info["model"] = "disk9"
+            py_nn_info["media_id"] = usbdisk.media_identity(py_nn_info)
+            py_nn_raw = usbdisk.build_backup_bytes(
+                bytes([0x5A]) * 512, py_nn_info, 126, 0, 64512, "/dev/disk9",
+                "b" * 64, "c" * 64, "d" * 64,
+                created="2026-01-01T00:00:00", created_epoch=1767225600)
+            with open(py_noname_path, "wb") as f:
+                f.write(py_nn_raw)
+            run = subprocess.run([exe, disk_path, gpt_path, bad_gpt_path, bdir, py_noname_path],
                                  capture_output=True, text=True, env=env)
             self.assertEqual(run.returncode, 0, run.stderr)
             out = run.stdout.splitlines()
@@ -3039,6 +3120,19 @@ print("JSONENC=\(encArr == weirdFiles)|\((encObj?["ok"] as? Bool) == true)|\(enc
             self.assertIn("LEG=true|true|true|true|true", out)
             self.assertIn("LEGINV=true|true|true|true|true", out)
             self.assertIn("SRCONFLICT=true|true|true", out)
+            self.assertIn("SWIFTNONAME=needs_confirm|1", out)
+            self.assertIn("PYNONAME=needs_confirm|1", out)
+            # Python 验证 Swift 产出的无名称+UUID v6 备份可恢复（双向兼容）
+            with open(disk_path + ".noname.bak", "rb") as f:
+                sh, sd = usbdisk.parse_backup(f.read())
+            self.assertEqual(sh["media_name"], "")
+            nn_info = make_info(total_bytes=65536, bps=512, name="", uuid=nn_uuid)
+            nn_info["media_name"] = ""; nn_info["model"] = "disk8"
+            nn_info["media_id"] = usbdisk.media_identity(nn_info)
+            sector_off, in_sector, lba = usbdisk._payload_offset(65536, 512)
+            self.assertTrue(usbdisk.validate_backup_for_disk(sh, sd, nn_info, lba, in_sector,
+                                                             sector_off))
+            self.assertEqual(usbdisk._classify_backup_record(nn_info, sh, sd)[0], "same")
             self.assertIn("SULEGBAD=uncertain|0|true", out)
             self.assertIn("ARMISS=true|true", out)
             self.assertIn("TIGHT=true|true|true", out)
@@ -3104,6 +3198,7 @@ print("JSONENC=\(encArr == weirdFiles)|\((encObj?["ok"] as? Bool) == true)|\(enc
                       "已还原并校验原活动备份",
                       "原活动备份在扫描后发生变化", "旧备份归档后内容校验失败",
                       "IsLegacyOrBareBackup", "LegacyBackupValid", "LegacyHeaderValid",
+                      "MediaNameMatches", "NormMediaName",
                       "LegacyGeometryValid", "ContainsAscii", "VerifyRestoredPrev",
                       "还原原活动备份复核失败", "拒绝覆盖",
                       "File.Move(path, cand)", "catch (IOException) when (File.Exists(cand))",

@@ -706,7 +706,7 @@ public static class UsbDisk
             Format = BackupFormat,
             IdentityKey = NormSerial(di.Serial),
             MediaId = mediaId,
-            MediaName = di.Model ?? "",
+            MediaName = NormMediaName(di.Model),
             IdSource = "serial",
             TotalBytes = total, Bps = bps, Lba = lba, InSector = inSector,
             SectorOffset = sectorOff,
@@ -882,6 +882,18 @@ public static class UsbDisk
         return true;
     }
 
+    private static string NormMediaName(string? name)
+    {
+        return (name ?? "").Trim();
+    }
+
+    private static bool MediaNameMatches(string? headerName, string? curName)
+    {
+        string cur = NormMediaName(curName);
+        if (cur.Length == 0) return true;
+        return string.Equals(NormMediaName(headerName), cur, StringComparison.Ordinal);
+    }
+
     private static bool ValidateBackupForDisk(BackupMeta m, DiskInfo di, string curId,
                                               long total, long bps, long lba, int inSector,
                                               long sectorOff, out string err)
@@ -894,7 +906,7 @@ public static class UsbDisk
         if (m.IdSource != "serial") { err = "备份介质标识不足（缺少序列号），拒绝恢复"; return false; }
         if (!string.Equals(m.IdentityKey, curKey, StringComparison.OrdinalIgnoreCase))
         { err = "备份不属于当前盘（规范化稳定序列号不匹配），拒绝恢复"; return false; }
-        if (!string.Equals(m.MediaName ?? "", di.Model ?? "", StringComparison.Ordinal))
+        if (!MediaNameMatches(m.MediaName, di.Model))
         { err = "备份介质名称与当前盘不一致，拒绝恢复"; return false; }
         if (m.TotalBytes != total)
         {
@@ -1133,7 +1145,7 @@ public static class UsbDisk
             }
             if (!string.Equals(m.IdentityKey, NormSerial(hi.Serial), StringComparison.OrdinalIgnoreCase))
                 continue; // 头部完整性通过且稳定序列号不同 => 确定为其他盘
-            if (!string.Equals(m.MediaName ?? "", mediaName ?? "", StringComparison.Ordinal))
+            if (!MediaNameMatches(m.MediaName, mediaName))
             {
                 scan.Uncertain.Add((f, "同一稳定标识的备份介质名称与当前盘不一致，请人工核对"));
                 continue;

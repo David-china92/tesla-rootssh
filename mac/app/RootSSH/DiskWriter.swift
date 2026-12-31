@@ -999,8 +999,11 @@ enum DiskWriter {
             return ("uncertain", "备份缺少规范化稳定标识，无法判断是否属于本盘")
         }
         if hk != identityKey { return ("other", "") }
-        guard strVal(j, "media_name") == mediaName else {
-            return ("uncertain", "同一稳定标识的备份介质名称与当前盘不一致，请人工核对")
+        // 名称缺失（空串）时名称不作为校验条件；强身份 identity_key 与几何仍严格校验
+        if !mediaName.isEmpty {
+            guard strVal(j, "media_name") == mediaName else {
+                return ("uncertain", "同一稳定标识的备份介质名称与当前盘不一致，请人工核对")
+            }
         }
         guard intVal(j, "total_bytes") == total, intVal(j, "bps") == bps,
               intVal(j, "lba") == lba, intVal(j, "in_sector") == inSector,

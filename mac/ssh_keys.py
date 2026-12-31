@@ -1,12 +1,12 @@
 # -*- coding: utf-8 -*-
-"""SSH 密钥配对校验与安全修复（对齐上游 v1.0.4 rootssh_kit.ensure_keys 的本地改进版）。
+"""SSH 密钥只读校验与缺失时创建（对齐上游 v1.0.4 rootssh_kit.ensure_keys 的本地简化版）。
 
-与上游 d7e092b 的差异（本地安全要求）：上游在配对不匹配时直接删除旧私钥/公钥再重建；
-本模块默认绝不删除现有密钥。校验不确定（文件属性/读取失败、ssh-keygen 超时/非零/工具异常、
-解码失败）时停止并保留原文件、抛出明确 SSHKeyError；只有确认公钥缺失或内容无效且私钥可正常
-导出时才安全修复 .pub；确需替换已有密钥对时必须显式传 allow_replace=True，并先把旧私钥/公钥
-复制备份为 .old（冲突递增 .old.N，权限 0600）再原子替换；替换失败会回滚恢复原文件逐字节内容。
-ssh-keygen 不可用且私/公钥都存在时跳过校验不报错。
+与上游 d7e092b 的差异（本地安全要求）：本工具只读校验现有密钥，绝不自动替换、覆盖或删除任何
+已存在的私钥/公钥（不做备份、不原地替换、不做任何写入）。校验四态：ok / mismatch / incomplete_pub /
+uncertain；不确定、不匹配、已有公钥内容无效、缺私钥只剩公钥等情况一律报错停止并保留原文件。
+仅当私钥和公钥都不存在时创建新密钥对；仅当私钥存在且可导出但 .pub 缺失时新建 .pub。新密钥文件
+创建时即用 os.open(..., 0o600) 独占创建（从创建起就是 0600，写入后先校验再继续），不覆盖任何
+已存在文件。ssh-keygen 不可用且私/公钥都存在时跳过校验不报错。
 三套密钥：id_tesla（PC→车机 root）、id_rev（车机→PC 反向隧道）、host_rev_key（反向 SSH 服务端）。
 """
 import os
@@ -74,38 +74,99 @@ def _stat_or_none(path):
     except FileNotFoundError:
         return None
     except OSError as e:
-        raise SSHKeyError('无法读取 SSH 密钥文件属性（%s）：%s；已停止并保留原文件'
+        raise SSHKeyError('无法读取 SSH 密钥文件属性（%s）：%s；未改动任何现有文件'
                           % (path, _err_text(e)))
 
 
-def _derive_pub_material(priv, keygen):
-    """用 ssh-keygen -y 从私钥导出公钥文本与材料；超时/解码/非零/空输出均为不确定错误。"""
+def _remove_if_owned(path, st):
+    """只删除仍指向本次创建 inode 的文件，绝不按旧路径误删外部替换件。"""
+    if st is None:
+        return
     try:
-        proc = subprocess.run(
-            [keygen, "-y", "-f", str(priv)],
-            capture_output=True, text=True, timeout=15,
-        )
-    except subprocess.TimeoutExpired:
-        raise SSHKeyError('ssh-keygen 导出公钥超时（%s）；未修改或删除原密钥文件' % priv)
-    except (OSError, subprocess.SubprocessError, UnicodeError) as e:
-        raise SSHKeyError('ssh-keygen 导出公钥失败（%s）：%s；未修改或删除原密钥文件'
+        cur = os.stat(str(path))
+        if (cur.st_dev, cur.st_ino) == (st.st_dev, st.st_ino):
+            os.unlink(str(path))
+    except OSError:
+        pass
+
+
+def _create_exclusive_600(path, data):
+    """O_EXCL 独占创建并立即校验 0600；不覆盖任何已存在文件；失败清理本次新建件。"""
+    flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, 'O_BINARY', 0)
+    fd = os.open(str(path), flags, 0o600)
+    st = None
+    try:
+        st = os.fstat(fd)
+        if os.name != 'nt' and (st.st_mode & 0o777) != 0o600:
+            raise OSError('新文件创建权限不是 0600（实际 %o）' % (st.st_mode & 0o777))
+        with os.fdopen(fd, 'wb') as f:
+            fd = -1
+            f.write(data)
+            f.flush()
+            os.fsync(f.fileno())
+        st_path = os.stat(str(path))
+        if (st_path.st_dev, st_path.st_ino) != (st.st_dev, st.st_ino):
+            raise OSError('新文件写入期间被替换')
+        with open(str(path), 'rb') as f:
+            if f.read() != data:
+                raise OSError('新文件回读内容不一致')
+        return st
+    except Exception:
+        if fd >= 0:
+            try:
+                os.close(fd)
+            except OSError:
+                pass
+        _remove_if_owned(path, st)
+        raise
+
+
+def _derive_pub_material(priv, keygen):
+    """只读复制私钥到临时 0600 文件后用 ssh-keygen -y 导出公钥；不改动原私钥。"""
+    try:
+        priv_bytes = Path(priv).read_bytes()
+    except OSError as e:
+        raise SSHKeyError('读取 SSH 私钥失败（%s）：%s；未改动任何现有文件'
                           % (priv, _err_text(e)))
-    if proc.returncode != 0:
-        detail = (proc.stderr or proc.stdout or "").strip()
-        if len(detail) > 300:
-            detail = detail[-300:]
-        raise SSHKeyError('ssh-keygen 导出公钥返回非零（%s，rc=%s）：%s；未修改或删除原密钥文件'
-                          % (priv, proc.returncode, detail or '未知错误'))
-    text = (proc.stdout or "").strip()
-    material = _pub_material(text)
-    if not material:
-        raise SSHKeyError('ssh-keygen 导出的公钥内容无效（%s）；未修改或删除原密钥文件' % priv)
-    return text + "\n", material
+    try:
+        tmpdir = tempfile.mkdtemp(prefix='.sshkey-check-')
+    except OSError as e:
+        raise SSHKeyError('无法创建只读校验临时目录：%s；未改动任何现有文件' % _err_text(e))
+    try:
+        tmp_priv = Path(tmpdir) / 'key'
+        try:
+            _create_exclusive_600(tmp_priv, priv_bytes)
+        except Exception as e:
+            raise SSHKeyError('准备只读校验临时私钥失败：%s；未改动任何现有文件'
+                              % _err_text(e))
+        try:
+            proc = subprocess.run(
+                [keygen, "-y", "-f", str(tmp_priv)],
+                capture_output=True, text=True, timeout=15,
+            )
+        except subprocess.TimeoutExpired:
+            raise SSHKeyError('ssh-keygen 导出公钥超时（%s）；未改动任何现有文件' % priv)
+        except (OSError, subprocess.SubprocessError, UnicodeError) as e:
+            raise SSHKeyError('ssh-keygen 导出公钥失败（%s）：%s；未改动任何现有文件'
+                              % (priv, _err_text(e)))
+        if proc.returncode != 0:
+            detail = (proc.stderr or proc.stdout or "").strip()
+            if len(detail) > 300:
+                detail = detail[-300:]
+            raise SSHKeyError('ssh-keygen 导出公钥返回非零（%s，rc=%s）：%s；未改动任何现有文件'
+                              % (priv, proc.returncode, detail or '未知错误'))
+        text = (proc.stdout or "").strip()
+        material = _pub_material(text)
+        if not material:
+            raise SSHKeyError('ssh-keygen 导出的公钥内容无效（%s）；未改动任何现有文件' % priv)
+        return text + "\n", material
+    finally:
+        shutil.rmtree(tmpdir, ignore_errors=True)
 
 
 def _keypair_status(priv, pub, keygen):
-    """返回 (status, detail)：match / mismatch / incomplete_pub / uncertain。
-    读取失败、超时、解码错误、工具异常一律 uncertain，不缓存、不删除原文件。"""
+    """只读返回 (status, detail)：ok / mismatch / incomplete_pub / uncertain。
+    读取失败、超时、解码错误、工具异常一律 uncertain；不缓存不确定结果，不改动任何文件。"""
     try:
         ps, qs = os.stat(str(priv)), os.stat(str(pub))
         sig = (ps.st_mtime_ns, ps.st_size, qs.st_mtime_ns, qs.st_size)
@@ -126,7 +187,7 @@ def _keypair_status(priv, pub, keygen):
     if not pub_mat:
         result = ('incomplete_pub', '公钥内容为空或无法解析')
     elif derived == pub_mat:
-        result = ('match', '')
+        result = ('ok', '')
     else:
         result = ('mismatch', '私钥导出的公钥材料与 .pub 不一致')
     _keypair_check_cache[str(priv)] = (sig, result)
@@ -134,252 +195,112 @@ def _keypair_status(priv, pub, keygen):
 
 
 def _keypair_matches(priv, pub, keygen):
-    """兼容旧调用：仅明确 match 才返回 True（不确定/残缺/不匹配均为 False，不删除文件）。"""
+    """兼容旧调用：仅明确 ok 才返回 True（其余状态均 False，不改动任何文件）。"""
     status, _detail = _keypair_status(priv, pub, keygen)
-    return status == 'match'
+    return status == 'ok'
 
 
-def _backup_existing_file(path):
-    """把已有密钥文件逐字节复制到 .old/.old.N（权限 0600）并回读校验；失败不改原文件。"""
-    path = Path(path)
-    try:
-        data = path.read_bytes()
-    except OSError as e:
-        raise SSHKeyError('读取待备份 SSH 密钥失败（%s）：%s；原文件未修改'
-                          % (path, _err_text(e)))
-    n = 0
-    while True:
-        cand = Path(str(path) + '.old' + ('' if n == 0 else '.%d' % n))
-        created = False
-        try:
-            with open(cand, 'xb') as f:
-                created = True
-                f.write(data)
-                f.flush()
-                os.fsync(f.fileno())
-            try:
-                os.chmod(str(cand), 0o600)
-            except OSError as e:
-                if os.name != 'nt':
-                    raise OSError('无法设置旧密钥备份权限 0600：%s' % _err_text(e))
-            if os.name != 'nt':
-                st = os.stat(str(cand))
-                if (st.st_mode & 0o777) != 0o600:
-                    raise OSError('旧密钥备份权限仍非 0600')
-            with open(cand, 'rb') as f:
-                if f.read() != data:
-                    raise OSError('旧密钥备份回读内容不一致')
-            return cand, data
-        except FileExistsError:
-            n += 1
-            if n > 10000:
-                raise SSHKeyError('无法生成不重名的旧密钥备份文件名（%s）' % path)
-        except Exception as e:
-            if created:
-                try:
-                    os.remove(str(cand))
-                except OSError:
-                    pass
-            raise SSHKeyError('备份旧 SSH 密钥失败（%s -> %s）：%s；原文件未修改'
-                              % (path, cand, _err_text(e)))
-
-
-def _write_temp_file(parent, prefix, data, mode=0o600):
-    fd, tmp = tempfile.mkstemp(prefix=prefix, dir=str(parent))
-    try:
-        with os.fdopen(fd, 'wb') as f:
-            fd = -1
-            f.write(data)
-            f.flush()
-            os.fsync(f.fileno())
-        os.chmod(tmp, mode)
-        if os.name != 'nt' and (os.stat(tmp).st_mode & 0o777) != mode:
-            raise OSError('临时文件权限设置失败')
-        with open(tmp, 'rb') as f:
-            if f.read() != data:
-                raise OSError('临时文件回读内容不一致')
-        return tmp
-    except Exception:
-        if fd >= 0:
-            try:
-                os.close(fd)
-            except OSError:
-                pass
-        try:
-            os.remove(tmp)
-        except OSError:
-            pass
-        raise
-
-
-def _restore_original(path, original):
-    """把单个目标恢复到 original=(bytes, mode) 或 None（原不存在）；返回错误文本或空串。"""
-    try:
-        if original is None:
-            if os.path.exists(str(path)):
-                os.remove(str(path))
-        else:
-            data, mode = original
-            with open(str(path), 'wb') as f:
-                f.write(data)
-                f.flush()
-                os.fsync(f.fileno())
-            try:
-                os.chmod(str(path), mode)
-            except OSError:
-                pass
-            with open(str(path), 'rb') as f:
-                if f.read() != data:
-                    raise OSError('回滚后回读内容与原件不一致')
-    except Exception as e:
-        return _err_text(e)
-    return ''
-
-
-def _rollback_targets(paths, originals):
-    errs = []
-    for path in paths:
-        msg = _restore_original(path, originals.get(path))
-        if msg:
-            errs.append('%s：%s' % (path, msg))
-    return errs
-
-
-def _generate_keypair_to_temp(priv, pub, comment, keygen):
-    """在密钥同目录的临时目录生成并校验新密钥对，不触碰现有密钥。"""
+def _generate_new_keypair_bytes(priv, pub, comment, keygen):
+    """在 0700 临时目录生成并校验新密钥对，返回待独占发布的私/公钥字节。"""
     parent = priv.parent
     try:
         tmpdir = tempfile.mkdtemp(prefix='.sshkeys-', dir=str(parent))
     except OSError as e:
-        raise SSHKeyError('无法创建临时密钥目录（%s）：%s；原文件未修改'
+        raise SSHKeyError('无法创建临时密钥目录（%s）：%s；未改动任何现有文件'
                           % (parent, _err_text(e)))
     tmp_priv = Path(tmpdir) / priv.name
     tmp_pub = Path(str(tmp_priv) + '.pub')
     try:
-        proc = subprocess.run(
-            [keygen, "-q", "-t", "ed25519", "-N", "", "-C", comment, "-f", str(tmp_priv)],
-            capture_output=True, text=True, timeout=20,
-        )
-    except subprocess.TimeoutExpired:
-        shutil.rmtree(tmpdir, ignore_errors=True)
-        raise SSHKeyError('生成 SSH 密钥超时（%s）；原文件未修改' % priv)
-    except (OSError, subprocess.SubprocessError, UnicodeError) as e:
-        shutil.rmtree(tmpdir, ignore_errors=True)
-        raise SSHKeyError('生成 SSH 密钥失败（%s）：%s；原文件未修改' % (priv, _err_text(e)))
-    if proc.returncode != 0 or not tmp_priv.exists() or not tmp_pub.exists():
-        detail = (proc.stderr or proc.stdout or "").strip() or "ssh-keygen 返回非零"
-        shutil.rmtree(tmpdir, ignore_errors=True)
-        raise SSHKeyError('生成 SSH 密钥失败：%s；原文件未修改' % detail)
-    try:
-        os.chmod(str(tmp_priv), 0o600)
-        if os.name != 'nt' and (os.stat(str(tmp_priv)).st_mode & 0o777) != 0o600:
-            raise OSError('新私钥权限不是 0600')
+        try:
+            proc = subprocess.run(
+                [keygen, "-q", "-t", "ed25519", "-N", "", "-C", comment, "-f", str(tmp_priv)],
+                capture_output=True, text=True, timeout=20,
+            )
+        except subprocess.TimeoutExpired:
+            raise SSHKeyError('生成 SSH 密钥超时（%s）；未改动任何现有文件' % priv)
+        except (OSError, subprocess.SubprocessError, UnicodeError) as e:
+            raise SSHKeyError('生成 SSH 密钥失败（%s）：%s；未改动任何现有文件'
+                              % (priv, _err_text(e)))
+        if proc.returncode != 0 or not tmp_priv.exists() or not tmp_pub.exists():
+            detail = (proc.stderr or proc.stdout or "").strip() or "ssh-keygen 返回非零"
+            raise SSHKeyError('生成 SSH 密钥失败：%s；未改动任何现有文件' % detail)
         _keypair_check_cache.pop(str(tmp_priv), None)
         status, detail = _keypair_status(tmp_priv, tmp_pub, keygen)
         _keypair_check_cache.pop(str(tmp_priv), None)
-        if status != 'match':
-            raise SSHKeyError('新生成 SSH 密钥对校验失败：%s' % detail)
-        return tmpdir, tmp_priv, tmp_pub
-    except Exception as e:
-        _keypair_check_cache.pop(str(tmp_priv), None)
-        shutil.rmtree(tmpdir, ignore_errors=True)
-        if isinstance(e, SSHKeyError):
-            raise
-        raise SSHKeyError('生成 SSH 密钥校验失败（%s）：%s；原文件未修改'
-                          % (priv, _err_text(e)))
-
-
-def _replace_keypair(priv, pub, comment, keygen):
-    """显式授权后替换密钥对：先备份现有文件(.old,0600)，再安装新对；失败回滚并保留备份。"""
-    tmpdir, tmp_priv, tmp_pub = _generate_keypair_to_temp(priv, pub, comment, keygen)
-    originals = {}
-    backups = []
-    installed = []
-    try:
-        for target in (priv, pub):
-            st = _stat_or_none(target)
-            if st is not None:
-                backup_path, data = _backup_existing_file(target)
-                backups.append(backup_path)
-                originals[target] = (data, st.st_mode & 0o777)
-            else:
-                originals[target] = None
+        if status != 'ok':
+            raise SSHKeyError('新生成 SSH 密钥对校验失败：%s；未改动任何现有文件' % detail)
         try:
-            os.replace(str(tmp_priv), str(priv))
-            installed.append(priv)
-            try:
-                os.chmod(str(priv), 0o600)
-            except OSError:
-                pass
-            os.replace(str(tmp_pub), str(pub))
-            installed.append(pub)
-            _keypair_check_cache.pop(str(priv), None)
-            status, detail = _keypair_status(priv, pub, keygen)
-            if status != 'match':
-                raise SSHKeyError('替换后密钥对校验失败：%s' % detail)
-        except Exception as install_err:
-            _keypair_check_cache.pop(str(priv), None)
-            rb_errs = _rollback_targets(installed, originals)
-            bk_text = '、'.join(str(b) for b in backups)
-            if rb_errs:
-                raise SSHKeyError('替换 SSH 密钥对失败（%s）：%s；回滚未完成：%s；旧密钥备份保留在：%s'
-                                  % (priv, _err_text(install_err), '；'.join(rb_errs),
-                                     bk_text or '无'))
-            raise SSHKeyError('替换 SSH 密钥对失败（%s）：%s；已回滚，原密钥文件保持逐字节不变%s'
-                              % (priv, _err_text(install_err),
-                                 ('；旧密钥备份：' + bk_text) if bk_text else ''))
-        return backups
+            return tmp_priv.read_bytes(), tmp_pub.read_bytes()
+        except OSError as e:
+            raise SSHKeyError('读取新生成密钥失败：%s；未改动任何现有文件' % _err_text(e))
     finally:
         shutil.rmtree(tmpdir, ignore_errors=True)
 
 
-def _repair_pub_from_priv(priv, pub, keygen):
-    """确认公钥缺失/无效且私钥可导出时，只修复 .pub，绝不删除或重建私钥。"""
+def _create_missing_pair(priv, pub, comment, keygen):
+    """仅私/公钥都不存在时创建；O_EXCL 独占创建即 0600，失败清理本次新建件。"""
+    priv_bytes, pub_bytes = _generate_new_keypair_bytes(priv, pub, comment, keygen)
+    created = []
+    try:
+        try:
+            st = _create_exclusive_600(priv, priv_bytes)
+        except FileExistsError:
+            raise SSHKeyError('SSH 私钥路径在创建前已出现（%s）；拒绝覆盖已有文件，已停止' % priv)
+        created.append((priv, st))
+        try:
+            st2 = _create_exclusive_600(pub, pub_bytes)
+        except FileExistsError:
+            raise SSHKeyError('SSH 公钥路径在创建前已出现（%s）；拒绝覆盖已有文件，已停止' % pub)
+        created.append((pub, st2))
+        _keypair_check_cache.pop(str(priv), None)
+        status, detail = _keypair_status(priv, pub, keygen)
+        if status != 'ok':
+            raise SSHKeyError('新生成 SSH 密钥对写入后校验失败（%s）：%s；已停止' % (priv, detail))
+        created = []
+    except Exception as e:
+        for path, st in reversed(created):
+            _remove_if_owned(path, st)
+        _keypair_check_cache.pop(str(priv), None)
+        if isinstance(e, SSHKeyError):
+            raise
+        raise SSHKeyError('创建 SSH 密钥对失败（%s）：%s；未覆盖任何已有文件'
+                          % (priv, _err_text(e)))
+
+
+def _create_missing_pub(priv, pub, keygen):
+    """仅私钥存在且有效、.pub 缺失时独占新建 .pub；不覆盖已存在文件，不改动私钥。"""
     try:
         text, material = _derive_pub_material(priv, keygen)
     except SSHKeyError as e:
-        raise SSHKeyError('%s；已保留原私钥与公钥文件（%s），未删除或重建' % (e, priv))
+        raise SSHKeyError('%s；已保留原私钥与现有文件，未创建或覆盖任何文件' % e)
     data = (text.strip() + "\n").encode("utf-8")
-    st = _stat_or_none(pub)
-    orig = None
-    backup_path = ''
-    if st is not None:
-        backup_path, old_data = _backup_existing_file(pub)
-        orig = (old_data, st.st_mode & 0o777)
-    tmp = None
-    installed = []
     try:
-        tmp = _write_temp_file(pub.parent, '.sshkeys-pub-', data, 0o600)
-        os.replace(str(tmp), str(pub))
-        tmp = None
-        installed.append(pub)
-        _keypair_check_cache.pop(str(priv), None)
-        got = Path(pub).read_text(encoding="utf-8")
-        if _pub_material(got) != material:
-            raise OSError('写入公钥后回读内容不一致')
-        return backup_path
+        st = _create_exclusive_600(pub, data)
+    except FileExistsError:
+        raise SSHKeyError('SSH 公钥路径在创建前已出现（%s）；拒绝覆盖已有文件，已停止' % pub)
     except Exception as e:
-        if tmp:
-            try:
-                os.remove(tmp)
-            except OSError:
-                pass
-        rb_errs = _rollback_targets(installed, {pub: orig}) if installed else []
-        if rb_errs:
-            raise SSHKeyError('修复 SSH 公钥失败（%s）：%s；回滚未完成：%s；旧公钥备份：%s'
-                              % (pub, _err_text(e), '；'.join(rb_errs), backup_path or '无'))
-        raise SSHKeyError('修复 SSH 公钥失败（%s）：%s；已保留原私钥与公钥文件%s'
-                          % (pub, _err_text(e),
-                             ('；旧公钥备份：' + str(backup_path)) if backup_path else ''))
+        raise SSHKeyError('新建 SSH 公钥失败（%s）：%s；私钥未改动，未覆盖任何已有文件'
+                          % (pub, _err_text(e)))
+    try:
+        _keypair_check_cache.pop(str(priv), None)
+        status, detail = _keypair_status(priv, pub, keygen)
+        if status != 'ok':
+            raise SSHKeyError('新建 SSH 公钥后校验失败（%s）：%s；已停止' % (pub, detail))
+    except Exception as e:
+        _remove_if_owned(pub, st)
+        _keypair_check_cache.pop(str(priv), None)
+        if isinstance(e, SSHKeyError):
+            raise
+        raise SSHKeyError('新建 SSH 公钥后校验失败（%s）：%s；已停止' % (pub, _err_text(e)))
 
 
-def ensure_keys(base=None, allow_replace=False):
-    """确保三套密钥存在且私钥/.pub 配对。
+def ensure_keys(base=None):
+    """只读校验三套密钥配对；仅缺失时创建，不替换/覆盖/删除任何已存在文件。
 
-    本地改进（与上游不同）：默认不自动删除现有密钥；校验不确定停止并保留原文件报错；
-    缺失/无效公钥可由有效私钥安全导出时自动修复 .pub（不动私钥）；配对不匹配或缺少私钥
-    但存在公钥时默认报错保留，只有显式 allow_replace=True 才先备份旧密钥(.old,0600)再替换，
-    替换失败会回滚。ssh-keygen 不可用且双文件存在时跳过校验不报错。
+    四态 ok / mismatch / incomplete_pub / uncertain；不确定就报错停止并保留原文件。
+    仅私/公钥都不存在时生成新密钥对（创建即 0600，生成后先校验再继续）；仅 .pub 缺失且私钥
+    可导出时 O_EXCL 新建 .pub；其它情况（不匹配、已有公钥无效、缺私钥只剩公钥、不确定）均报错。
+    ssh-keygen 不可用且私/公钥都存在时跳过校验不报错。
     """
     paths = key_paths(base)
     specs = (
@@ -395,10 +316,6 @@ def ensure_keys(base=None, allow_replace=False):
         ps = _stat_or_none(priv)
         qs = _stat_or_none(pub)
         if ps is not None and qs is not None:
-            try:
-                os.chmod(str(priv), 0o600)
-            except OSError:
-                pass
             if not keygen_unavailable and keygen is None:
                 try:
                     keygen = _keygen_exe()
@@ -407,44 +324,30 @@ def ensure_keys(base=None, allow_replace=False):
             if keygen_unavailable or not keygen:
                 continue
             status, detail = _keypair_status(priv, pub, keygen)
-            if status == 'match':
-                continue
-            if status == 'incomplete_pub':
-                # 已确认公钥内容无效且私钥可导出：只安全修复 .pub（备份旧 .pub）
-                _repair_pub_from_priv(priv, pub, keygen)
+            if status == 'ok':
                 continue
             if status == 'mismatch':
-                if not allow_replace:
-                    raise SSHKeyError(
-                        'SSH 密钥对不匹配（%s）：%s；已停止并保留原私钥与公钥，未自动删除或重建。'
-                        '如确认要替换该密钥对，请显式传入 allow_replace=True'
-                        '（会先把旧私钥/公钥备份为 .old 并保留 0600）' % (priv, detail))
-                _replace_keypair(priv, pub, comment, keygen)
-                continue
+                raise SSHKeyError(
+                    'SSH 密钥对不匹配（%s）：%s；本工具只读校验，不会自动替换或覆盖已有密钥文件。'
+                    '请自行备份并核对/处理该私钥与公钥后重试' % (priv, detail))
+            if status == 'incomplete_pub':
+                raise SSHKeyError(
+                    'SSH 公钥已存在但内容无效（%s）：%s；本工具只读校验，不会自动覆盖已有文件。'
+                    '请自行备份并删除该无效公钥后重试' % (pub, detail))
             raise SSHKeyError(
-                'SSH 密钥校验无法确认（%s）：%s；已停止并保留原文件，未删除或重建，请人工核对'
+                'SSH 密钥校验无法确认（%s）：%s；已停止，未改动任何现有文件，请人工核对'
                 % (priv, detail))
         if ps is not None and qs is None:
             if keygen is None:
                 keygen = _keygen_exe()
-            try:
-                os.chmod(str(priv), 0o600)
-            except OSError:
-                pass
-            _repair_pub_from_priv(priv, pub, keygen)
+            _create_missing_pub(priv, pub, keygen)
             continue
         if ps is None and qs is not None:
-            if not allow_replace:
-                raise SSHKeyError(
-                    'SSH 密钥文件残缺（%s）：缺少私钥但存在公钥；已保留原公钥，未自动删除或重建。'
-                    '如确认要替换该密钥对，请显式传入 allow_replace=True'
-                    '（会先把旧公钥备份为 .old 并保留 0600）' % priv)
-            if keygen is None:
-                keygen = _keygen_exe()
-            _replace_keypair(priv, pub, comment, keygen)
-            continue
-        # 双文件均不存在：生成新密钥对（不涉及删除已有密钥）
+            raise SSHKeyError(
+                'SSH 密钥文件残缺（%s）：缺少私钥但存在公钥；本工具只读校验，不会自动删除或'
+                '覆盖已有文件。请自行备份并处理该公钥后重试' % pub)
+        # 私钥和公钥都不存在：仅此情况生成新密钥对
         if keygen is None:
             keygen = _keygen_exe()
-        _replace_keypair(priv, pub, comment, keygen)
+        _create_missing_pair(priv, pub, comment, keygen)
     return paths

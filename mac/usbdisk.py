@@ -833,7 +833,8 @@ def build_backup_bytes(data, info, lba, in_sector, sector_offset, device,
         'format': BACKUP_FORMAT,
         'identity_key': identity_key,
         'media_id': media_id,
-        'media_name': str(info.get('media_name') or info.get('model') or ''),
+        # 显示名称（model 的 diskN 回退）与身份分离：备份名称只记录真实 MediaName，缺失留空
+        'media_name': _current_media_name(info),
         'id_source': str(info.get('id_source') or identity_strength(info)),
         'total_bytes': int(info['total_bytes']),
         'bps': int(info['bps']),
@@ -903,7 +904,16 @@ def _validate_backup_record(header, data):
 
 
 def _current_media_name(info):
-    return str(info.get('media_name') or info.get('model') or '')
+    """真实介质名称（缺失时留空，不用 diskN 等显示回退值参与身份/恢复校验）。"""
+    return str(info.get('media_name') or '').strip()
+
+
+def _media_name_matches(header, info):
+    """名称缺失时名称不作为校验条件；当前盘有名称时要求备份名称一致（强身份/几何另行校验）。"""
+    cur = _current_media_name(info)
+    if not cur:
+        return True
+    return header.get('media_name') == cur
 
 
 def validate_backup_for_disk(header, data, info, lba, in_sector, sector_offset):
@@ -919,7 +929,7 @@ def validate_backup_for_disk(header, data, info, lba, in_sector, sector_offset):
         raise ValueError('备份介质标识不足（缺少 UUID），拒绝恢复')
     if header.get('identity_key') != cur_key:
         raise ValueError('备份不属于当前盘（规范化稳定 UUID 不匹配），拒绝恢复')
-    if header.get('media_name') != _current_media_name(info):
+    if not _media_name_matches(header, info):
         raise ValueError('备份介质名称与当前盘不一致，拒绝恢复')
     if header['total_bytes'] != int(info['total_bytes']):
         raise ValueError('备份容量与当前盘不符（备份 %d，当前 %d 字节），拒绝恢复'
@@ -1021,7 +1031,7 @@ def _classify_backup_record(info, header, data):
         return 'uncertain', '备份缺少规范化稳定标识，无法判断是否属于本盘'
     if hkey != cur_key:
         return 'other', ''
-    if header.get('media_name') != _current_media_name(info):
+    if not _media_name_matches(header, info):
         return 'uncertain', '同一稳定标识的备份介质名称与当前盘不一致，请人工核对'
     bps = int(info['bps'] or 512)
     sector_off, in_sector, lba = _payload_offset(int(info['total_bytes']), bps)
