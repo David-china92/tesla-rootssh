@@ -14,6 +14,11 @@ if [ -d /sys/fs/cgroup/memory/apps ]; then
   echo $$ > /sys/fs/cgroup/memory/apps/cgroup.procs 2>/dev/null || true
   log "cgroup=$(cat /proc/self/cgroup 2>/dev/null | grep memory: )"
 fi
+# 避开 audiod 与声卡 irq/25 独占的 CPU 1（audio cpuset），避免后台脚本/哈希校验挤占音频 RT 配额
+if [ -d /sys/fs/cgroup/cpuset/low_prio_ui ]; then
+  echo $$ > /sys/fs/cgroup/cpuset/low_prio_ui/cgroup.procs 2>/dev/null || true
+  log "cpuset=$(cat /proc/self/cgroup 2>/dev/null | grep cpuset: )"
+fi
 
 mkdir -p /home/tesla/.ssh /root/.ssh /var/run/sshd /tmp
 chmod 755 /var/run/sshd 2>/dev/null
@@ -148,4 +153,13 @@ if [ -f /home/tailscale-kit/bin/tailscaled ]; then
   fi
   sh /tmp/tailscale-kit/bin/start-tailscaled.sh >> /tmp/rev_res.txt 2>&1 || true
 fi
+# === boot-restore autostart (tesla-rootssh) ===
+# 车机重启后后台按原厂 SHA-256 校验自动重挂补丁（不阻塞 udevd，PID 锁防重入）
+if [ -f /home/tesla/car-menu/boot_restore.sh ]; then
+  BR_PID=$(cat /tmp/boot_restore.pid 2>/dev/null)
+  if [ -z "$BR_PID" ] || ! kill -0 "$BR_PID" 2>/dev/null; then
+    setsid /bin/sh /home/tesla/car-menu/boot_restore.sh >> /home/tesla/car-menu/boot_restore.log 2>&1 </dev/null &
+  fi
+fi
+# === end boot-restore autostart ===
 exit 0

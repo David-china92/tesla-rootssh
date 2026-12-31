@@ -158,6 +158,11 @@ vapi_guard() {  # $1 = 当前读到的 VAPI_autopilot 值
 }
 
 once() {
+  # boot_restore.sh 正在挂载补丁（含 summon）期间暂停本轮，避免未挂好前抢写 VAPI_autopilot 触发重启
+  BR_PID=$(cat /tmp/boot_restore.pid 2>/dev/null)
+  if [ -n "$BR_PID" ] && kill -0 "$BR_PID" 2>/dev/null; then
+    return 0
+  fi
   # 每轮只调一次 ldvs 抓快照（过滤出关心的键），避免每个开关重复全量导出拖高 QtCarDvServer CPU
   "$LDVS" 2>/dev/null | grep -E '^(VAPI_autopilot|FEATURE_[A-Za-z0-9_]+|GUI_actuallySmartSummonAvailable|GUI_useAutopark2),' > "$SNAP"
   if [ ! -s "$SNAP" ]; then
@@ -199,6 +204,9 @@ case "$1" in
       if [ -n "$P" ] && kill -0 "$P" 2>/dev/null; then exit 0; fi
     fi
     echo $$ > "$PIDF"
+    if [ -d /sys/fs/cgroup/cpuset/low_prio_ui ]; then
+      echo $$ > /sys/fs/cgroup/cpuset/low_prio_ui/cgroup.procs 2>/dev/null || true
+    fi
     trap 'rm -f "$PIDF" "$SNAP"' EXIT
     while true; do
       [ -f "$D/disabled" ] && exit 0
@@ -355,11 +363,19 @@ def apply(do_autostart=True):
     steps = []
 
     ka = _keepalive_rendered()
+    # 先停旧的常驻进程再清退避标记，避免旧进程在 rm 与 kill 之间醒来把 .vapi.gaveup 重新写回（TOCTOU 竞态）
+    stop_cmd = (
+        "P=$(cat %s 2>/dev/null); "
+        "if [ -n \"$P\" ] && kill -0 \"$P\" 2>/dev/null; then "
+        "  kill \"$P\" 2>/dev/null || true; "
+        "  i=0; while [ $i -lt 30 ] && kill -0 \"$P\" 2>/dev/null; do sleep 0.1 2>/dev/null || sleep 1; i=$((i+1)); done; "
+        "fi; rm -f %s" % (EAP_PID, EAP_PID)
+    )
     # 写目录 + keepalive 脚本（base64 避免引号/换行转义坑）；重启用时清掉上次的退避计数
-    cmd = ("mkdir -p %s && printf '%%s' %s | base64 -d > %s && chmod 755 %s && "
+    cmd = ("%s; mkdir -p %s && printf '%%s' %s | base64 -d > %s && chmod 755 %s && "
            "rm -f %s %s/.vapi.retry %s/.vapi.next %s/.vapi.gaveup && "
            "printf '%%s' %s | base64 -d > %s && echo ok"
-           % (EAP_DIR, _q(_b64(ka)), EAP_SH, EAP_SH, EAP_DISABLED,
+           % (stop_cmd, EAP_DIR, _q(_b64(ka)), EAP_SH, EAP_SH, EAP_DISABLED,
               EAP_DIR, EAP_DIR, EAP_DIR,
               _q(_b64("# no_confirm_ulc=false\nspeed_limit_from_signs=false\n")), EAP_CONF))
     ok, o, e = ssh_ok(cmd, timeout=60)

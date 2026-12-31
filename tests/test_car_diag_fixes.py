@@ -534,13 +534,109 @@ done
             ("expand", True),
         ])
 
+    def test_boot_restore_script_safety_and_hook(self):
+        import boot_restore as BR
+
+        hashes = {k: ("%02x" % (i + 1)) * 32 for i, (k, _o, _c) in enumerate(BR.TARGETS)}
+        script = BR.render_boot_restore(hashes)
+        # 1) busybox/POSIX sh 语法合法
+        with tempfile.TemporaryDirectory() as td:
+            p = os.path.join(td, "boot_restore.sh")
+            with open(p, "w", encoding="utf-8") as f:
+                f.write(script)
+            r = subprocess.run(["/bin/sh", "-n", p], capture_output=True, text=True)
+            self.assertEqual(r.returncode, 0, r.stderr)
+
+        # 2) 关键安全防线：PID 锁、CPU1 隔离、xpin 安全关闭、原厂哈希校验、按需重启、EAP 先停后清、AllPlay 自启
+        self.assertIn("PIDF=/tmp/boot_restore.pid", script)
+        self.assertIn("/sys/fs/cgroup/cpuset/low_prio_ui/cgroup.procs", script)
+        self.assertIn("/sys/kernel/security/xpin/enforce", script)
+        self.assertIn("STOCK_HASH_MISMATCH", script)
+        self.assertIn("no new mounts, skip service restart", script)
+        self.assertIn("eap retry reset & relaunched", script)
+        self.assertIn("allplay autostart launched", script)
+        self.assertEqual(BR._parse_stock_hashes(script), {k.lower(): v for k, v in hashes.items()})
+
+        # 3) fixip 钩子异步拉起（setsid 不阻塞 udevd）、位于 EAP 钩子与 exit 0 之前、幂等、自动补齐 low_prio_ui
+        base = (
+            "#!/bin/sh\n"
+            "if [ -d /sys/fs/cgroup/memory/apps ]; then\n"
+            "  echo $$ > /sys/fs/cgroup/memory/apps/cgroup.procs 2>/dev/null || true\n"
+            "fi\n"
+            "echo hi\n"
+            "exit 0\n"
+        )
+        h1 = BR.apply_hook(base)
+        self.assertEqual(h1, BR.apply_hook(h1))
+        self.assertIn(BR.HOOK_BEGIN, h1)
+        self.assertIn("setsid /bin/sh /home/tesla/car-menu/boot_restore.sh", h1)
+        self.assertIn("/sys/fs/cgroup/cpuset/low_prio_ui/cgroup.procs", h1)
+        self.assertLess(h1.index("echo hi"), h1.index(BR.HOOK_BEGIN))
+        self.assertLess(h1.index(BR.HOOK_BEGIN), h1.rindex("exit 0"))
+
+        with_eap = base.replace(
+            "exit 0\n",
+            "%s\necho eap\n# === end eap-keepalive autostart ===\nexit 0\n" % BR.EAP_HOOK_BEGIN,
+        )
+        h2 = BR.apply_hook(with_eap)
+        self.assertLess(h2.index(BR.HOOK_BEGIN), h2.index(BR.EAP_HOOK_BEGIN))
+
+    def test_eap_apply_stops_old_daemon_before_clearing_vapi_and_waits_for_boot_restore(self):
+        # 1) apply() 第一条命令必须先 kill 旧 PID，再 rm .vapi.gaveup（消除 TOCTOU 竞态）
+        cmds = []
+
+        def fake_ssh_ok(cmd, timeout=90):
+            cmds.append(cmd)
+            if "echo ok" in cmd:
+                return True, "ok", ""
+            if "--once" in cmd:
+                return True, "VAPI_autopilot,Enhanced\n", ""
+            if "echo launched" in cmd:
+                return True, "launched", ""
+            return True, "VAPI_autopilot,Enhanced\n", ""
+
+        with mock.patch.object(eap_mod, "tunnel_up", return_value=True), \
+                mock.patch.object(eap_mod, "ssh_ok", side_effect=fake_ssh_ok), \
+                mock.patch.object(eap_mod, "_install_autostart_hook", return_value=(True, "already")):
+            res = eap_mod.apply(do_autostart=True)
+        self.assertTrue(res["ok"], res)
+        first = cmds[0]
+        self.assertIn('kill "$P"', first)
+        self.assertIn(".vapi.gaveup", first)
+        self.assertLess(first.index('kill "$P"'), first.index(".vapi.gaveup"))
+
+        # 2) keepalive 检测到 boot_restore.pid 存活时跳过本轮，不调 ldvs/sdv
+        ka = eap_mod._keepalive_rendered()
+        self.assertIn("/sys/fs/cgroup/cpuset/low_prio_ui/cgroup.procs", ka)
+        with tempfile.TemporaryDirectory() as td:
+            br_pid = os.path.join(td, "br.pid")
+            with open(br_pid, "w", encoding="utf-8") as f:
+                f.write(str(os.getpid()))
+            ldvs_bin = os.path.join(td, "ldvs")
+            ldvs_calls = os.path.join(td, "ldvs.calls")
+            with open(ldvs_bin, "w", encoding="utf-8") as f:
+                f.write(f'#!/bin/sh\necho 1 >> "{ldvs_calls}"\n')
+            os.chmod(ldvs_bin, 0o755)
+            script = os.path.join(td, "eap-keepalive.sh")
+            src = (ka.replace(eap_mod.EAP_DIR, td)
+                     .replace(eap_mod.EAP_PID, os.path.join(td, "ka.pid"))
+                     .replace(eap_mod.LDVS, ldvs_bin)
+                     .replace("/tmp/boot_restore.pid", br_pid))
+            with open(script, "w", encoding="utf-8") as f:
+                f.write(src)
+            p = subprocess.run(["/bin/sh", script, "--once"], capture_output=True, text=True)
+            self.assertEqual(p.returncode, 0, p.stderr)
+            self.assertFalse(os.path.exists(ldvs_calls))
+
     def test_modified_shared_scripts_byte_identical_mac_win(self):
         for rel in (
             "sr_enhance.py",
+            "lane_smooth_data.py",
             "mcu_mod.py",
             "car_patch.py",
             "tesla_groups.py",
             "restore.py",
+            "boot_restore.py",
             "model_manager.py",
             "eap_mod.py",
             "fixip.template.sh",

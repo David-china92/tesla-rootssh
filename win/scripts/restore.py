@@ -297,6 +297,9 @@ exit 1
     return {"ok": ok, "msg": msg, "steps": [{"step": "恢复 AllPlay", "ok": ok, "detail": detail}]}
 
 
+_CURRENT_STATIC_FS = False
+
+
 def _restore_model():
     """等 QtCar 就绪 → 注册图标 → 启动进程 → 按 state.json 恢复全屏运行时。
 
@@ -350,7 +353,7 @@ def _restore_model():
 
     want_fs = bool(st.get("fullscreen_state"))
     kind = st.get("fullscreen_kind") or ""
-    static_fs = "fullscreen" in ((trs_state.get() or {}).get("groups") or [])
+    static_fs = bool(_CURRENT_STATIC_FS)
     if want_fs and static_fs:
         steps.append({"step": "恢复全屏 UI", "ok": True,
                       "detail": "已由 B 区全屏 UI 静态补丁接管，跳过 mcu2ctl 运行态写入"})
@@ -493,7 +496,12 @@ def restore():
         run_step("自定义 Tailscale", _restore_tailscale)
     model_restarted = False
     if custom.get("model"):
-        r = run_step("自定义 车辆模型/全屏", _restore_model)
+        global _CURRENT_STATIC_FS
+        _CURRENT_STATIC_FS = ("fullscreen" in groups)
+        try:
+            r = run_step("自定义 车辆模型/全屏", _restore_model)
+        finally:
+            _CURRENT_STATIC_FS = False
         for w in (r.get("warnings") or []):
             warnings.append(w)
         if r.get("qtcar_restarted"):

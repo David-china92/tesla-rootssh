@@ -58,6 +58,7 @@ def _scp_exe():
 
 BINPATH = "/usr/tesla/UI/bin/QtCarServer"
 PATCHED = "/tmp/QtCarServer.patched"
+QCS_PERSIST = "/home/tesla/car-menu/QtCarServer.patch"
 XPIN = "/sys/kernel/security/xpin/enforce"
 FLAG = "/tmp/dashcam/remote_dashcam_enabled"
 SVC = "qtcar-carserver"
@@ -96,6 +97,7 @@ HERMES_SVC = "hermes-livestream"
 HERMES_RUN = "/etc/sv/hermes-livestream/run"
 HL_ORIG = "/tmp/hl_run.orig"
 HL_PATCHED = "/tmp/hl_run.patched"
+HL_PERSIST = "/home/tesla/car-menu/hermes-livestream.run.patch"
 CAM_DV = "GUI_mobileCameraAccessEnabled"
 
 # ── 摄像头全能力放开（参考 ZZctines/tesla-infoz-webcam-unlock）──
@@ -1001,6 +1003,16 @@ _AWK_STRIP_FACTORY = (
 )
 
 
+def _sync_persist_copy(src, dst, mode="755"):
+    """把 /tmp 里的补丁副本原子同步到 /home/tesla/car-menu/，供车机开机自动重挂。"""
+    ssh_ok(
+        "mkdir -p /home/tesla/car-menu && "
+        "if [ -s %s ]; then cp -f %s %s.tmp && chmod %s %s.tmp && mv -f %s.tmp %s; fi"
+        % (src, src, dst, mode, dst, dst, dst),
+        timeout=60,
+    )
+
+
 def apply_live(do_restart=True, defer_restart=False):
     """实时画面：hermes-livestream 去 factory 门控 + bind-mount + sv up + 打开摄像头 DataValue。
 
@@ -1044,6 +1056,7 @@ def apply_live(do_restart=True, defer_restart=False):
                   "detail": (o or e).strip()})
     if not (ok and "mounted" in (o or "")):
         return steps, False
+    _sync_persist_copy(HL_PATCHED, HL_PERSIST, "755")
 
     # 4) 拉起服务
     if do_restart:
@@ -1078,7 +1091,7 @@ def revert_live():
     if _is_mounted(HERMES_RUN):
         uok, udet = _umount_all(HERMES_RUN)
         steps.append({"step": "卸载 hermes-livestream run", "ok": uok, "detail": udet})
-    ok, o, e = ssh_ok("rm -f %s %s; echo cleaned" % (HL_PATCHED, HL_ORIG), timeout=30)
+    ok, o, e = ssh_ok("rm -f %s %s %s; echo cleaned" % (HL_PATCHED, HL_ORIG, HL_PERSIST), timeout=30)
     steps.append({"step": "清理 hermes-livestream 副本", "ok": ok, "detail": (o or e).strip()})
     ok, o, e = ssh_ok("/usr/local/bin/sdv %s false; echo done" % CAM_DV, timeout=30)
     steps.append({"step": "关闭 %s" % CAM_DV, "ok": ok, "detail": (o or e).strip()})
@@ -1222,6 +1235,8 @@ def apply_webcam_full(do_restart=True, defer_restart=False):
         mk, mo2, me = ssh_ok(mount_copy_cmd(orig, copy), timeout=90)
         steps.append({"step": "%s bind-mount" % label, "ok": mk and "mounted" in (mo2 or ""),
                       "detail": (mo2 or me).strip()})
+        if mk and "mounted" in (mo2 or "") and copy == PATCHED:
+            _sync_persist_copy(PATCHED, QCS_PERSIST, "755")
         overall = overall and mk and ("mounted" in (mo2 or ""))
         if do_restart:
             if stopped_bin:
@@ -1485,6 +1500,7 @@ def apply_noflash(do_restart=True, defer_restart=False):
         _resume()
         return _done({"ok": False, "msg": "bind-mount 失败（xpin 未关闭或文件系统只读）",
                       "steps": steps})
+    _sync_persist_copy(PATCHED, QCS_PERSIST, "755")
 
     # 7) 记下入口偏移（status 回读字节用；/home 持久保留，重启后挂载失效不影响补丁本身）
     ssh_ok("mkdir -p /home/tesla/car-menu; printf '%%s' '%d' > %s; echo ok" % (loc["off"], NOFLASH_OFF),
@@ -1547,6 +1563,7 @@ def revert_noflash():
 
     # 副本还有人在用（A 区 / 能力全放开）→ 只还原字节，不卸挂载不删副本
     if _is_mounted(BINPATH) and _qtc_shared_other_active():
+        _sync_persist_copy(PATCHED, QCS_PERSIST, "755")
         steps.append({"step": "保留 QtCarServer 共享副本", "ok": True,
                       "detail": "A 区 / 能力全放开 仍在使用这份副本与挂载"})
     else:
@@ -1556,7 +1573,7 @@ def revert_noflash():
         if _is_mounted(BINPATH):
             uok, udet = _umount_all(BINPATH)
             steps.append({"step": "卸载 QtCarServer bind-mount", "ok": uok, "detail": udet})
-        ok, o, e = ssh_ok("rm -f %s %s; echo cleaned" % (PATCHED, NOFLASH_OFF), timeout=60)
+        ok, o, e = ssh_ok("rm -f %s %s %s; echo cleaned" % (PATCHED, NOFLASH_OFF, QCS_PERSIST), timeout=60)
         steps.append({"step": "清理 QtCarServer 副本", "ok": ok, "detail": (o or e).strip()})
 
     ok, o, e = ssh_ok("sv restart %s 2>/dev/null || sv start %s 2>/dev/null; sleep 6; "
@@ -2155,6 +2172,7 @@ def apply(patches=None, do_restart=True, defer_restart=False):
     if not (ok and "mounted" in o):
         return _done({"ok": False, "msg": "bind-mount 失败（xpin 未关闭或文件系统只读）：%s" % e,
                       "steps": steps})
+    _sync_persist_copy(PATCHED, QCS_PERSIST, "755")
 
     # 6) 起服务
     if do_restart:
@@ -2243,7 +2261,7 @@ def revert():
     steps.append({"step": "卸载 QtCarServer bind-mount", "ok": uok, "detail": udet})
 
     cmds = [
-        ("删除补丁文件", "rm -f %s %s; echo removed" % (PATCHED, NOFLASH_OFF)),
+        ("删除补丁文件", "rm -f %s %s %s; echo removed" % (PATCHED, NOFLASH_OFF, QCS_PERSIST)),
         ("删除标志文件", "rm -f %s %s; echo removed" % (FLAG, FLAG_PHOTO)),
         ("恢复 xpin", None),  # 用 xpin_on()：无模块时跳过
         ("重启用原版", "sv start %s 2>/dev/null || sv restart %s 2>/dev/null; sleep 6; "

@@ -30,7 +30,7 @@ cp agent_server.py rev_ssh_server.py fixip.template.sh a.sh \
    usbdisk.py netinfo.py make_fixip.py make_usb.py car_config.py catalog.tsv \
    mcu_mod.py qtcarserver.py car_patch.py tesla_groups.py \
    sr_enhance.py lane_smooth_data.py model_manager.py \
-   eap_mod.py restore.py trs_state.py lvm_usb.py "$SCRIPTS/"
+   eap_mod.py restore.py boot_restore.py trs_state.py lvm_usb.py "$SCRIPTS/"
 cp -R mcu2 "$SCRIPTS/"
 cp -R ssh "$SCRIPTS/"
 chmod 600 "$SCRIPTS/ssh/id_tesla" "$SCRIPTS/ssh/id_rev" "$SCRIPTS/ssh/host_rev_key"

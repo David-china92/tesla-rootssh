@@ -82,10 +82,12 @@ class TestB1B2WebcamFull(unittest.TestCase):
         sdv_cmds = [c for c in cmds if "FEATURE_CamViewerServiceEnabled" in c]
         self.assertEqual(len(sdv_cmds), 1)
         self.assertIn("/usr/local/bin/sdv FEATURE_CamViewerServiceEnabled true && /usr/local/bin/sdv GUI_CamViewerServiceEnabled true && echo sdv_ok", sdv_cmds[0])
-        # B2: QtCarServer chmod 755, shared libs chmod 644
-        qcs_cp = [c for c in cmds if mcu_mod.PATCHED in c and "chmod " in c]
+        # B2: QtCarServer chmod 755, shared libs chmod 644, and persistent copy synced to /home
+        qcs_cp = [c for c in cmds if mcu_mod.BINPATH in c and mcu_mod.PATCHED in c and "chmod " in c]
         self.assertEqual(len(qcs_cp), 1)
         self.assertIn("chmod 755 " + mcu_mod.PATCHED, qcs_cp[0])
+        qcs_persist = [c for c in cmds if mcu_mod.QCS_PERSIST in c and "chmod 755" in c]
+        self.assertEqual(len(qcs_persist), 1)
         lib_cps = [c for c in cmds if (mcu_mod.GUI_COPY in c or mcu_mod.VAPI_COPY in c) and "chmod " in c]
         self.assertEqual(len(lib_cps), 2)
         for c in lib_cps:
