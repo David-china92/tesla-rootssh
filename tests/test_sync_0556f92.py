@@ -171,13 +171,18 @@ class TestSync0556f92MergeResolution(unittest.TestCase):
         self.assertIn("public static UsbDisk.OpResult Inspect(int index)", cs)
         self.assertIn("public static UsbDisk.OpResult Write(int index, byte[] image", cs)
 
-    def test_readme_documents_both_chains(self):
+    def test_readme_documents_pages_and_restore_scope(self):
         md = _read(README)
-        self.assertIn("## 300.12 LVM 触发链实现细节", md)
-        self.assertIn("制作 300.12 LVM 触发盘（整盘写）", md)
-        self.assertIn("七个页面", md)
+        self.assertIn("## 七个页面", md)
+        pages = md.split("## 七个页面", 1)[1].split("\n## ", 1)[0]
+        for number, title in zip("①②③④⑤⑥⑦", (
+                "U 盘 / SSH 通道", "车机配置开关", "自定义命令", "文件管理",
+                "AI 帮改", "车机补丁", "车辆模型 / 全屏")):
+            self.assertIn(f"| {number} {title} |", pages)
         self.assertIn("MCU2-Model-Manager", md)
-        self.assertIn("仅当车机自带 `/var/etc/ssh/ssh_host_ed25519_key`（固件主机密钥）存在时才 `sh fixip.sh`", md)
+        self.assertIn("TRSBAK6", md)
+        self.assertIn("不清理旧目录", md)
+        self.assertIn("unrestored_groups", md)
 
 
 if __name__ == "__main__":

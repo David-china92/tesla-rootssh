@@ -285,15 +285,16 @@ class TestUiRouting(unittest.TestCase):
         # 提权前复核 selectedDisk 节点还在（盘号重新枚举）
         self.assertIn("FileManager.default.fileExists(atPath: selectedDisk)", msw)
 
-    def test_readme_routes_and_atom_verified(self):
+    def test_readme_distinguishes_disk_write_risks(self):
         md = self._read("README.md")
-        self.assertIn("200.11 及以下 → REMOVE_CMD 盘；300.12 → LVM 触发盘", md)
-        self.assertIn("f699e1e53feee2485cab3c51e29decd8df52e02e3d9abf17a56ded08a7ae0355", md)
-        self.assertIn("0x6a040", md)
-        self.assertIn("读不到设备几何信息", md)
-        self.assertIn("iokit", md)
-        self.assertIn("pe49 + 0x229", md)
-        self.assertNotIn("F − 0x230` 顺着", md)
+        risk = md.split("### U 盘写入风险", 1)[1].split("\n### ", 1)[0]
+        self.assertIn("末尾扇区写入", risk)
+        self.assertIn("可能覆盖文件内容或分区元数据", risk)
+        self.assertIn("LVM 整盘写入", risk)
+        self.assertIn("128 MiB", risk)
+        self.assertIn("原扇区备份不能撤销整盘写入", risk)
+        self.assertIn("读不到设备几何信息", risk)
+        self.assertIn("iokit", risk)
 
 
 if __name__ == "__main__":
