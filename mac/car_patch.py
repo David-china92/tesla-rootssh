@@ -55,15 +55,18 @@ KINDS["noelon"] = "noelon"
 # 构建识别：按共享库大小区分已知构建（原厂 2026.26.200.11 fsd-cn vs 其它/原版构建）。
 # 只用于选择构建感知的补丁表/跳过条目；具体字节仍逐处 old/new/符号校验。
 PROFILE_FSD_CN = "fsd-cn"
+PROFILE_INTEL_30012 = "intel30012"
 PROFILE_DEFAULT = "default"
 BUILD_SIZES = {
     PROFILE_FSD_CN: {"CG": 79864856, "CV": 13733768, "CU": 5391480},
+    # Intel Atom MCU2 2026.26.300.12（中国区 fsd-cn）原厂三库实测尺寸
+    PROFILE_INTEL_30012: {"CG": 79866456, "CV": 13735912, "CU": 5391480},
 }
 _PROFILE = PROFILE_DEFAULT
 
 
 def detect_profile(sizes):
-    """按副本文件大小判断构建；匹配 fsd-cn 全部已知尺寸才认定 fsd-cn。"""
+    """按原厂共享库尺寸判断构建；命中某 profile 的全部已知尺寸才认定。"""
     sz = {}
     for k, v in (sizes or {}).items():
         try:
@@ -72,10 +75,10 @@ def detect_profile(sizes):
             pass
     if not sz:
         return PROFILE_DEFAULT
-    known = BUILD_SIZES[PROFILE_FSD_CN]
-    hit = [k for k in sz if k in known and sz[k] == known[k]]
-    if hit and all(k not in known or sz[k] == known[k] for k in sz):
-        return PROFILE_FSD_CN
+    for prof, known in BUILD_SIZES.items():
+        hit = [k for k in sz if k in known and sz[k] == known[k]]
+        if hit and all(k not in known or sz[k] == known[k] for k in sz):
+            return prof
     return PROFILE_DEFAULT
 
 
