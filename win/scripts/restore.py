@@ -439,6 +439,33 @@ def restore():
         warnings.append(warn)
         steps.append({"step": "冲突检查（noelon 与实时哨兵）", "ok": True, "detail": warn})
 
+    # 旧版本恢复记录里可能存在本版本已移除的组（如 fsd-cn 适配早期过渡版的
+    # extras / media）：不能默默跳过当作「已恢复」，必须明确报告未恢复并保留原记录，
+    # 让用户知道有项目没被重放（避免误以为恢复完成）。这一步放在任何清理之前：
+    # 记录若全是未知组，就不该先动旧目录（可能什么都恢复不了，却已清理了旧文件）。
+    unknown_groups = [gid for gid in groups
+                      if gid != "noelon" and gid not in car_patch.KINDS]
+    if unknown_groups:
+        steps.append({"step": "识别恢复记录里的未知/已移除组", "ok": False,
+                      "detail": "未恢复的旧版本记录组：" + "、".join(unknown_groups)
+                                + "（本版本已无该补丁组，可能是旧版本遗留记录；未执行恢复，原记录已保留）"})
+
+    # 是否还有可恢复的项目（已知库组 / mcu / live / webcam_full / noflash / sr / eap /
+    # noelon / 自定义组件）。全部是未知/已移除组时不做任何清理与恢复。
+    known_groups = [gid for gid in groups if gid in car_patch.KINDS or gid == "noelon"]
+    has_restorable = bool(
+        known_groups or has_mcu or has_live or has_noelon
+        or st.get("webcam_full") or st.get("noflash") or st.get("sr") or st.get("eap")
+        or any(custom.values()))
+    if unknown_groups and not has_restorable:
+        # 记录里只有本版本已移除/未知的组：什么都不会恢复 → 不动旧目录、不写任何东西
+        return {"ok": False,
+                "msg": "没有可恢复的项目：旧版本记录里的组本版本均已移除（%s），未做任何清理或写入，原记录已保留"
+                       % "、".join(unknown_groups),
+                "steps": steps, "modules": [], "warnings": warnings,
+                "failed_modules": [], "skipped_modules": [],
+                "unrestored_groups": unknown_groups}
+
     # 清理旧路径 /var/car-menu（老版本副本 + 旧挂载源），释放 /var 空间并避免挂载错位
     try:
         lg = mcu_mod.legacy_cleanup()
@@ -449,7 +476,9 @@ def restore():
                       "detail": (lg.get("detail") or "")[:200]})
 
     results = []
-    modules = []
+    modules = []        # 实际成功的模块名（失败/安全跳过的不计入）
+    failed_modules = []
+    skipped_modules = []
     need_services = set()
 
     def run_step(name, fn):
@@ -461,7 +490,6 @@ def restore():
                         if step.get("ok") is False]
         ok = r.get("ok") is True and not failed_steps
         d = ("未完成：" + "、".join(failed_steps)) if failed_steps else (r.get("msg") or "")
-        modules.append(name)
         # 按实际成功写入/挂载的模块动态收集受影响服务（全跳过组不会触发重启）
         for s in (r.get("services") or []):
             if s:
@@ -470,24 +498,19 @@ def restore():
         if not ok and r.get("all_skipped") and not failed_steps:
             steps.append({"step": name, "ok": True, "detail": ("本构建安全跳过：" + d)[:200]})
             warnings.append("%s 在当前构建安全跳过（未写入）" % name)
+            skipped_modules.append(name)
             results.append(r)
             return r
         if r.get("skipped"):
             subs = car_patch._skipped_summary(r["skipped"])
             warnings.append("%s 安全跳过 %d 项：%s" % (name, len(r["skipped"]), subs))
+        if ok:
+            modules.append(name)
+        else:
+            failed_modules.append(name)
         steps.append({"step": name, "ok": ok, "detail": d[:200]})
         results.append(r)
         return r
-
-    # 旧版本恢复记录里可能存在本版本已移除的组（如 fsd-cn 适配早期过渡版的
-    # extras / media）：不能默默跳过当作「已恢复」，必须明确报告未恢复并保留原记录，
-    # 让用户知道有项目没被重放（避免误以为恢复完成）。
-    unknown_groups = [gid for gid in groups
-                      if gid != "noelon" and gid not in car_patch.KINDS]
-    if unknown_groups:
-        steps.append({"step": "识别恢复记录里的未知/已移除组", "ok": False,
-                      "detail": "未恢复的旧版本记录组：" + "、".join(unknown_groups)
-                                + "（本版本已无该补丁组，可能是旧版本遗留记录；未执行恢复，原记录已保留）"})
 
     # 1) B 区库补丁组（批处理：先只写/挂载，不重启，整轮统一重启一次）
     for gid in groups:
@@ -566,6 +589,7 @@ def restore():
         msg += "；" + " ".join(warnings)
     return {"ok": not bad, "steps": steps, "msg": msg,
             "modules": modules, "warnings": warnings,
+            "failed_modules": failed_modules, "skipped_modules": skipped_modules,
             "unrestored_groups": unknown_groups}
 
 

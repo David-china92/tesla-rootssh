@@ -255,10 +255,6 @@ class TestRestoreModel(unittest.TestCase):
         self.assertFalse(st.called)
 
 
-if __name__ == "__main__":
-    unittest.main()
-
-
 class TestLegacyRestoreRecords(unittest.TestCase):
     """合并上游 v1.1.10 时移除了 fsd-cn 过渡版的 extras / media 两个组：
     旧版本恢复记录里若仍带这些组，restore() 必须明确报告「未恢复」并保留原记录，
@@ -328,3 +324,83 @@ class TestLegacyRestoreRecords(unittest.TestCase):
         with open(os.path.join(ROOT, "win", "scripts", "restore.py"), "rb") as f:
             b = f.read()
         self.assertEqual(a, b)
+
+
+class TestLegacyRestoreCountingAndOrder(unittest.TestCase):
+    """审查复核：成功数量只计真正成功的模块；只有旧组时不得先清理旧目录。"""
+
+    def _run(self, groups, side_effect, legacy_calls=None):
+        def fake_legacy():
+            if legacy_calls is not None:
+                legacy_calls.append(1)
+            return _fake_legacy()
+
+        with mock.patch.object(restore.trs_state, "get", return_value={"groups": groups}), \
+                mock.patch.object(restore.mcu_mod, "tunnel_up", return_value=True), \
+                mock.patch.object(restore.mcu_mod, "legacy_cleanup", side_effect=fake_legacy), \
+                mock.patch.object(restore, "_detect_custom", return_value={}), \
+                mock.patch.object(restore.car_patch, "apply_lib", side_effect=side_effect):
+            return restore.restore()
+
+    def test_legacy_plus_ok_counts_one_success(self):
+        res = self._run(["extras", "theater"],
+                        lambda gid, restart=True: {"ok": True, "msg": gid, "steps": [], "services": []})
+        self.assertFalse(res["ok"])
+        self.assertEqual(len(res["modules"]), 1)
+        self.assertEqual(res["failed_modules"], [])
+        self.assertEqual(res["unrestored_groups"], ["extras"])
+
+    def test_legacy_plus_failure_counts_zero_success(self):
+        res = self._run(["extras", "theater"],
+                        lambda gid, restart=True: {"ok": False, "msg": "boom", "steps": []})
+        self.assertFalse(res["ok"])
+        self.assertEqual(len(res["modules"]), 0)
+        self.assertEqual(len(res["failed_modules"]), 1)
+
+    def test_legacy_plus_all_skipped_counts_zero_success(self):
+        res = self._run(["extras", "theater"],
+                        lambda gid, restart=True: {"ok": False, "all_skipped": True,
+                                                   "msg": "skip", "skipped": []})
+        self.assertFalse(res["ok"])
+        self.assertEqual(len(res["modules"]), 0)
+        self.assertEqual(len(res["skipped_modules"]), 1)
+
+    def test_legacy_plus_child_step_failure_counts_zero_success(self):
+        res = self._run(["extras", "theater"],
+                        lambda gid, restart=True: {"ok": True, "msg": "x",
+                                                   "steps": [{"step": "s", "ok": False}]})
+        self.assertFalse(res["ok"])
+        self.assertEqual(len(res["modules"]), 0)
+        self.assertEqual(len(res["failed_modules"]), 1)
+
+    def test_only_unknown_groups_does_not_call_legacy_cleanup(self):
+        calls = []
+        res = self._run(["extras", "media"], lambda gid, restart=True: {"ok": True},
+                        legacy_calls=calls)
+        self.assertFalse(res["ok"])
+        self.assertEqual(calls, [])
+        self.assertEqual(res["modules"], [])
+        self.assertEqual(sorted(res["unrestored_groups"]), ["extras", "media"])
+        self.assertIn("未做任何清理", res["msg"])
+
+    def test_unknown_plus_known_still_cleans_then_restores(self):
+        calls = []
+        res = self._run(["extras", "theater"],
+                        lambda gid, restart=True: {"ok": True, "msg": gid, "steps": [], "services": []},
+                        legacy_calls=calls)
+        self.assertEqual(len(calls), 1)
+        self.assertEqual(len(res["modules"]), 1)
+
+    def test_test_file_unittest_main_is_last(self):
+        # 新增测试类必须放在 __main__ 块里的 unittest.main() 之前（直接运行该文件也能跑到）
+        with open(os.path.abspath(__file__), encoding="utf-8") as f:
+            src = f.read()
+        i_main = src.rfind('\nif __name__ == "__main__":')
+        self.assertGreater(i_main, 0)
+        self.assertGreater(src.find("class TestLegacyRestoreRecords"), 0)
+        self.assertLess(src.find("class TestLegacyRestoreRecords"), i_main)
+        self.assertLess(src.find("class TestLegacyRestoreCountingAndOrder"), i_main)
+
+
+if __name__ == "__main__":
+    unittest.main()
