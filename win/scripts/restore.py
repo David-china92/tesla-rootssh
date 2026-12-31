@@ -56,16 +56,17 @@ def _detect_custom():
     )
     ok, out, _err = mcu_mod.ssh_ok(cmd, timeout=15)
     if not ok:
-        return {}
+        return None
+    expected = {"TAILSCALE", "ALLPLAY", "MODEL"}
     d = {}
     for line in (out or "").splitlines():
-        if "=" not in line:
+        k, sep, v = line.strip().partition("=")
+        if k not in expected:
             continue
-        k, v = line.split("=", 1)
-        k = k.strip()
-        if k in ("TAILSCALE", "ALLPLAY", "MODEL"):
-            d[k.lower()] = v.strip() == "1"
-    return d
+        if not sep or v not in ("0", "1") or k.lower() in d:
+            return None
+        d[k.lower()] = v == "1"
+    return d if len(d) == len(expected) else None
 
 
 def _tail(out, err, n=180):
@@ -421,6 +422,8 @@ def restore():
     if st is None:
         return {"ok": False, "msg": "恢复记录读取失败或内容损坏，已停止，未执行恢复", "steps": steps}
     custom = _detect_custom()
+    if custom is None:
+        return {"ok": False, "msg": "自定义组件状态读取失败或不完整，未执行恢复", "steps": steps}
     if not st and not any(custom.values()):
         return {"ok": False, "msg": "没有已安装记录（/home/tesla/.trs_state.json 不存在，也未检测到自定义组件）",
                 "steps": steps}
@@ -571,7 +574,7 @@ def _title(gid):
 def _custom_status():
     """--status 时附带只读的自定义组件探测结果。"""
     if not mcu_mod.tunnel_up():
-        return {}
+        return None
     return _detect_custom()
 
 
@@ -591,7 +594,11 @@ def main():
             "noflash": bool(raw.get("noflash")),
             "groups": raw.get("groups") or [], "sr": int(raw.get("sr") or 0),
         }
-        emit({"ok": True, "state": st_sum, "raw": raw, "custom": _custom_status()})
+        custom = _custom_status()
+        if custom is None:
+            emit({"ok": False, "msg": "自定义组件状态读取失败或不完整"})
+            return
+        emit({"ok": True, "state": st_sum, "raw": raw, "custom": custom})
     elif a.restore:
         emit(restore())
     else:

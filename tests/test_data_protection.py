@@ -3,6 +3,7 @@ import csv
 import importlib.util
 import json
 from pathlib import Path
+import shutil
 import subprocess
 import tempfile
 import threading
@@ -165,20 +166,72 @@ class ConfigTests(unittest.TestCase):
             write.assert_not_called()
 
     def test_restore_rechecks_preview_and_backup(self):
-        data = {"VIN": A, "ONE": "2"}
+        data = {"VIN": A, "ONE": "false"}
         r = self.snapshot(data)
-        current = dict(data, ONE="3")
+        current = dict(data, ONE="true")
         token = self.snapshot(current)["items"][0]["snapshot"]
+        self.assertIsNotNone(token)
         with mock.patch.object(config, "write_item") as write:
-            with mock.patch.object(config, "read_live", return_value=(dict(data, ONE="4"), None)):
+            with mock.patch.object(config, "read_live", return_value=(dict(data, ONE="1"), None)):
                 self.assertFalse(config.restore_item("ONE", r["vehicle"], token)["ok"])
             path = Path(config.initial_path(r["vehicle"]))
             obj = json.loads(path.read_text())
-            obj["vals"]["ONE"] = "5"
+            obj["vals"]["ONE"] = "0"
             path.write_text(json.dumps(obj))
             with mock.patch.object(config, "read_live", return_value=(current, None)):
                 self.assertFalse(config.restore_item("ONE", r["vehicle"], token)["ok"])
             write.assert_not_called()
+
+    def test_incomplete_quotes_never_create_initial_values(self):
+        for bad in ('"false', 'false"', '"', '"false"tail"', '"x","false"'):
+            for sep in (",", "="):
+                raw = f"__TRS_BEGIN__\nVIN,{A}\nONE{sep}{bad}\n__TRS_LDVS_RC=0\n__TRS_END__"
+                with mock.patch.object(config, "ssh_run", return_value=(0, raw, "")):
+                    self.assertTrue(config.dump()["offline"])
+                self.assertFalse(list(self.dir.iterdir()))
+        self.assertEqual(config.parse_ldvs('ONE,"a,b"\nTWO,"a""b"'), {"ONE":"a,b", "TWO":'a"b'})
+
+    def test_invalid_switch_cannot_enter_restore_plan(self):
+        bad = self.snapshot({"VIN": A, "ONE": "2"})
+        self.assertFalse(bad["items"][0]["editable"])
+        self.assertFalse(list(self.dir.iterdir()))
+        data = {"VIN": A, "ONE": "true"}
+        good = self.snapshot(data)
+        vehicle = good["vehicle"]
+        path = Path(config.initial_path(vehicle))
+        for invalid in ('"false', '2', '[]', '@invalid'):
+            body = json.dumps({"vehicle": vehicle, "vals": {"ONE": invalid}})
+            path.write_text(body)
+            result = self.snapshot(data)
+            self.assertTrue(result["backup_warning"])
+            self.assertEqual((result["changed"], result["editable"]), (0, 0))
+            self.assertIsNone(result["items"][0]["snapshot"])
+            token = config._snapshot(vehicle, "ONE", "true", invalid)
+            with mock.patch.object(config, "read_live", return_value=(data, None)), \
+                    mock.patch.object(config, "write_item") as write:
+                self.assertFalse(config.restore_item("ONE", vehicle, token)["ok"])
+                write.assert_not_called()
+            self.assertEqual(path.read_text(), body)
+
+    def test_duplicate_json_keys_stop_restore_without_replacing_file(self):
+        data = {"VIN": A, "ONE": "true"}
+        vehicle = self.snapshot(data)["vehicle"]
+        path = Path(config.initial_path(vehicle))
+        for raw in ('{"vehicle":"ID","vals":{"ONE":"true","ONE":"false"}}',
+                    '{"vehicle":"ID","vehicle":"ID","vals":{"ONE":"false"}}'):
+            raw = raw.replace("ID", vehicle)
+            path.write_text(raw)
+            result = self.snapshot(data)
+            self.assertTrue(result["backup_warning"])
+            self.assertEqual((result["changed"], result["editable"]), (0, 0))
+            self.assertEqual(path.read_text(), raw)
+
+    def test_numeric_catalog_value_is_not_a_boolean_switch(self):
+        with mock.patch.object(config, "load_catalog", return_value=[dict(CATALOG[0], default="0")]):
+            self.snapshot({"VIN": A, "ONE": "0"})
+            result = self.snapshot({"VIN": A, "ONE": "1"})
+            self.assertEqual(result["items"][0]["initial"], "0")
+            self.assertEqual((result["changed"], result["editable"]), (0, 0))
 
     def test_model_preview_is_key_specific(self):
         data = {"VIN": A, "ONE": "false", "TWO": "false"}
@@ -252,6 +305,36 @@ class StateProtectionTests(unittest.TestCase):
                 with mock.patch.object(self.state, "_ssh_ok", return_value=(ok, text, "")):
                     self.assertFalse(self.restore.restore()["ok"])
             detect.assert_not_called()
+
+    def test_state_rejects_ambiguous_flags_or_groups(self):
+        for text in ('{"live":"false"}', '{"live":2}', '{"live":1.0}', '{"sr":false}',
+                     '{"live":0,"live":1}', '{"groups":["x","x"]}', '{"groups":[" "]}'):
+            with self.subTest(text=text), mock.patch.object(self.state, "_ssh_ok", return_value=(True, text, "")):
+                self.assertIsNone(self.state.get(strict=True))
+        with mock.patch.object(self.state, "_ssh_ok", return_value=(True, '{"live":false,"mcu":1}', "")):
+            self.assertEqual(self.state.get(strict=True), {"live":False, "mcu":1})
+
+    def test_incomplete_custom_status_stops_before_cleanup(self):
+        for ok, out in ((False, ""), (True, ""), (True, "MODEL=0"),
+                        (True, "MODEL=0\nTAILSCALE=0\nALLPLAY=2"),
+                        (True, "MODEL=0\nTAILSCALE=0\nALLPLAY=0\nMODEL=1")):
+            with mock.patch.object(self.state, "get", return_value={"groups":[]}), \
+                    mock.patch.object(self.restore.mcu_mod, "ssh_ok", return_value=(ok, out, "")), \
+                    mock.patch.object(self.restore.mcu_mod, "legacy_cleanup") as cleanup:
+                result = self.restore.restore()
+                self.assertFalse(result["ok"])
+                self.assertIn("自定义组件",result["msg"])
+                cleanup.assert_not_called()
+
+    def test_failed_status_does_not_publish_partial_state(self):
+        with mock.patch.object(self.state, "get", return_value={"groups": []}), \
+                mock.patch.object(self.restore, "_custom_status", return_value=None), \
+                mock.patch.object(self.restore, "emit") as emit, \
+                mock.patch("sys.argv", ["restore.py", "--status"]):
+            self.restore.main()
+        result = emit.call_args.args[0]
+        self.assertFalse(result["ok"])
+        self.assertNotIn("state", result)
 
     def test_concurrent_local_updates_are_serialized(self):
         current = {}
@@ -364,3 +447,174 @@ class LocalSaveTests(unittest.TestCase):
                 self.assertNotEqual(result.returncode, 0)
                 self.assertNotIn(b'__OK__', result.stdout)
                 self.assertEqual(original.read_text(), 'old')
+
+
+class EditorRegressionTests(unittest.TestCase):
+    """Compile the editor decision paths in isolation, with no real transport or UI."""
+
+    @unittest.skipUnless(shutil.which("swiftc"), "Swift compiler required")
+    def test_mac_path_identity_draft_and_stale_save(self):
+        source = (ROOT / "mac/app/RootSSH/main.swift").read_text(encoding="utf-8")
+        entry = source[source.index("struct FileEntry:"):source.index("// MARK: - 后端")]
+        fields = source[source.index("    @Published var files:"):source.index("    private var refreshingStatus")]
+        methods = source[source.index("    fileprivate func canReplaceFileText"):source.index("    func exportFile(")]
+        harness = r'''
+import Foundation
+enum FileRecovery {
+    static func stage(_ data: Data) throws -> URL { fatalError("unexpected write") }
+}
+''' + entry + '''
+@MainActor final class Backend {
+''' + fields.replace("@Published ", "") + r'''
+    var replies = [(Int32, String)]()
+    var prompts = 0
+    static func q(_ ignored: String) -> String { "unused" }
+    func confirmDedicated(title: String, text: String, okTitle: String) -> Bool {
+        prompts += 1
+        return false
+    }
+    func ssh(_ ignored: String, fileContent: Bool = false) async -> (Int32, String) {
+        precondition(fileContent)
+        return replies.removeFirst()
+    }
+''' + methods + r'''
+}
+@main struct Test {
+    @MainActor static func main() async {
+        let b = Backend()
+        let one = "caf\u{e9}", two = "cafe\u{301}"
+        b.replies = [(0,"f|3|\(one)\nf|3|\(two)\n"), (0,"3\n__CUT__\nold")]
+        await b.listFiles("/fixture")
+        precondition(Set(b.files.map(\.id)).count == 2)
+        let path = "/fixture/" + two
+        await b.readFile(path)
+        let selected = b.files.first { $0.id == b.openedFileID }
+        precondition(selected!.path.utf8.elementsEqual(path.utf8))
+        b.fileText = "draft"
+        await b.saveFile("/fixture/" + one)
+        b.replies = [(0,"3\n__CUT__\nnew"), (0,"f|3|\(one)\n")]
+        await b.saveFile(path)
+        precondition(!b.savingFile && b.fileText == "draft")
+        await b.listFiles("/fixture")
+        precondition(b.prompts == 1 && b.fileText == "draft" && !b.canCloseWindow())
+    }
+}
+'''
+        with tempfile.TemporaryDirectory() as tmp:
+            script = Path(tmp) / "Check.swift"
+            script.write_text(harness, encoding="utf-8")
+            binary = Path(tmp) / "check"
+            subprocess.run(["swiftc", "-parse-as-library", str(script), "-o", str(binary)],
+                           check=True, cwd=tmp, timeout=90)
+            subprocess.run([str(binary)], check=True, cwd=tmp, timeout=10)
+
+    @unittest.skipUnless(shutil.which("swiftc"), "Swift compiler required")
+    def test_filtered_restore_rejects_empty_hidden_or_changed_rows(self):
+        source = (ROOT / "mac/app/RootSSH/main.swift").read_text(encoding="utf-8")
+        start = source.index("    private func restoreVisible(")
+        restore = source[start:source.index("    private func exportTable", start)]
+        harness = r'''
+struct CfgItem { let key: String; let changed: Bool; let snapshot: String? }
+final class TestBackend {
+    struct DataSet { let offline = false; let vehicle: String? = "test" }
+    var cfg: DataSet? = DataSet()
+    var prompts = 0
+    var onConfirm: () -> Void = {}
+    var applied = [[String]]()
+    func confirmDedicated(title: String, text: String, okTitle: String) -> Bool {
+        prompts += 1
+        onConfirm()
+        return true
+    }
+    func restoreConfig(_ changes: [CfgItem]) async { applied.append(changes.map(\.key)) }
+}
+@main final class FilterTest {
+    let backend = TestBackend()
+    var filtered = [CfgItem]()
+''' + restore + r'''
+    static func main() async {
+        let ui = FilterTest()
+        let a = CfgItem(key: "A", changed: true, snapshot: "a")
+        let b = CfgItem(key: "B", changed: true, snapshot: "b")
+        await ui.restoreVisible([])
+        await ui.restoreVisible([a])
+        ui.filtered = [b]
+        await ui.restoreVisible([a])
+        precondition(ui.backend.prompts == 0)
+        await ui.restoreVisible([b])
+        ui.backend.onConfirm = { ui.filtered = [a] }
+        await ui.restoreVisible([b])
+        precondition(ui.backend.prompts == 2 && ui.backend.applied == [["B"]])
+    }
+}
+'''
+        with tempfile.TemporaryDirectory() as tmp:
+            script = Path(tmp) / "Filter.swift"
+            binary = Path(tmp) / "filter"
+            script.write_text(harness, encoding="utf-8")
+            subprocess.run(["swiftc", "-swift-version", "5", "-parse-as-library", str(script), "-o", str(binary)],
+                           check=True, cwd=tmp, timeout=90)
+            subprocess.run([str(binary)], check=True, cwd=tmp, timeout=15)
+
+    @unittest.skipUnless(shutil.which("dotnet"), ".NET 10 SDK required")
+    def test_windows_matching_save_and_batch_refresh(self):
+        installed = subprocess.check_output(["dotnet", "--list-sdks"], text=True, timeout=15)
+        if not any(line.startswith("10.") for line in installed.splitlines()):
+            self.skipTest(".NET 10 SDK required")
+        files = (ROOT / "win/PageFiles.cs").read_text(encoding="utf-8")
+        page = (ROOT / "win/PageConfig.cs").read_text(encoding="utf-8")
+        save = files[files.index("        save.Click +="):files.index("            if (!ServiceMgr.PortUp")]
+        guard = save.split("=>", 1)[1].strip()[1:]
+        visible = page[page.index("        List<Row> VisibleChanges()"):page.index("        void UpdateButtons()")]
+        batch = page[page.index("        Task Batch("):page.index("        root.Disposed +=")]
+        run = page[page.index("    private static Func<Func<Task>"):page.index("    internal static (string vehicle")]
+        code = r'''
+class Test {
+    record Row(string key, bool changed);
+    record DataGridViewRow(Row Tag);
+    static bool busy;
+''' + run + r'''
+    static async Task Main() {
+        bool saving = false, reading = false;
+        string openedFile = "fixture", savedText = "last";
+        var editor = new { Text = "last" };
+        bool skipped = false;
+        void SetStatus(string value) => skipped = true;
+        void Save() {
+''' + guard + r'''
+            throw new Exception("unchanged file must not reach the backup operation");
+        }
+        Save();
+        if (!skipped) throw new Exception("missing skip");
+        var grid = new { Rows = new List<DataGridViewRow>() };
+''' + visible + r'''
+        if (VisibleChanges().Count != 0) throw new Exception("empty filter included changes");
+        grid.Rows.Add(new(new Row("A", true)));
+        grid.Rows.Add(new(new Row("B", false)));
+        if (VisibleChanges().Single().key != "A") throw new Exception("wrong visible row");
+        grid.Rows.RemoveAt(0);
+        if (VisibleChanges().Count != 0) throw new Exception("hidden change still selected");
+        int reads = 0;
+        Task ReadAndRefresh() { reads++; return Task.CompletedTask; }
+        async Task RunExclusive(Func<Task> action, bool propagate = false) {
+            busy = true;
+            try { await action(); } finally { busy = false; }
+        }
+''' + batch + r'''
+        await RunBatchAsync(() => Task.CompletedTask);
+        try { await RunBatchAsync(() => throw new IOException()); } catch (IOException) {}
+        if (reads != 2 || busy) throw new Exception("refresh not run on both paths");
+    }
+}
+'''
+        with tempfile.TemporaryDirectory() as tmp:
+            work = Path(tmp)
+            (work / "Check.csproj").write_text(
+                '<Project Sdk="Microsoft.NET.Sdk"><PropertyGroup><TargetFramework>net10.0</TargetFramework>'
+                '<OutputType>Exe</OutputType><ImplicitUsings>enable</ImplicitUsings>'
+                '<Nullable>enable</Nullable></PropertyGroup></Project>', encoding="utf-8")
+            (work / "Program.cs").write_text(code, encoding="utf-8")
+            subprocess.run(["dotnet", "build", "--source", tmp, "-p:NuGetAudit=false", "-v:q"],
+                           check=True, cwd=tmp, timeout=90)
+            subprocess.run(["dotnet", str(work / "bin/Debug/net10.0/Check.dll")],
+                           check=True, cwd=tmp, timeout=15)

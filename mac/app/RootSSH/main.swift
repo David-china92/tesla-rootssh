@@ -87,7 +87,8 @@ struct CfgDump: Decodable {
 struct FileEntry: Decodable, Identifiable {
     let name: String; let path: String; let isDir: Bool
     let size: Int; let mode: String; let mtime: String?
-    var id: String { path }
+    // Swift 字符串会将部分不同编码视作相等。文件标识必须逐字节区分。
+    var id: Data { Data(path.utf8) }
 }
 
 // MARK: - 后端
@@ -131,6 +132,8 @@ final class Backend: ObservableObject {
     @Published var fileMsg = ""
     @Published var fileText = ""
     @Published private(set) var openedPath: String?
+    var openedFileID: Data? { openedPath.map { Data($0.utf8) } }
+    @Published private(set) var directoryReady = false
     @Published private(set) var savingFile = false
     @Published private(set) var readingFiles = false
     private var fileRequest = UUID()
@@ -175,7 +178,7 @@ final class Backend: ObservableObject {
     private var revProc: Process?
 
     // MARK: 执行
-    nonisolated static func run(_ cmd: String, env: [String: String]? = nil) -> (Int32, String) {
+    nonisolated static func run(_ cmd: String, env: [String: String]? = nil, fileContent: Bool = false) -> (Int32, String) {
         let p = Process()
         p.executableURL = URL(fileURLWithPath: "/bin/sh")
         p.arguments = ["-c", cmd]
@@ -186,17 +189,21 @@ final class Backend: ObservableObject {
         }
         let pipe = Pipe()
         p.standardOutput = pipe
-        p.standardError = pipe
+        if fileContent { p.standardError = FileHandle.nullDevice }
+        else { p.standardError = pipe }
         do { try p.run() } catch { return (1, "run error: \(error)") }
         let data = pipe.fileHandleForReading.readDataToEndOfFile()
         p.waitUntilExit()
-        return (p.terminationStatus, String(data: data, encoding: .utf8) ?? "")
+        guard let output = String(data: data, encoding: .utf8) else {
+            return (fileContent ? 1 : p.terminationStatus, "")
+        }
+        return (p.terminationStatus, output)
     }
 
-    nonisolated static func runAsync(_ cmd: String, env: [String: String]? = nil) async -> (Int32, String) {
+    nonisolated static func runAsync(_ cmd: String, env: [String: String]? = nil, fileContent: Bool = false) async -> (Int32, String) {
         await withCheckedContinuation { cont in
             DispatchQueue.global(qos: .userInitiated).async {
-                cont.resume(returning: Backend.run(cmd, env: env))
+                cont.resume(returning: Backend.run(cmd, env: env, fileContent: fileContent))
             }
         }
     }
@@ -761,11 +768,11 @@ extension Backend {
 
 extension Backend {
     // 车机上执行（经反向 SSH 隧道 2200）
-    func ssh(_ inner: String) async -> (Int32, String) {
+    func ssh(_ inner: String, fileContent: Bool = false) async -> (Int32, String) {
         let s = "cd \(Backend.q(Paths.scriptsDir)) && ssh -i ssh/id_tesla -p 2200 " +
                 "-o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null -o ConnectTimeout=6 " +
                 "root@127.0.0.1 \(Backend.q(inner))"
-        return await Backend.runAsync(s)
+        return await Backend.runAsync(s, fileContent: fileContent)
     }
 
     // MARK: 自定义命令
@@ -779,12 +786,20 @@ extension Backend {
     }
 
     // MARK: 文件管理
-    private func canReplaceFileText() -> Bool {
+    fileprivate func canReplaceFileText() -> Bool {
         let edited = openedOriginal.map { !$0.elementsEqual(fileText.utf8) } ?? false
         guard edited || hasUnconfirmedDraft else { return true }
         return confirmDedicated(title: "放弃未保存的修改？",
                                 text: "编辑器里的修改尚未确认保存。取消后会保留当前内容。",
                                 okTitle: "放弃修改")
+    }
+
+    fileprivate func canCloseWindow() -> Bool {
+        if savingFile {
+            fileMsg = "文件操作尚未完成，请稍后关闭"
+            return false
+        }
+        return canReplaceFileText()
     }
 
     func listFiles(_ path: String) async {
@@ -797,23 +812,33 @@ extension Backend {
             "case \"$f\" in .|..) continue;; esac; [ -e \"$f\" ] || continue; " +
             "if [ -d \"$f\" ]; then t=d; else t=f; fi; " +
             "sz=$(wc -c <\"$f\" 2>/dev/null); echo \"$t|$sz|$f\"; done"
-        let (rc, o) = await ssh(inner)
+        let (rc, o) = await ssh(inner, fileContent: true)
         guard fileRequest == request else { return }
         guard rc == 0 else { fileMsg = "无法进入 \(path)，已保留当前目录"; return }
         var out: [FileEntry] = []
+        var seen = Set<Data>()
         var p = path
         if !p.hasSuffix("/") { p += "/" }
         for line in o.split(separator: "\n") {
             let parts = line.split(separator: "|", maxSplits: 2, omittingEmptySubsequences: false)
-            guard parts.count == 3 else { continue }
+            guard parts.count == 3, ["d", "f"].contains(String(parts[0])),
+                  !parts[2].isEmpty, !parts[2].contains("/"),
+                  !parts[2].unicodeScalars.contains(where: { CharacterSet.controlCharacters.contains($0) }) else {
+                fileMsg = "目录内容不完整，已保留原列表"
+                return
+            }
             let isDir = parts[0] == "d"
             let sz = Int(parts[1].trimmingCharacters(in: .whitespaces)) ?? 0
             let name = String(parts[2])
-            if name.isEmpty { continue }
-            out.append(FileEntry(name: name, path: p + name, isDir: isDir, size: sz, mode: "", mtime: nil))
+            let entry = FileEntry(name: name, path: p + name, isDir: isDir, size: sz, mode: "", mtime: nil)
+            guard seen.insert(entry.id).inserted else {
+                fileMsg = "目录中存在重复路径，已保留原列表"
+                return
+            }
+            out.append(entry)
         }
         out.sort { ($0.isDir ? 0 : 1, $0.name) < ($1.isDir ? 0 : 1, $1.name) }
-        if let openedPath, !out.contains(where: { $0.path == openedPath && !$0.isDir }) {
+        if let openedFileID, !out.contains(where: { $0.id == openedFileID && !$0.isDir }) {
             guard canReplaceFileText(), fileRequest == request else {
                 fileMsg = "已保留当前文件和未保存的修改"
                 return
@@ -824,7 +849,21 @@ extension Backend {
         }
         filePath = path
         files = out
+        directoryReady = true
         fileMsg = "\(path)（\(out.count) 项）"
+    }
+
+    private func readEditorText(_ path: String) async -> String? {
+        let (rc, o) = await ssh("stat -c '%s' \(Backend.q(path)) 2>/dev/null; echo __CUT__; cat \(Backend.q(path))", fileContent: true)
+        guard rc == 0, let split = o.range(of: "__CUT__\n"),
+              let size = Int(o[..<split.lowerBound].trimmingCharacters(in: .whitespacesAndNewlines)) else {
+            return nil
+        }
+        let body = String(o[split.upperBound...])
+        guard size <= 2_000_000, size == body.utf8.count, !body.utf8.contains(0) else {
+            return nil
+        }
+        return body
     }
 
     func readFile(_ path: String) async {
@@ -834,15 +873,11 @@ extension Backend {
         readingFiles = true
         defer { if fileRequest == request { readingFiles = false } }
         fileMsg = "正在读取文件…"
-        let (rc, o) = await ssh("stat -c '%s' \(Backend.q(path)) 2>/dev/null; echo __CUT__; cat \(Backend.q(path))")
+        let content = await readEditorText(path)
         guard fileRequest == request else { return }
-        guard rc == 0, let split = o.range(of: "__CUT__\n"),
-              let size = Int(o[..<split.lowerBound].trimmingCharacters(in: .whitespacesAndNewlines)) else {
-            fileMsg = "读取失败，已保留编辑器原有内容"; return
-        }
-        let body = String(o[split.upperBound...])
-        guard size <= 2_000_000, size == body.utf8.count, !body.utf8.contains(0) else {
-            fileMsg = "超出编辑限制或内容不完整，请用导出"; return
+        guard let body = content else {
+            fileMsg = "读取失败、内容不完整或超过 2 MB，已保留原有内容"
+            return
         }
         guard canReplaceFileText(), fileRequest == request else {
             fileMsg = "已保留未保存的修改"
@@ -856,12 +891,16 @@ extension Backend {
     }
 
     func saveFile(_ path: String) async {
-        guard openedPath == path, let original = openedOriginal, !savingFile, !readingFiles else { fileMsg = "请先打开目标文件"; return }
+        guard openedFileID == Data(path.utf8), let original = openedOriginal, !savingFile, !readingFiles else { fileMsg = "请先打开目标文件"; return }
         savingFile = true
         defer { savingFile = false }
         // 成功后清理临时原件。中断时保留独立的只读原件，重试不会覆盖它。
         let next = Data(fileText.utf8)
         if next == original { fileMsg = "内容没有变化"; return }
+        guard let current = await readEditorText(path), original.elementsEqual(current.utf8) else {
+            fileMsg = "原文件有变化或无法核对，已停止保存并保留草稿。请先复制草稿并重新打开文件。"
+            return
+        }
         let recovery: URL
         do {
             recovery = try FileRecovery.stage(original)
@@ -888,7 +927,7 @@ extension Backend {
     }
 
     func exportFile(_ path: String) async {
-        let (rc, o) = await ssh("base64 \(Backend.q(path)) 2>/dev/null")
+        let (rc, o) = await ssh("base64 \(Backend.q(path)) 2>/dev/null", fileContent: true)
         guard rc == 0 else { fileMsg = "导出失败"; return }
         let b64 = o.replacingOccurrences(of: "\n", with: "")
         guard let data = Data(base64Encoded: b64) else { fileMsg = "导出解码失败"; return }
@@ -903,12 +942,29 @@ extension Backend {
     }
 
     func uploadFile(localPath: String, remoteDir: String) async {
-        guard let data = try? Data(contentsOf: URL(fileURLWithPath: localPath)) else { fileMsg = "读取本地文件失败"; return }
-        let b64 = data.base64EncodedString()
+        guard directoryReady, !savingFile, !readingFiles,
+              filePath.utf8.elementsEqual(remoteDir.utf8) else {
+            fileMsg = "请先确认目标目录"; return
+        }
         let name = (localPath as NSString).lastPathComponent
         var dir = remoteDir; if !dir.hasSuffix("/") { dir += "/" }
+        let destination = dir + name
+        if openedPath == destination || hasUnconfirmedDraft {
+            fileMsg = "当前有同名文件或待核对的草稿，已取消上传。请先核对修改，再打开其他文件。"
+            return
+        }
+        if files.contains(where: { $0.name == name && $0.isDir }) {
+            fileMsg = "目标目录中已有同名文件夹"; return
+        }
+        guard confirmDedicated(title: "确认上传文件？",
+                text: "目标路径为 \(destination)。如果已存在同名文件，上传会直接覆盖它，且不会生成 .bak。",
+                okTitle: "确认上传") else { fileMsg = "已取消上传"; return }
+        guard let data = try? Data(contentsOf: URL(fileURLWithPath: localPath)) else { fileMsg = "读取本地文件失败"; return }
+        let b64 = data.base64EncodedString()
+        savingFile = true
         let (rc, _) = await ssh("echo \(Backend.q(b64)) | base64 -d > \(Backend.q(dir + name))")
-        fileMsg = rc == 0 ? "已上传到 \(dir + name)" : "上传失败"
+        savingFile = false
+        guard rc == 0 else { fileMsg = "上传失败，请核对目标文件"; return }
         await listFiles(remoteDir)
     }
 }
@@ -1295,6 +1351,71 @@ enum Page: String, CaseIterable, Identifiable {
     }
 }
 
+// 窗口与编辑会话一一对应，切到其他页面后也要保护草稿。
+@MainActor
+private final class DraftAppDelegate: NSObject, NSApplicationDelegate {
+    static let editors = NSHashTable<Backend>.weakObjects()
+
+    func applicationShouldTerminate(_ sender: NSApplication) -> NSApplication.TerminateReply {
+        for editor in Self.editors.allObjects where !editor.canCloseWindow() {
+            return .terminateCancel
+        }
+        return .terminateNow
+    }
+}
+
+private struct DraftWindowGuard: NSViewRepresentable {
+    let backend: Backend
+
+    final class Anchor: NSView, NSWindowDelegate {
+        weak var editor: Backend?
+        private weak var original: NSWindowDelegate?
+        private weak var attached: NSWindow?
+
+        override func viewDidMoveToWindow() {
+            super.viewDidMoveToWindow()
+            guard attached !== window else { return }
+            detach()
+            guard let window, let editor else { return }
+            attached = window
+            original = window.delegate
+            window.delegate = self
+            DraftAppDelegate.editors.add(editor)
+        }
+
+        func detach() {
+            if let editor { DraftAppDelegate.editors.remove(editor) }
+            if let attached, attached.delegate === self { attached.delegate = original }
+            attached = nil
+            original = nil
+        }
+
+        func windowShouldClose(_ sender: NSWindow) -> Bool {
+            guard editor?.canCloseWindow() != false else { return false }
+            return original?.windowShouldClose?(sender) ?? true
+        }
+
+        // SwiftUI 仍负责其余的窗口生命周期及布局事件。
+        override func responds(to selector: Selector!) -> Bool {
+            super.responds(to: selector) || original?.responds(to: selector) == true
+        }
+
+        override func forwardingTarget(for selector: Selector!) -> Any? {
+            if original?.responds(to: selector) == true { return original }
+            return super.forwardingTarget(for: selector)
+        }
+    }
+
+    func makeNSView(context: Context) -> Anchor {
+        let anchor = Anchor()
+        anchor.editor = backend
+        return anchor
+    }
+
+    func updateNSView(_ view: Anchor, context: Context) {}
+    static func dismantleNSView(_ view: Anchor, coordinator: ()) { view.detach() }
+}
+
 struct ContentView: View {
     @StateObject private var backend = Backend()
     @State private var page: Page? = Page(rawValue: ProcessInfo.processInfo.environment["ROOTSSH_PAGE"] ?? "") ?? .home
@@ -1338,6 +1459,7 @@ struct ContentView: View {
             .frame(maxWidth: .infinity, maxHeight: .infinity)
         }
         .frame(minWidth: 1080, minHeight: 700)
+        .background(DraftWindowGuard(backend: backend).frame(width: 0, height: 0))
         .onAppear {
             backend.refreshStatus()
             Task { await backend.refreshNics(); await backend.refreshDisks() }
@@ -1513,9 +1635,12 @@ struct ConfigView: View {
              || it.desc.contains(search) || it.module.contains(search))
         }
     }
-    private var selectedItem: CfgItem? { items.first { $0.key == selectedKey } }
 
     var body: some View {
+        let rows = filtered
+        let rowKeys = rows.map(\.key)
+        let selectedItem = rows.first { $0.key == selectedKey }
+        let changes = rows.filter(\.changed)
         VStack(alignment: .leading, spacing: 10) {
             Text("车机配置开关").font(.largeTitle).bold()
             Text("SSH 通道连通后自动读取车机全量配置表并生成可改开关。")
@@ -1542,8 +1667,8 @@ struct ConfigView: View {
                     .font(.caption).foregroundStyle(.secondary)
                 Spacer()
                 if let c = backend.cfg {
-                    Text("显示 \(filtered.count)/\(c.total)   |   可改 \(c.editable)   |   已改 \(c.changed)"
-                         + ((c.liveMissing ?? 0) > 0 ? "   |   本构建无 \(c.liveMissing ?? 0)" : ""))
+                    Text("显示 \(rows.count)/\(c.total)   |   可改 \(rows.filter(\.editable).count)   |   已改 \(changes.count)"
+                         + ((c.liveMissing ?? 0) > 0 ? "   |   全表缺少 \(c.liveMissing ?? 0)" : ""))
                         .font(.caption).bold()
                 }
                 if backend.cfgLoading { ProgressView().controlSize(.small) }
@@ -1552,19 +1677,23 @@ struct ConfigView: View {
             if let warning = backend.cfg?.backupWarning, !warning.isEmpty {
                 Text(warning).font(.caption).foregroundStyle(.orange)
             }
-            // 表格
-            Table(filtered, selection: $selectedKey) {
-                TableColumn("可改") { it in Text(it.editable ? "是" : "否").foregroundStyle(it.editable ? .primary : .secondary) }.width(44)
-                TableColumn("原始键名") { it in Text(it.key).font(.system(.caption, design: .monospaced)) }.width(min: 240, ideal: 300)
-                TableColumn("当前值") { it in
-                    Text(it.source == "live" ? valText(it.current) : "默认值")
-                        .foregroundStyle(it.isLiveMissing ? .secondary : valColor(it.current))
-                        .help(it.isLiveMissing ? "本构建 ldvs 无此键，当前显示的是 catalog 默认值" : "")
-                }.width(80)
-                TableColumn("中文说明") { it in Text(it.desc) }
-                TableColumn("模块") { it in Text(it.module).foregroundStyle(.secondary) }.width(90)
+            // 行集合变化时重建表格，避免 AppKit 在委托回调中增删行。
+            // 同一组键的值刷新不重建表格，保留滚动位置。
+            Group {
+                if rows.isEmpty {
+                    Text(backend.cfgLoading ? "正在读取配置…" : "没有符合当前筛选条件的配置")
+                        .foregroundStyle(.secondary)
+                        .frame(maxWidth: .infinity, maxHeight: .infinity)
+                } else {
+                    configTable(rows).id(rowKeys)
+                }
             }
             .frame(minHeight: 260)
+            .task(id: rowKeys) {
+                if !Task.isCancelled, let selectedKey, !rowKeys.contains(selectedKey) {
+                    self.selectedKey = nil
+                }
+            }
 
             // 选中项操作区
             GroupBox {
@@ -1595,15 +1724,15 @@ struct ConfigView: View {
                         HStack(spacing: 10) {
                             Button("还原此项初读值") { Task { await backend.restoreConfig([it]) } }
                                 .disabled(!it.changed || backend.restoringConfig || backend.writingConfig || backend.cfgLoading)
-                            Button("一键还原初读值") { Task { await restoreAll() } }
-                                .disabled((backend.cfg?.changed ?? 0) == 0 || backend.restoringConfig || backend.writingConfig || backend.cfgLoading)
+                            Button("还原当前列表（\(changes.count) 项）") { Task { await restoreVisible(changes) } }
+                                .disabled(changes.isEmpty || backend.restoringConfig || backend.writingConfig || backend.cfgLoading)
                             Button("导出当前表") { exportTable() }
                         }
-                        Text("确认车辆身份后按车保存初读值。还原仅处理与初读值不同的项目。")
+                        Text("仅可修改和还原已核对本车初读值的布尔开关。其他类型可查看和导出。")
                             .font(.caption).foregroundStyle(.secondary)
                     }.padding(6).frame(maxWidth: .infinity, alignment: .leading)
                 } else {
-                    Text("选中上方任意一项，即可改开关 / 还原 / 导出。")
+                    Text(rows.isEmpty ? "请调整或清除筛选条件。" : "选中上方任意一项，即可改开关 / 还原 / 导出。")
                         .foregroundStyle(.secondary).padding(10)
                 }
             }
@@ -1624,13 +1753,32 @@ struct ConfigView: View {
         .onDisappear { timer?.invalidate() }
     }
 
-    private func restoreAll() async {
-        guard let c = backend.cfg, !c.offline, let id = c.vehicle else { return }
-        let keys = c.items.filter(\.changed)
-        guard !keys.isEmpty, backend.confirmDedicated(title: "还原 \(keys.count) 项配置？",
-            text: "仅还原有初读值且与当前值不同的项目。任一项目核对失败将停止。", okTitle: "确认还原"),
-              backend.cfg?.vehicle == id else { return }
-        await backend.restoreConfig(keys)
+    private func configTable(_ rows: [CfgItem]) -> some View {
+        Table(rows, selection: $selectedKey) {
+            TableColumn("可改") { it in Text(it.editable ? "是" : "否").foregroundStyle(it.editable ? .primary : .secondary) }.width(44)
+            TableColumn("原始键名") { it in Text(it.key).font(.system(.caption, design: .monospaced)) }.width(min: 240, ideal: 300)
+            TableColumn("当前值") { it in
+                Text(it.source == "live" ? valText(it.current) : "默认值")
+                    .foregroundStyle(it.isLiveMissing ? .secondary : valColor(it.current))
+                    .help(it.isLiveMissing ? "本构建 ldvs 无此键，当前显示的是 catalog 默认值" : "")
+            }.width(80)
+            TableColumn("中文说明") { it in Text(it.desc) }
+            TableColumn("模块") { it in Text(it.module).foregroundStyle(.secondary) }.width(90)
+        }
+    }
+
+    private func restoreVisible(_ changes: [CfgItem]) async {
+        guard let c = backend.cfg, !c.offline, let id = c.vehicle, !changes.isEmpty else { return }
+        func stillVisible() -> Bool {
+            let current = filtered.filter(\.changed)
+            return backend.cfg?.vehicle == id && current.elementsEqual(changes) {
+                $0.key == $1.key && $0.snapshot != nil && $0.snapshot == $1.snapshot
+            }
+        }
+        guard stillVisible(), backend.confirmDedicated(title: "还原当前列表中的 \(changes.count) 项配置？",
+            text: "仅还原当前筛选结果中有变化的开关，其他项目保持不变。任一项目核对失败将停止。", okTitle: "确认还原"),
+              stillVisible() else { return }
+        await backend.restoreConfig(changes)
     }
 
     private func exportTable() {
@@ -1728,9 +1876,9 @@ struct CmdView: View {
 struct FilesView: View {
     @ObservedObject var backend: Backend
     @State private var pathField = "/home/tesla"
-    @State private var selID: String?
+    @State private var selID: Data?
 
-    private var selectedFile: FileEntry? { backend.files.first { $0.path == selID } }
+    private var selectedFile: FileEntry? { backend.files.first { $0.id == selID } }
 
     var body: some View {
         VStack(alignment: .leading, spacing: 10) {
@@ -1754,14 +1902,14 @@ struct FilesView: View {
                 Button("导出选中") {
                     if let f = selectedFile, !f.isDir { Task { await backend.exportFile(f.path) } }
                 }.disabled((selectedFile?.isDir ?? true))
-                Button("上传文件…") { upload() }.disabled(backend.readingFiles || backend.savingFile)
+                Button("上传文件…") { upload() }.disabled(!backend.directoryReady || backend.readingFiles || backend.savingFile)
             }
             Text(backend.fileMsg).font(.caption).foregroundStyle(.secondary).textSelection(.enabled)
             HSplitView {
                 List(backend.files, selection: $selID) { f in
                     Label(f.isDir ? f.name : f.name, systemImage: f.isDir ? "folder" : "doc.text")
                         .onTapGesture(count: 2) { open(f) }
-                        .tag(f.path)
+                        .tag(f.id)
                 }
                 .frame(minWidth: 260, idealWidth: 300)
                 VStack(spacing: 0) {
@@ -1770,12 +1918,12 @@ struct FilesView: View {
                         Spacer()
                         Button("保存") {
                             if let f = selectedFile, !f.isDir { Task { await backend.saveFile(f.path) } }
-                        }.disabled(backend.readingFiles || backend.savingFile || backend.openedPath == nil || selectedFile?.path != backend.openedPath)
+                        }.disabled(backend.readingFiles || backend.savingFile || backend.openedPath == nil || selectedFile?.id != backend.openedFileID)
                             .controlSize(.small)
                     }.padding(6)
                     Divider()
                     TextEditor(text: $backend.fileText)
-                        .disabled(backend.readingFiles || backend.openedPath == nil || backend.openedPath != selectedFile?.path || backend.savingFile)
+                        .disabled(backend.readingFiles || backend.openedPath == nil || backend.openedFileID != selectedFile?.id || backend.savingFile)
                         .font(.system(.body, design: .monospaced))
                 }
                 .frame(minWidth: 420)
@@ -1784,7 +1932,7 @@ struct FilesView: View {
         .padding(20)
         .onAppear {
             pathField = backend.filePath
-            selID = backend.openedPath
+            selID = backend.openedFileID
             if backend.files.isEmpty && !backend.readingFiles { browse(backend.filePath) }
         }
     }
@@ -1794,7 +1942,7 @@ struct FilesView: View {
             await backend.listFiles(path)
             guard !backend.readingFiles else { return }
             pathField = backend.filePath
-            selID = backend.openedPath
+            selID = backend.openedFileID
         }
     }
 
@@ -1808,14 +1956,15 @@ struct FilesView: View {
         else {
             Task {
                 await backend.readFile(f.path)
-                if !backend.readingFiles { selID = backend.openedPath }
+                if !backend.readingFiles { selID = backend.openedFileID }
             }
         }
     }
     private func upload() {
         let p = NSOpenPanel(); p.allowsMultipleSelection = false
         if p.runModal() == .OK, let u = p.url {
-            Task { await backend.uploadFile(localPath: u.path, remoteDir: backend.filePath) }
+            let destination = backend.filePath
+            Task { await backend.uploadFile(localPath: u.path, remoteDir: destination) }
         }
     }
 }
@@ -2532,6 +2681,7 @@ struct ModelManagerView: View {
 // MARK: - App
 @main
 struct RootSSHApp: App {
+    @NSApplicationDelegateAdaptor(DraftAppDelegate.self) private var draftDelegate
     init() {
         // 隐藏子命令：以 RootSSH.app 自身身份写盘（TCC 归属才会是本 App）。
         // 用法：RootSSH --write-tail /dev/rdiskN "IP1 IP2" [--allow-dedicated] [--overwrite-backup --overwrite-candidate TOKEN --overwrite-state STATE --overwrite-layout LAYOUT] [--expect-id ...]

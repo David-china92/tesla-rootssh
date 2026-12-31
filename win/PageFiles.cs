@@ -40,6 +40,7 @@ internal static class PageFiles
         int generation = 0;
         bool saving = false;
         bool reading = false;
+        bool directoryReady = false;
         string savedText = "";
         string newline = "\n";
         var root = new Panel { Dock = DockStyle.Fill, BackColor = Ui.Bg };
@@ -100,8 +101,9 @@ internal static class PageFiles
         {
             bool active = !reading && !saving && openedFile != null;
             editor.ReadOnly = !active;
-            save.Enabled = revert.Enabled = active;
-            upload.Enabled = !reading && !saving;
+            save.Enabled = active && editor.Text != savedText;
+            revert.Enabled = active;
+            upload.Enabled = directoryReady && !reading && !saving;
         }
 
         void ClearEditor()
@@ -112,6 +114,7 @@ internal static class PageFiles
             UpdateEditor();
         }
         ClearEditor();
+        editor.TextChanged += (_, _) => save.Enabled = !reading && !saving && openedFile != null && editor.Text != savedText;
 
         int BeginRead()
         {
@@ -180,9 +183,22 @@ internal static class PageFiles
                 list.Items.Clear();
                 list.Items.AddRange(entries.ToArray());
                 curPath = p;
+                directoryReady = true;
                 SetStatus($"{list.Items.Count} 项" + (skipped > 0 ? $"，忽略 {skipped} 行目录元数据或无法确认的条目" : ""));
             }
             finally { EndRead(request); }
+        }
+
+        async Task<(string text, string newline)?> ReadEditorText(string full)
+        {
+            var (rc, o) = await Backend.SshRunAsync($"cat {Shq(full)}", 30000, fileContent: true);
+            if (rc != 0 || o.Contains('\0') || o.Contains('\uFFFD') || o.Length > 2_000_000)
+                return null;
+            var text = o.Replace("\r\n", "\n");
+            var fileNewline = o.Contains("\r\n") ? "\r\n" : "\n";
+            if (text.Contains('\r') || text.Replace("\n", fileNewline) != o)
+                return null;
+            return (text, fileNewline);
         }
 
         async void OpenFile(string name)
@@ -193,21 +209,18 @@ internal static class PageFiles
             try
             {
                 SetStatus("载入中…");
-                var (rc, o) = await Backend.SshRunAsync($"cat {Shq(full)}", 30000, fileContent: true);
+                var content = await ReadEditorText(full);
                 if (request != generation || root.IsDisposed) return;
-                if (rc != 0 || o.Contains('\0') || o.Contains('\uFFFD') || o.Length > 2_000_000)
-                { SetStatus("读取失败或无法无损编辑，请用导出"); return; }
-                var text = o.Replace("\r\n", "\n");
-                var fileNewline = o.Contains("\r\n") ? "\r\n" : "\n";
-                if (text.Contains('\r') || text.Replace("\n", fileNewline) != o)
-                { SetStatus("文件含混合换行，已禁止保存"); return; }
+                if (content == null) { SetStatus("读取失败或无法无损编辑，已保留原有内容"); return; }
+                var (text, fileNewline) = content.Value;
                 if (!ConfirmDiscard()) { SetStatus("已保留当前文件和修改"); return; }
                 newline = fileNewline;
                 editor.Text = text.Replace("\n", "\r\n");
                 savedText = editor.Text;
                 openedFile = full;
                 opened.Text = "已打开：" + full;
-                SetStatus($"{Encoding.UTF8.GetByteCount(o)} 字节");
+                var bytes = Encoding.UTF8.GetByteCount(text.Replace("\n", fileNewline));
+                SetStatus($"{bytes} 字节");
             }
             finally { EndRead(request); }
         }
@@ -239,6 +252,7 @@ internal static class PageFiles
         save.Click += async (s, e) =>
         {
             if (saving || reading || openedFile == null) { SetStatus("先双击打开一个文件"); return; }
+            if (editor.Text == savedText) { SetStatus("内容没有变化，保留原备份"); return; }
             if (!ServiceMgr.PortUp(2200)) { SetStatus("隧道未连通"); return; }
             saving = true;
             UpdateEditor();
@@ -246,6 +260,14 @@ internal static class PageFiles
             var tmp = Path.Combine(Path.GetTempPath(), "trs_edit_" + Guid.NewGuid().ToString("N") + ".txt");
             try
             {
+                var current = await ReadEditorText(openedFile);
+                if (root.IsDisposed) return;
+                if (current == null || current.Value.newline != newline ||
+                    current.Value.text.Replace("\n", "\r\n") != savedText)
+                {
+                    SetStatus("原文件有变化或无法核对，已停止保存并保留草稿。");
+                    return;
+                }
                 File.WriteAllText(tmp, editor.Text.Replace("\r\n", "\n").Replace("\n", newline), new UTF8Encoding(false));
                 var (rc, o) = Backend.Scp(tmp, $"root@127.0.0.1:{openedFile}.trs_new", true);
                 if (rc != 0) { SetStatus("上传失败：" + o.Trim()); return; }
@@ -308,11 +330,35 @@ internal static class PageFiles
         {
             using var dlg = new OpenFileDialog { Multiselect = false };
             if (dlg.ShowDialog() != DialogResult.OK) return;
+            if (!directoryReady || saving || reading) { SetStatus("请先确认目标目录"); return; }
             var name = Path.GetFileName(dlg.FileName);
+            var destination = curPath.TrimEnd('/') + "/" + name;
+            if (destination == openedFile)
+            { SetStatus("当前文件仍在编辑器中，已取消同名上传。请先核对修改并离开该目录。"); return; }
+            if (list.Items.Cast<ListViewItem>().Any(row => row.Text == name && row.SubItems[1].Text == "目录"))
+            { SetStatus("目标目录已有同名文件夹"); return; }
+            if (MessageBox.Show(root, $"目标为 {destination}。\n如果已存在同名文件，上传会直接覆盖它，且不会生成 .bak。继续上传？",
+                "确认上传", MessageBoxButtons.OKCancel, MessageBoxIcon.Warning,
+                MessageBoxDefaultButton.Button2) != DialogResult.OK) return;
             var (rc, o) = Backend.Scp(dlg.FileName, $"root@127.0.0.1:{curPath.TrimEnd('/')}/{name}", true);
             SetStatus(rc == 0 ? "已上传 " + name : "上传失败：" + o.Trim());
             if (rc == 0) LoadDir();
         };
+
+        Form? owner = null;
+        void Closing(object? sender, FormClosingEventArgs e)
+        {
+            if (e.Cancel) return;
+            if (saving) { e.Cancel = true; SetStatus("保存尚未完成，请稍后关闭"); return; }
+            e.Cancel = !ConfirmDiscard();
+        }
+        root.HandleCreated += (_, _) =>
+        {
+            if (owner != null) owner.FormClosing -= Closing;
+            owner = root.FindForm();
+            if (owner != null) owner.FormClosing += Closing;
+        };
+        root.Disposed += (_, _) => { if (owner != null) owner.FormClosing -= Closing; };
 
         // 首次进入自动读一次
         LoadDir();

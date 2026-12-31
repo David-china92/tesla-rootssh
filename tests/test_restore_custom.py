@@ -30,9 +30,9 @@ class TestCustomDetection(unittest.TestCase):
             d = restore._detect_custom()
         self.assertEqual(d, {"tailscale": True, "allplay": False, "model": True})
 
-    def test_detect_custom_tunnel_failure_returns_empty(self):
+    def test_detect_custom_tunnel_failure_is_unknown(self):
         with mock.patch.object(restore.mcu_mod, "ssh_ok", return_value=(False, "", "down")):
-            self.assertEqual(restore._detect_custom(), {})
+            self.assertIsNone(restore._detect_custom())
 
 
 class TestRestoreCustomPlan(unittest.TestCase):

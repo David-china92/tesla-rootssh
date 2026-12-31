@@ -27,6 +27,15 @@ def _ssh_ok(cmd, timeout=40):
     return mcu_mod.ssh_ok(cmd, timeout)
 
 
+def _unique_object(pairs):
+    obj = {}
+    for key, value in pairs:
+        if key in obj:
+            raise ValueError("JSON 中存在重复字段")
+        obj[key] = value
+    return obj
+
+
 def _get_strict():
     """区分「文件不存在」（返回 {}）与「SSH 失败/JSON 损坏」（返回 None），避免瞬时断连清空整份状态。"""
     ok, o, _ = _ssh_ok(
@@ -40,14 +49,21 @@ def _get_strict():
     if not s:
         return None
     try:
-        d = json.loads(s)
+        d = json.loads(s, object_pairs_hook=_unique_object)
         if not isinstance(d, dict):
             return None
         groups = d.get("groups", [])
-        if not isinstance(groups, list) or not all(isinstance(g, str) for g in groups):
+        if (not isinstance(groups, list)
+                or not all(isinstance(g, str) and g and g == g.strip() for g in groups)
+                or len(set(groups)) != len(groups)):
             return None
-        if d.get("sr", 0) not in (0, 2, 3):
+        side = d.get("sr", 0)
+        if type(side) is not int or side not in (0, 2, 3):
             return None
+        for name in ("mcu", "webcam_full", "live", "noflash", "noelon", "eap"):
+            flag = d.get(name, 0)
+            if type(flag) not in (int, bool) or flag not in (0, 1):
+                return None
         return d
     except Exception:
         return None

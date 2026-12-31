@@ -153,19 +153,24 @@ internal static class PageAI
             var okN = 0; var failN = 0; var lines = new List<string>();
             try
             {
-                foreach (var item in picked)
+                bool ran = await PageConfig.RunBatchAsync(async () =>
                 {
-                    if (root.IsDisposed) return;
-                    var key = item.key;
-                    hint.Text = $"正在核对 {key}…";
-                    var (rc, o) = await Task.Run(() => Backend.RunPython("car_config.py",
-                        $"--write \"{key}\" \"{v}\" --expect-vehicle {item.vehicle} --expect-snapshot {item.snapshot}"));
-                    if (root.IsDisposed) return;
-                    var good = rc == 0 && PageConfig.Success(o);
-                    if (good) okN++; else failN++;
-                    lines.Add($"{key} = {v} → {(good ? "已核对" : "失败，停止后续操作")}");
-                    if (!good) break;
-                }
+                    foreach (var item in picked)
+                    {
+                        if (root.IsDisposed) return;
+                        var key = item.key;
+                        hint.Text = $"正在核对 {key}…";
+                        var (rc, o) = await Task.Run(() => Backend.RunPython("car_config.py",
+                            $"--write \"{key}\" \"{v}\" --expect-vehicle {item.vehicle} --expect-snapshot {item.snapshot}"));
+                        if (root.IsDisposed) return;
+                        var good = rc == 0 && PageConfig.Success(o);
+                        if (good) okN++; else failN++;
+                        lines.Add($"{key} = {v} → {(good ? "已核对" : "失败，停止后续操作")}");
+                        if (!good) break;
+                    }
+                });
+                if (root.IsDisposed) return;
+                if (!ran) { hint.Text = "配置页正在处理其他操作，请重新核对后再试"; return; }
                 hint.Text = $"已核对 {okN}，失败 {failN}，未执行 {picked.Count - okN - failN}";
                 using var f = new Form
                 {

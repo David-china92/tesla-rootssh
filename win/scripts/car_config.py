@@ -140,8 +140,10 @@ def parse_ldvs(text):
         k, v = k.strip(), v.strip()
         if not sep or not k or any(ch.isspace() for ch in k):
             continue
-        # 保留列表中原有的逗号，只对一对完整的 CSV 引号做解码。
-        if sep == "," and v.startswith('"') and v.endswith('"'):
+        # 带引号的值必须构成单个完整字段，未加引号的列表允许含逗号。
+        if v.startswith('"') or v.endswith('"'):
+            if len(v) < 2 or not (v.startswith('"') and v.endswith('"')):
+                return {}
             try:
                 fields = next(csv.reader([v], strict=True))
             except csv.Error:
@@ -200,9 +202,18 @@ def changes_csv():
     return os.path.join(BACKUP, "config_changes.csv")
 
 
+def _unique_object(pairs):
+    obj = {}
+    for key, value in pairs:
+        if key in obj:
+            raise ValueError("JSON 中存在重复字段")
+        obj[key] = value
+    return obj
+
+
 def _read_record(path, vehicle):
     with open(path, encoding="utf-8") as f:
-        obj = json.load(f)
+        obj = json.load(f, object_pairs_hook=_unique_object)
     if not isinstance(obj, dict) or obj.get("vehicle") != vehicle:
         raise ValueError("备份归属不匹配")
     vals = obj.get("vals")
@@ -303,6 +314,14 @@ _BOOL_TRUE = frozenset(("true", "1", "on", "yes", "开"))
 _BOOL_FALSE = frozenset(("false", "0", "off", "no", "关"))
 
 
+def _is_switch(item):
+    return item["default"].strip().lower() in ("true", "false")
+
+
+def _is_bool(value):
+    return isinstance(value, str) and value.strip().lower() in (_BOOL_TRUE | _BOOL_FALSE)
+
+
 def _bool_same(a, b):
     sa = str(a).strip().lower()
     sb = str(b).strip().lower()
@@ -379,7 +398,8 @@ def dump():
     warning = ""
     if vehicle:
         # 仅保存配置目录中的键。备份文件及界面不包含 VIN 明文。
-        snapshot = {it["key"]: live[it["key"]] for it in items if it["key"] in live}
+        snapshot = {it["key"]: live[it["key"]] for it in items if it["key"] in live
+                    and (not _is_switch(it) or _is_bool(live[it["key"]]))}
         try:
             save_initial(snapshot, vehicle)
             initial = load_initial(vehicle)
@@ -393,6 +413,7 @@ def dump():
     editable = 0
     changed = 0
     live_missing = 0
+    invalid = 0
     for it in items:
         k = it["key"]
         missing = False
@@ -410,19 +431,21 @@ def dump():
             else:
                 src = "offline"
         ini = initial.get(k, None)
-        is_changed = (src == "live" and ini not in (None, "") and cur != "" and not _bool_same(cur, ini)
-                      and str(cur).strip() != str(ini).strip())
-        if is_changed:
-            changed += 1
-        backed_up = bool(vehicle and src == "live" and cur and ini)
-        can_edit = (backed_up and cur.strip().lower() in (_BOOL_TRUE | _BOOL_FALSE)
-                    and ini.strip().lower() in (_BOOL_TRUE | _BOOL_FALSE))
+        # 修改、单项还原、批量还原共用同一类型检查。旧备份保留，异常值仅供核对。
+        switch = _is_switch(it)
+        can_edit = bool(vehicle and src == "live" and switch and _is_bool(cur) and _is_bool(ini))
+        if switch and src == "live" and (not _is_bool(cur) or (ini is not None and not _is_bool(ini))):
+            invalid += 1
+        is_changed = can_edit and not _bool_same(cur, ini)
+        changed += int(is_changed)
         editable += int(can_edit)
         out.append(dict(key=k, kind=it["kind"], module=it["module"], desc=it["desc"],
                         default=it["default"], current=cur, initial=ini,
                         changed=is_changed, editable=can_edit,
-                        snapshot=_snapshot(vehicle, k, cur, ini) if backed_up else None,
+                        snapshot=_snapshot(vehicle, k, cur, ini) if can_edit else None,
                         live_missing=missing, source=src))
+    if invalid:
+        warning = "；".join(filter(None, (warning, "%d 项开关值异常，已禁止修改和还原" % invalid)))
     return dict(tunnel=up, offline=(live is None), error=err,
                 tunnel_error=_tunnel_probe.get("error", ""),
                 vehicle=vehicle, backup_warning=warning,
@@ -440,7 +463,8 @@ def checked_change(key, expected, snapshot, value):
     live, err = read_live()
     if not live or vehicle_id(live) != expected:
         return dict(ok=False, msg=err or "车辆身份变化或无法确认，已取消操作")
-    if key not in live or not live[key] or not any(it["key"] == key for it in load_catalog()):
+    item = next((it for it in load_catalog() if it["key"] == key), None)
+    if not item or not live.get(key):
         return dict(ok=False, msg="当前车辆缺少该配置或当前值为空")
     try:
         initial = load_initial(expected)
@@ -448,14 +472,14 @@ def checked_change(key, expected, snapshot, value):
         return dict(ok=False, msg="初读值备份无效，已取消操作")
     if not initial.get(key):
         return dict(ok=False, msg="无初读值")
+    if not (_is_switch(item) and _is_bool(live[key]) and _is_bool(initial[key])):
+        return dict(ok=False, msg="配置类型或初读值无法确认，已停止修改和还原")
     if value is None and _bool_same(live[key], initial[key]):
         return dict(ok=True, skipped=True, msg="当前值已与初读值相同")
     if snapshot != _snapshot(expected, key, live[key], initial[key]):
         return dict(ok=False, msg="当前值或初读值与预览不一致，请重新读取")
     if value is not None:
-        if (value not in ("true", "false") or
-                any(v.strip().lower() not in (_BOOL_TRUE | _BOOL_FALSE)
-                    for v in (live[key], initial[key]))):
+        if value not in ("true", "false"):
             return dict(ok=False, msg="仅允许修改已备份的布尔值")
         if _bool_same(live[key], value):
             return dict(ok=True, skipped=True, msg="当前值已符合要求")

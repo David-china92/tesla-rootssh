@@ -18,6 +18,15 @@ internal static class PageConfig
     private static bool busy;
     private static string vehicle = "";
     private static string backupWarning = "";
+    private static Func<Func<Task>, Task>? runBatch;
+
+    internal static async Task<bool> RunBatchAsync(Func<Task> change)
+    {
+        var run = runBatch;
+        if (busy || run == null) return false;
+        await run(change);
+        return true;
+    }
 
     internal static (string vehicle, string snapshot, string current)? Preview(string key)
     {
@@ -71,12 +80,12 @@ internal static class PageConfig
         var bTrue = Ui.Primary("✓ 已打开 (true)", 120); bTrue.Location = new Point(20, y); Add(bTrue);
         var bFalse = Ui.Btn("关闭 (false)", 120); bFalse.Location = new Point(150, y); Add(bFalse);
         var bRestore = Ui.Btn("还原此项初读值", 130); bRestore.Location = new Point(280, y); Add(bRestore);
-        var bRestoreAll = Ui.Btn("一键还原初读值", 130); bRestoreAll.Location = new Point(420, y); Add(bRestoreAll);
-        var bExport = Ui.Btn("导出当前表", 110); bExport.Location = new Point(560, y); Add(bExport);
+        var bRestoreAll = Ui.Btn("还原当前列表", 160); bRestoreAll.Location = new Point(420, y); Add(bRestoreAll);
+        var bExport = Ui.Btn("导出当前表", 110); bExport.Location = new Point(590, y); Add(bExport);
         y += 40;
-        var note = Ui.Sub1("确认车辆身份后按车保存初读值。还原仅处理与初读值不同的项目。"); note.Location = new Point(20, y); Add(note);
+        var note = Ui.Sub1("仅可修改和还原已核对本车初读值的布尔开关。其他类型可查看和导出。"); note.Location = new Point(20, y); Add(note);
 
-        async Task RunExclusive(Func<Task> action)
+        async Task RunExclusive(Func<Task> action, bool propagate = false)
         {
             if (busy || root.IsDisposed) return;
             busy = true;
@@ -88,6 +97,7 @@ internal static class PageConfig
                 offlineMode = true;
                 vehicle = "";
                 if (!root.IsDisposed) { Refresh(); status.Text = "操作未完成：" + ex.Message; }
+                if (propagate) throw;
             }
             finally
             {
@@ -115,11 +125,19 @@ internal static class PageConfig
             Refresh();
         }
 
+        Row? SelectedRow() => grid.SelectedRows.Count == 1 ? grid.SelectedRows[0].Tag as Row : null;
+        List<Row> VisibleChanges() => grid.Rows.Cast<DataGridViewRow>()
+            .Select(r => r.Tag).OfType<Row>().Where(r => r.changed).ToList();
+
         void UpdateButtons()
         {
-            var selected = grid.SelectedRows.Count > 0 ? grid.SelectedRows[0].Tag as Row : null;
+            var selected = SelectedRow();
             bTrue.Enabled = bFalse.Enabled = !offlineMode && selected?.editable == true;
             bRestore.Enabled = !offlineMode && vehicle != "" && selected?.changed == true;
+            detail.Text = selected == null
+                ? (grid.Rows.Count == 0 ? "没有符合当前筛选条件的配置" : "选中上方任意一项，即可改开关或还原。")
+                : $"{selected.key}   [{selected.module}]   {selected.desc}"
+                  + (selected.liveMissing ? "（本构建无此键，显示默认值，已禁止修改）" : "");
         }
 
         void Refresh()
@@ -130,6 +148,8 @@ internal static class PageConfig
                 (kind.SelectedIndex <= 0 || r.kind == (string)kind.SelectedItem!) &&
                 (mod.SelectedIndex <= 0 || r.module == (string)mod.SelectedItem!) &&
                 (q == "" || r.key.ToLower().Contains(q) || r.desc.Contains(q) || r.module.Contains(q)));
+            string? selectedKey = SelectedRow()?.key;
+            int selectedIndex = -1;
             grid.Rows.Clear();
             foreach (var r in rows)
             {
@@ -138,11 +158,17 @@ internal static class PageConfig
                     r.liveMissing ? r.desc + "（本构建无此键，显示默认值）" : r.desc,
                     r.module);
                 grid.Rows[idx].Tag = r;
+                if (selectedKey == r.key) selectedIndex = idx;
             }
+            grid.ClearSelection();
+            grid.CurrentCell = selectedIndex < 0 ? null : grid.Rows[selectedIndex].Cells[1];
+            if (selectedIndex >= 0) grid.Rows[selectedIndex].Selected = true;
+            int changed = VisibleChanges().Count;
             status.Text = offlineMode ? "读取失败或离线，当前显示内置默认值" :
-                $"已读取当前值，{catalog.Count(r => r.changed)} 项有变化。{backupWarning}";
+                $"当前列表有 {changed} 项变化。{backupWarning}";
             UpdateButtons();
-            bRestoreAll.Enabled = !offlineMode && vehicle != "" && catalog.Any(r => r.changed);
+            bRestoreAll.Text = $"还原当前列表（{changed} 项）";
+            bRestoreAll.Enabled = !offlineMode && vehicle != "" && changed > 0;
             countLbl.Text = $"显示 {grid.Rows.Count}/{catalog.Count}" + (missingCount > 0 ? $"  本构建无 {missingCount}" : "");
         }
         search.TextChanged += (s, e) => Refresh();
@@ -150,21 +176,11 @@ internal static class PageConfig
         mod.SelectedIndexChanged += (s, e) => Refresh();
         onlyEdit.CheckedChanged += (s, e) => Refresh();
         reload.Click += async (s, e) => await RunExclusive(ReadAndRefresh);
-        grid.SelectionChanged += (s, e) =>
-        {
-            UpdateButtons();
-            if (grid.SelectedRows.Count > 0)
-            {
-                var r = grid.SelectedRows[0];
-                detail.Text = $"{r.Cells[1].Value}   [{r.Cells[4].Value}]   {r.Cells[3].Value}";
-                if (r.Tag is Row row && row.liveMissing)
-                    detail.Text += "\r\n⚠️ 本构建的 ldvs 没有此键：当前显示的是 catalog 默认值，并非车机实测值，已禁止修改。";
-            }
-        };
+        grid.SelectionChanged += (s, e) => UpdateButtons();
         async Task WriteSel(string value)
         {
             if (grid.SelectedRows.Count == 0) { Msg("先选中一行"); return; }
-            if (offlineMode || grid.SelectedRows[0].Tag is not Row { editable: true } item || item.snapshot == "") return;
+            if (offlineMode || SelectedRow() is not Row { editable: true } item || item.snapshot == "") return;
             var key = item.key;
             var (rc, o) = await Task.Run(() => Backend.RunPython("car_config.py", $"--write \"{key}\" \"{value}\" --expect-vehicle {vehicle} --expect-snapshot {item.snapshot}"));
             if (root.IsDisposed) return;
@@ -178,7 +194,7 @@ internal static class PageConfig
         async Task Restore(List<Row> keys)
         {
             if (offlineMode || vehicle == "" || keys.Count == 0) { Msg("没有可确认的初读值差异"); return; }
-            if (MessageBox.Show($"确认还原 {keys.Count} 个已改动项？任一项核对失败将停止。", "确认",
+            if (MessageBox.Show($"确认还原当前列表中的 {keys.Count} 个已改动项？筛选外的项目保持不变。任一项核对失败将停止。", "确认",
                 MessageBoxButtons.OKCancel, MessageBoxIcon.Warning, MessageBoxDefaultButton.Button2) != DialogResult.OK) return;
             int completed = 0;
             string failure = "";
@@ -201,11 +217,19 @@ internal static class PageConfig
         }
         bRestore.Click += async (s, e) =>
         {
-            if (grid.SelectedRows.Count > 0 && grid.SelectedRows[0].Tag is Row { changed: true } row)
+            if (SelectedRow() is Row { changed: true } row)
                 await RunExclusive(() => Restore(new List<Row> { row }));
         };
-        bRestoreAll.Click += async (s, e) => await RunExclusive(() => Restore(catalog.Where(r => r.changed).ToList()));
+        bRestoreAll.Click += async (s, e) => await RunExclusive(() => Restore(VisibleChanges()));
         bExport.Click += (s, e) => Export(grid);
+        // 批量页与本页共用操作锁。部分完成、取消或失败也必须重新读取。
+        Task Batch(Func<Task> change) => RunExclusive(async () =>
+        {
+            try { await change(); }
+            finally { await ReadAndRefresh(); }
+        }, propagate: true);
+        runBatch = Batch;
+        root.Disposed += (_, _) => { if (runBatch == Batch) runBatch = null; };
         root.HandleCreated += async (s, e) => await RunExclusive(ReadAndRefresh);
         return root;
     }
