@@ -9,6 +9,9 @@ namespace TeslaRootSSH;
 
 internal static class PageModelManager
 {
+    /// <summary>供其它页（如「一键恢复」）触发本页刷新状态。</summary>
+    public static Func<Task>? RefreshHook;
+
     public static Control Build()
     {
         var root = new Panel { Dock = DockStyle.Fill, BackColor = Ui.Bg, AutoScroll = true };
@@ -159,7 +162,8 @@ internal static class PageModelManager
         {
             SetBusy(true);
             Show(output, busyText);
-            var (rc, o) = await Task.Run(() => Backend.RunPython("model_manager.py", args));
+            int timeoutMs = args.Contains("--install") ? 300000 : 120000;
+            var (rc, o) = await Task.Run(() => Backend.RunPython("model_manager.py", args, timeoutMs));
             _ = rc;
             string result = Friendly(o);
             await Refresh();
@@ -206,6 +210,7 @@ internal static class PageModelManager
             await Refresh();
             SetBusy(false);
         }
+        RefreshHook = Refresh;
         _ = InitialRefresh();
         return root;
     }

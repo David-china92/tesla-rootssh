@@ -221,31 +221,43 @@ public static class UsbDisk
     }
 
     [DllImport("kernel32.dll", SetLastError = true, CharSet = CharSet.Unicode)]
-    private static extern IntPtr CreateFileW(string name, uint access, uint share, IntPtr sec, uint disp, uint flags, IntPtr tmpl);
+    internal static extern IntPtr CreateFileW(string name, uint access, uint share, IntPtr sec, uint disp, uint flags, IntPtr tmpl);
     [DllImport("kernel32.dll", SetLastError = true)]
-    private static extern bool ReadFile(IntPtr h, byte[] buf, uint n, out uint read, IntPtr ov);
+    internal static extern bool ReadFile(IntPtr h, byte[] buf, uint n, out uint read, IntPtr ov);
     [DllImport("kernel32.dll", SetLastError = true)]
-    private static extern bool WriteFile(IntPtr h, byte[] buf, uint n, out uint written, IntPtr ov);
+    internal static extern bool WriteFile(IntPtr h, byte[] buf, uint n, out uint written, IntPtr ov);
     [DllImport("kernel32.dll", SetLastError = true)]
-    private static extern bool SetFilePointerEx(IntPtr h, long dist, out long newptr, uint method);
+    internal static extern bool SetFilePointerEx(IntPtr h, long dist, out long newptr, uint method);
     [DllImport("kernel32.dll", SetLastError = true)]
     private static extern bool DeviceIoControl(IntPtr h, uint code, IntPtr inb, uint inl, out long outb, uint outl, out uint ret, IntPtr ov);
     [DllImport("kernel32.dll", SetLastError = true, EntryPoint = "DeviceIoControl")]
     private static extern bool DeviceIoControlRaw(IntPtr h, uint code, IntPtr inb, uint inl, IntPtr outb, uint outl, out uint ret, IntPtr ov);
     [DllImport("kernel32.dll", SetLastError = true)]
-    private static extern bool FlushFileBuffers(IntPtr h);
+    internal static extern bool FlushFileBuffers(IntPtr h);
     [DllImport("kernel32.dll", SetLastError = true)]
-    private static extern bool CloseHandle(IntPtr h);
+    internal static extern bool CloseHandle(IntPtr h);
+    [DllImport("kernel32.dll", SetLastError = true, CharSet = CharSet.Unicode)]
+    private static extern IntPtr FindFirstVolumeW(StringBuilder name, uint len);
+    [DllImport("kernel32.dll", SetLastError = true, CharSet = CharSet.Unicode)]
+    private static extern bool FindNextVolumeW(IntPtr h, StringBuilder name, uint len);
+    [DllImport("kernel32.dll", SetLastError = true)]
+    private static extern bool FindVolumeClose(IntPtr h);
+    [DllImport("kernel32.dll", SetLastError = true, EntryPoint = "DeviceIoControl")]
+    private static extern bool DeviceIoControlBytes(IntPtr h, uint code, IntPtr inb, uint inl, byte[] outb, uint outl, out uint ret, IntPtr ov);
 
-    private const uint GENERIC_READ = 0x80000000, GENERIC_WRITE = 0x40000000;
-    private const uint FILE_SHARE_READ = 1, FILE_SHARE_WRITE = 2;
-    private const uint OPEN_EXISTING = 3;
-    private const uint FILE_FLAG_WRITE_THROUGH = 0x80000000;
+    internal const uint GENERIC_READ = 0x80000000, GENERIC_WRITE = 0x40000000;
+    internal const uint FILE_SHARE_READ = 1, FILE_SHARE_WRITE = 2;
+    internal const uint OPEN_EXISTING = 3;
+    internal const uint FILE_FLAG_WRITE_THROUGH = 0x80000000;
     private const uint IOCTL_DISK_GET_LENGTH_INFO = 0x0007405C;
     private const uint IOCTL_DISK_GET_DRIVE_GEOMETRY_EX = 0x000700A0;
     private const uint FILE_BEGIN = 0;
+    private const uint FSCTL_LOCK_VOLUME = 0x00090018;
+    private const uint FSCTL_UNLOCK_VOLUME = 0x0009001C;
+    private const uint FSCTL_DISMOUNT_VOLUME = 0x00090020;
+    private const uint IOCTL_VOLUME_GET_VOLUME_DISK_EXTENTS = 0x00560000;
 
-    private static string Dev(int index) => @"\\.\PhysicalDrive" + index;
+    internal static string Dev(int index) => @"\\.\PhysicalDrive" + index;
     private static IntPtr CreateDiskRw(int index, out bool exclusive, out int err)
     {
         exclusive = true; err = 0;
@@ -263,13 +275,15 @@ public static class UsbDisk
         return h;
     }
 
-
-    private static long DiskLength(IntPtr h)
+    internal static long DiskLength(IntPtr h)
     {
         if (DeviceIoControl(h, IOCTL_DISK_GET_LENGTH_INFO, IntPtr.Zero, 0, out long len, 8, out _, IntPtr.Zero))
             return len;
         return 0;
     }
+
+    // 供 LvmDisk 复用：查询真实逻辑扇区大小，失败回落 512
+    internal static long QueryBytesPerSector(IntPtr h) => TryQueryBytesPerSector(h, out long bps) ? bps : 512;
 
     // 不再静默回落 512：查询失败/非法值返回 false，调用方必须报错并拒绝修改
     private static bool TryQueryBytesPerSector(IntPtr h, out long bps)
@@ -290,9 +304,9 @@ public static class UsbDisk
 
     private static long PayloadOffset(long len) => (len / 512 - 2) * 512;
 
-    private static string Win32Text(int e) => e switch
+    internal static string Win32Text(int e) => e switch
     {
-        5 => "拒绝访问（需以管理员身份运行）",
+        5 => "拒绝访问（写盘需管理员权限；若已是管理员，多为目标扇区在已挂载卷内、卷没卸载被拒）",
         19 => "U 盘写保护（物理锁开关打开，或卷被挂成只读）",
         21 => "设备未就绪（U 盘被拔出或未被识别）",
         23 => "数据校验错误（U 盘有坏块）",
@@ -328,7 +342,7 @@ public static class UsbDisk
         public string ArchivedBackup = "";
     }
 
-    private static bool ReadAt(IntPtr h, long off, long bs, byte[] buf, out int err)
+    internal static bool ReadAt(IntPtr h, long off, long bs, byte[] buf, out int err)
     {
         if (!SetFilePointerEx(h, off, out _, FILE_BEGIN)) { err = Marshal.GetLastWin32Error(); return false; }
         if (!ReadFile(h, buf, (uint)bs, out uint rd, IntPtr.Zero) || rd != bs)
@@ -340,7 +354,7 @@ public static class UsbDisk
         err = 0; return true;
     }
 
-    private static bool WriteAt(IntPtr h, long off, long bs, byte[] buf, out int err)
+    internal static bool WriteAt(IntPtr h, long off, long bs, byte[] buf, out int err)
     {
         if (!SetFilePointerEx(h, off, out _, FILE_BEGIN)) { err = Marshal.GetLastWin32Error(); return false; }
         if (!WriteFile(h, buf, (uint)bs, out uint wr, IntPtr.Zero) || wr != bs)
@@ -353,6 +367,93 @@ public static class UsbDisk
         err = 0; return true;
     }
 
+    // ── 卷锁定 / 卸载（供 LvmDisk 复用） ──
+    internal sealed class VolLock
+    {
+        public readonly List<IntPtr> Handles = new();
+        public readonly List<string> Names = new();
+        public string Err = "";
+        public int CountOnDisk = 0;
+        public bool Failed => Err.Length > 0 || Handles.Count < CountOnDisk;
+    }
+
+    private static bool VolumeOnDisk(IntPtr vol, int diskIndex)
+    {
+        var buf = new byte[8 + 24 * 64];
+        if (!DeviceIoControlBytes(vol, IOCTL_VOLUME_GET_VOLUME_DISK_EXTENTS, IntPtr.Zero, 0,
+                                  buf, (uint)buf.Length, out _, IntPtr.Zero))
+            return false;
+        int n = BitConverter.ToInt32(buf, 0);
+        if (n < 0 || n > 64) return false;
+        for (int i = 0; i < n; i++)
+        {
+            if (BitConverter.ToInt32(buf, 8 + i * 24) == diskIndex) return true;
+        }
+        return false;
+    }
+
+    internal static VolLock LockVolumesOnDisk(int diskIndex)
+    {
+        var res = new VolLock();
+        var sb = new StringBuilder(260);
+        IntPtr find = FindFirstVolumeW(sb, (uint)sb.Capacity);
+        if (find == new IntPtr(-1)) { res.Err = "枚举卷失败：" + Win32Text(Marshal.GetLastWin32Error()); return res; }
+        try
+        {
+            do
+            {
+                string vpath = sb.ToString().TrimEnd('\\');
+                var hv = CreateFileW(vpath, GENERIC_READ | GENERIC_WRITE,
+                                     FILE_SHARE_READ | FILE_SHARE_WRITE, IntPtr.Zero, OPEN_EXISTING, 0, IntPtr.Zero);
+                if (hv == new IntPtr(-1)) continue;
+                if (!VolumeOnDisk(hv, diskIndex)) { CloseHandle(hv); continue; }
+                res.CountOnDisk++;
+
+                bool locked = false;
+                for (int t = 0; t < 15; t++)
+                {
+                    if (DeviceIoControlRaw(hv, FSCTL_LOCK_VOLUME, IntPtr.Zero, 0, IntPtr.Zero, 0, out _, IntPtr.Zero))
+                    { locked = true; break; }
+                    System.Threading.Thread.Sleep(200);
+                }
+                if (!locked)
+                {
+                    res.Err = "卷 " + vpath + " 无法锁定（" + Win32Text(Marshal.GetLastWin32Error()) + "）";
+                    CloseHandle(hv); continue;
+                }
+                FlushFileBuffers(hv);
+                if (!DeviceIoControlRaw(hv, FSCTL_DISMOUNT_VOLUME, IntPtr.Zero, 0, IntPtr.Zero, 0, out _, IntPtr.Zero))
+                {
+                    res.Err = "卷 " + vpath + " 卸载失败（" + Win32Text(Marshal.GetLastWin32Error()) + "）";
+                    DeviceIoControlRaw(hv, FSCTL_UNLOCK_VOLUME, IntPtr.Zero, 0, IntPtr.Zero, 0, out _, IntPtr.Zero);
+                    CloseHandle(hv); continue;
+                }
+                res.Handles.Add(hv);
+                res.Names.Add(vpath);
+            } while (FindNextVolumeW(find, sb, (uint)sb.Capacity));
+        }
+        finally { FindVolumeClose(find); }
+        return res;
+    }
+
+    internal static void ReleaseVolumes(VolLock v)
+    {
+        if (v == null) return;
+        foreach (var h in v.Handles)
+        {
+            DeviceIoControlRaw(h, FSCTL_UNLOCK_VOLUME, IntPtr.Zero, 0, IntPtr.Zero, 0, out _, IntPtr.Zero);
+            CloseHandle(h);
+        }
+        v.Handles.Clear();
+    }
+
+    internal static string WriteFailText(int e) => e switch
+    {
+        5 => "写扇区被拒（ERROR_ACCESS_DENIED）：目标扇区在已挂载卷内、卷未能卸载，或被其他程序占用。"
+             + "请关闭资源管理器/杀毒软件对该盘的占用后重试（本程序已尝试自动锁定并卸载卷）。",
+        32 => "设备被占用（残留句柄未释放），关掉占用该盘的程序后重试",
+        _ => Win32Text(e)
+    };
     private static bool ReadPayloadRegion(IntPtr h, long sectorOff, long bs, int inSector, out byte[] payload, out int err)
     {
         var buf = new byte[bs];
@@ -2043,6 +2144,7 @@ public static class UsbDisk
         byte[] orig = Array.Empty<byte>();
         byte[] buf = Array.Empty<byte>();
         FileStream? lockStream = null;
+        VolLock? vl = null;
         var h = new IntPtr(-1);
         try
         {
@@ -2078,6 +2180,16 @@ public static class UsbDisk
                 r.Msg = "锁内核对设备身份失败：" + e2; return r;
             }
             hi = hi2; bs = hi.Bps; lba = hi.Lba; inSector = (int)hi.InSector; sectorOff = hi.SectorOff;
+
+            // 锁内身份核对通过后锁定并卸载该盘上所有卷，避免裸写落入已挂载卷被 ERROR_ACCESS_DENIED 拒掉
+            vl = LockVolumesOnDisk(index);
+            if (vl.Failed)
+            {
+                r.Win32 = 5;
+                r.Msg = "写盘前无法卸载该盘上的卷：" + (vl.Err.Length > 0 ? vl.Err : "未知错误")
+                        + "。请先关掉资源管理器/杀毒软件对该盘的占用，或右键「弹出」该 U 盘后重试；写入=未执行；验证=未执行；回退=不需要。";
+                return r;
+            }
 
             if (!EvaluateTargetStateHandle(h, sectorOff, bs, hi.Len, out var state, out string stateReason))
             {
@@ -2264,8 +2376,9 @@ public static class UsbDisk
             if (!WriteAt(h, sectorOff, bs, buf, out int e))
             {
                 r.Win32 = e;
-                r.WriteState = "失败（" + Win32Text(e) + "）";
+                r.WriteState = "失败（" + WriteFailText(e) + "）";
                 CloseHandle(h); h = new IntPtr(-1);
+                ReleaseVolumes(vl!); vl = null;
                 var rb0 = TryRollback(index, sectorOff, bs, orig, buf, layoutSha,
                                       hi.MediaId, hi.Len, bs, lba);
                 r.RollbackState = FinalizeRollbackState(rb0.code, rb0.msg, existingPath,
@@ -2276,6 +2389,7 @@ public static class UsbDisk
             {
                 int cerr = Marshal.GetLastWin32Error();
                 h = new IntPtr(-1);
+                ReleaseVolumes(vl!); vl = null;
                 r.WriteState = "失败（关闭句柄：" + Win32Text(cerr) + "）";
                 var rb0 = TryRollback(index, sectorOff, bs, orig, buf, layoutSha,
                                       hi.MediaId, hi.Len, bs, lba);
@@ -2284,6 +2398,7 @@ public static class UsbDisk
                 r.Msg = $"写入关闭失败：写入={r.WriteState}；验证=未执行；回退={r.RollbackState}。"; return r;
             }
             h = new IntPtr(-1);
+            ReleaseVolumes(vl!); vl = null;
             r.WriteState = "成功";
 
             string verifyErr = "";
@@ -2356,6 +2471,7 @@ public static class UsbDisk
         }
         finally
         {
+            if (vl != null) ReleaseVolumes(vl);
             if (h != new IntPtr(-1)) CloseHandle(h);
             lockStream?.Dispose();
         }
@@ -2382,6 +2498,7 @@ public static class UsbDisk
         string bestPath = "";
         byte[] cur = Array.Empty<byte>();
         FileStream? lockStream = null;
+        VolLock? vl = null;
         var h = new IntPtr(-1);
         try
         {
@@ -2417,6 +2534,16 @@ public static class UsbDisk
                 r.Msg = "锁内核对设备身份失败：" + e2; return r;
             }
             hi = hi2; bs = hi.Bps; lba = hi.Lba; inSector = (int)hi.InSector; sectorOff = hi.SectorOff;
+
+            // 锁内身份核对通过后锁定并卸载该盘上所有卷，避免恢复裸写被 ERROR_ACCESS_DENIED 拒掉
+            vl = LockVolumesOnDisk(index);
+            if (vl.Failed)
+            {
+                r.Win32 = 5;
+                r.Msg = "恢复前无法卸载该盘上的卷：" + (vl.Err.Length > 0 ? vl.Err : "未知错误")
+                        + "。请先关掉资源管理器/杀毒软件对该盘的占用，或右键「弹出」该 U 盘后重试；写入=未执行；验证=未执行；回退=不需要。";
+                return r;
+            }
 
             cur = new byte[bs];
             if (!ReadAt(h, sectorOff, bs, cur, out int e0))
@@ -2551,8 +2678,9 @@ public static class UsbDisk
             if (!WriteAt(h, sectorOff, bs, newBlock, out int e))
             {
                 r.Win32 = e;
-                r.WriteState = "失败（" + Win32Text(e) + "）";
+                r.WriteState = "失败（" + WriteFailText(e) + "）";
                 CloseHandle(h); h = new IntPtr(-1);
+                ReleaseVolumes(vl!); vl = null;
                 r.RollbackState = TryRollback(index, sectorOff, bs, cur, newBlock, best.LayoutSha256,
                                               hi.MediaId, hi.Len, bs, lba).msg;
                 r.Msg = $"恢复写入失败：写入={r.WriteState}；验证=未执行；回退={r.RollbackState}。"; return r;
@@ -2561,12 +2689,14 @@ public static class UsbDisk
             {
                 int cerr = Marshal.GetLastWin32Error();
                 h = new IntPtr(-1);
+                ReleaseVolumes(vl!); vl = null;
                 r.WriteState = "失败（关闭句柄：" + Win32Text(cerr) + "）";
                 r.RollbackState = TryRollback(index, sectorOff, bs, cur, newBlock, best.LayoutSha256,
                                               hi.MediaId, hi.Len, bs, lba).msg;
                 r.Msg = $"恢复写入关闭失败：写入={r.WriteState}；验证=未执行；回退={r.RollbackState}。"; return r;
             }
             h = new IntPtr(-1);
+            ReleaseVolumes(vl!); vl = null;
             r.WriteState = "成功";
 
             string verifyErr = "";
@@ -2635,6 +2765,7 @@ public static class UsbDisk
         }
         finally
         {
+            if (vl != null) ReleaseVolumes(vl);
             if (h != new IntPtr(-1)) CloseHandle(h);
             lockStream?.Dispose();
         }

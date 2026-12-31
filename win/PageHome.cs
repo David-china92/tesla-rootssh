@@ -3,6 +3,7 @@ using System.Collections.Generic;
 using System.Drawing;
 using System.Net.NetworkInformation;
 using System.Net.Sockets;
+using System.Threading.Tasks;
 using System.Windows.Forms;
 
 namespace TeslaRootSSH;
@@ -132,6 +133,16 @@ internal static class PageHome
         LoadDisks(); UpdDisk();
         y += 100;
 
+        // 组2b 300.12 LVM 触发盘（整盘 128 MiB，会清空 U 盘）
+        var g2b = Ui.Group("2b. 300.12 车机：LVM 触发盘（整盘 128 MiB，会清空 U 盘）"); g2b.Location = new Point(20, y); Add(g2b); y += 26;
+        var lvmSub = Ui.Sub1("2026.26.300.12 车机走 LVM 触发链（B_66030 恶意 PV 元数据 → LBA0 加载器 → LBA 131072 root 代理），"
+                           + "与上面的 REMOVE_CMD 末扇区链是两条独立的路。整盘写入 128 MiB 镜像，会清空该 U 盘的原有文件（专用 U 盘，≥ 128 MiB）。");
+        lvmSub.Location = new Point(24, y); lvmSub.MaximumSize = new Size(1040, 0); Add(lvmSub); y += 40;
+        var bLvm = Ui.Primary("制作 300.12 LVM 触发盘（整盘写）", 240); bLvm.Location = new Point(24, y); Add(bLvm);
+        var bLvmChk = Ui.Btn("LVM 盘检查", 110); bLvmChk.Location = new Point(274, y); Add(bLvmChk);
+        var lvmInfo = Ui.Sub1("镜像里的 REV_HOSTS 用上面选中的网卡 IP（换 Wi-Fi 要重做）"); lvmInfo.Location = new Point(394, y + 7); Add(lvmInfo);
+        y += 44;
+
         // 组3 一键操作
         var g3 = Ui.Group("3. 一键操作"); g3.Location = new Point(20, y); Add(g3); y += 26;
         var bMake = Ui.Primary("一键制作 U 盘并启动 SSH", 210); bMake.Location = new Point(24, y); Add(bMake);
@@ -143,15 +154,18 @@ internal static class PageHome
             bChk.Enabled = !busy;
             bRes.Enabled = !busy;
             bMake.Enabled = !busy;
+            bLvm.Enabled = !busy;
+            bLvmChk.Enabled = !busy;
         }
         var bSsh = Ui.Btn("只启动 SSH 通道", 130); bSsh.Location = new Point(246, y); Add(bSsh);
         var bRoot = Ui.Btn("进入 Root SSH", 120); bRoot.Location = new Point(386, y); Add(bRoot);
         var bStat = Ui.Btn("检查状态", 96); bStat.Location = new Point(516, y); Add(bStat);
+        var bDbg = Ui.Btn("调试日志", 110); bDbg.Location = new Point(620, y); Add(bDbg);
         y += 40;
         var bStop = Ui.Btn("停止后台服务", 110); bStop.Location = new Point(24, y); Add(bStop);
         var status = Ui.Sub1(StatusText()); status.Location = new Point(150, y + 7); Add(status);
         y += 42;
-        var logLbl = Ui.Sub1("日志"); logLbl.Location = new Point(24, y); Add(logLbl); y += 20;
+        var logLbl = Ui.Sub1("日志（若「车机隧道 2200」一直未连接，点上方「调试日志」看车机有没有来拉 fixip.sh / 有没有反连 2222）"); logLbl.Location = new Point(24, y); Add(logLbl); y += 20;
         var log = new TextBox
         {
             Multiline = true, ReadOnly = true, ScrollBars = ScrollBars.Vertical,
@@ -160,21 +174,30 @@ internal static class PageHome
             Font = new Font("Consolas", 9F), BorderStyle = BorderStyle.FixedSingle
         }; Add(log);
         void Log(string t) => log.AppendText($"[{DateTime.Now:HH:mm:ss}] {t}\r\n");
+        void LogDiag() { foreach (var ln in ServiceMgr.DiagSummary().Split('\n')) { var s = ln.TrimEnd('\r'); if (s.Trim().Length > 0) Log(s); } }
         y += 216;
-        var usage = Ui.Sub1("用法：插好带可靠且不重复序列号、有效 MBR 布局的专用 U 盘（空盘；已有原始备份时需明确确认覆盖）→ 点「一键制作」并确认 → 把 U 盘插到车机等 3~5 秒再拔掉 → 通道连通后自动读取配置。电脑和车机必须在同一个可互通的 Wi-Fi；换 Wi-Fi 后要重新制作一次 U 盘。");
+        var usage = Ui.Sub1("用法：插好带可靠且不重复序列号、有效 MBR 布局的专用 U 盘（空盘；已有原始备份时需明确确认覆盖）→ 点「一键制作」并确认 → 把 U 盘插到车机等 3~5 秒再拔掉 → 通道连通后自动读取配置。电脑和车机必须在同一个可互通的 Wi-Fi；换 Wi-Fi 后要重新制作一次 U 盘。"
+                          + "300.12 车机：点 2b 区「制作 300.12 LVM 触发盘（整盘写）」（会清空 U 盘），插车机等 5~10 秒再拔。");
         usage.Location = new Point(20, y); usage.MaximumSize = new Size(1040, 0); Add(usage);
 
         void RefreshStatus() { status.Text = StatusText(); }
-        bStat.Click += (s, e) => { RefreshStatus(); Log("状态：" + status.Text); };
-        bSsh.Click += (s, e) => { ServiceMgr.Start(out var m); Log(m); RefreshStatus(); };
+        bStat.Click += (s, e) => { RefreshStatus(); Log("状态：" + status.Text); LogDiag(); };
+        bDbg.Click += (s, e) => DebugLog.Show(bDbg.FindForm()!);
+        bSsh.Click += (s, e) =>
+        {
+            string sip = "", smac = "";
+            if (nic.SelectedIndex >= 0 && nic.SelectedIndex < nics.Count) { sip = nics[nic.SelectedIndex].ip; smac = nics[nic.SelectedIndex].mac; }
+            ServiceMgr.Start(out var m, sip, smac); Log(m); LogDiag(); RefreshStatus();
+        };
         bStop.Click += (s, e) => { ServiceMgr.Stop(); Log("已停止后台服务"); RefreshStatus(); };
-        bMake.Click += (s, e) =>
+        bMake.Click += async (s, e) =>
         {
             if (uiBusy) return;
             var d = SelDisk();
             if (d == null) { Log("⚠️ 先选择 U 盘"); return; }
             if (!ServiceMgr.IsAdmin()) { Log("⚠️ 写盘需要管理员权限：请关闭程序，右键「以管理员身份运行」后再试。"); MessageBox.Show("写 U 盘需要管理员权限，请右键「以管理员身份运行」本程序。", "Tesla Root SSH"); return; }
             var ip = (nic.SelectedIndex >= 0 && nic.SelectedIndex < nics.Count) ? nics[nic.SelectedIndex].ip : "";
+            var nmac = (nic.SelectedIndex >= 0 && nic.SelectedIndex < nics.Count) ? nics[nic.SelectedIndex].mac : "";
             if (ip == "") { Log("⚠️ 未探测到电脑 IP"); return; }
             // 冻结目标唯一身份与几何（复核系统盘/介质/容量/可写性）
             if (!UsbDisk.PrepareTarget(d.Index, out var target, out string verr) || target == null)
@@ -212,7 +235,7 @@ internal static class PageHome
             SetBusy(true);
             try
             {
-                ServiceMgr.Start(out var sm); Log(sm);
+                ServiceMgr.Start(out var sm, ip, nmac); Log(sm); LogDiag();
                 Log($"正在写 PhysicalDrive{target.Index}（LBA {target.Lba}，块内偏移 {target.InSector} 字节），只写末 512 字节…");
                 var cmd = BuildTrigger(ip);
                 bool overwriteBackup = false;
@@ -221,11 +244,13 @@ internal static class PageHome
                 UsbDisk.OpResult r;
                 while (true)
                 {
-                    r = UsbDisk.Write(target.Index, cmd, dedicatedConfirmed: true,
-                                      overwriteBackup: overwriteBackup,
-                                      overwriteCandidate: overwriteCandidate,
-                                      overwriteState: overwriteState,
-                                      overwriteLayout: overwriteLayout, expected: target);
+                    bool owFlag = overwriteBackup;
+                    string? owCand = overwriteCandidate, owState = overwriteState, owLayout = overwriteLayout;
+                    r = await Task.Run(() => UsbDisk.Write(target.Index, cmd, dedicatedConfirmed: true,
+                                      overwriteBackup: owFlag,
+                                      overwriteCandidate: owCand,
+                                      overwriteState: owState,
+                                      overwriteLayout: owLayout, expected: target));
                     Log(r.Msg);
                     if (r.Ok || !r.NeedsOverwriteConfirmation) break;
                     if (confirmCount >= 8)
@@ -302,7 +327,7 @@ internal static class PageHome
                 if (r.Sector != null) Log("  前 64 字节：" + BitConverter.ToString(r.Sector, 0, 64).Replace("-", " "));
             }
         };
-        bRes.Click += (s, e) =>
+        bRes.Click += async (s, e) =>
         {
             if (uiBusy) return;
             var d = SelDisk(); if (d == null) { Log("先选 U 盘"); return; }
@@ -320,7 +345,7 @@ internal static class PageHome
             SetBusy(true);
             try
             {
-                var r = UsbDisk.Restore(target.Index, confirmed: true, expected: target);
+                var r = await Task.Run(() => UsbDisk.Restore(target.Index, confirmed: true, expected: target));
                 Log(r.Msg);
                 if (r.IdentityMismatch)
                 {
@@ -347,6 +372,46 @@ internal static class PageHome
             }
             finally { SetBusy(false); RefreshStatus(); }
         };
+        bLvm.Click += (s, e) =>
+        {
+            if (uiBusy) return;
+            var d = SelDisk();
+            if (d == null) { Log("⚠️ 先选择 U 盘"); return; }
+            if (!ServiceMgr.IsAdmin()) { Log("⚠️ 写盘需要管理员权限：请关闭程序，右键「以管理员身份运行」后再试。"); MessageBox.Show("写 U 盘需要管理员权限，请右键「以管理员身份运行」本程序。", "Tesla Root SSH"); return; }
+            var ip = (nic.SelectedIndex >= 0 && nic.SelectedIndex < nics.Count) ? nics[nic.SelectedIndex].ip : "";
+            if (ip == "") { Log("⚠️ 未探测到电脑 IP"); return; }
+            var ok = MessageBox.Show($"将整盘写入 128 MiB 到 PhysicalDrive{d.Index}，会清空该 U 盘的全部原有数据。\n\n继续？", "Tesla Root SSH", MessageBoxButtons.OKCancel, MessageBoxIcon.Warning);
+            if (ok != DialogResult.OK) { Log("已取消 LVM 写盘"); return; }
+            Log($"正在生成 128 MiB LVM 镜像（REV_HOSTS={ip}）…");
+            // REV_HOSTS：选中的网卡 IP 排最前，其次其他私有 IP（与 make_fixip 的合并顺序一致）
+            var ips = new List<string> { ip };
+            foreach (var n in nics) if (!ips.Contains(n.ip)) ips.Add(n.ip);
+            var (rc, o) = Backend.RunPython("lvm_usb.py", $"--build --ips \"{string.Join(" ", ips)}\" --port 2222");
+            if (rc != 0 || !o.Contains("\"ok\": true"))
+            {
+                Log("❌ 生成 LVM 镜像失败：" + o.Trim());
+                return;
+            }
+            Log("镜像已生成，开始整盘写入…");
+            SetBusy(true);
+            try
+            {
+                var image = System.IO.File.ReadAllBytes(LvmDisk.ImagePath);
+                var r = LvmDisk.Write(d.Index, image);
+                Log(r.Msg);
+                if (r.Ok) MessageBox.Show("制作成功！整盘写入 128 MiB LVM 镜像（会清空 U 盘）。\n插到车机 USB 口，等 5~10 秒再拔掉。", "Tesla Root SSH");
+                UpdDisk();
+            }
+            catch (Exception ex) { Log("LVM 写盘异常：" + ex.Message); }
+            finally { SetBusy(false); RefreshStatus(); }
+        };
+        bLvmChk.Click += (s, e) =>
+        {
+            var d = SelDisk(); if (d == null) { Log("先选 U 盘"); return; }
+            if (!ServiceMgr.IsAdmin()) { Log("⚠️ 检查 LVM 盘需管理员权限"); return; }
+            var r = LvmDisk.Inspect(d.Index);
+            Log($"LVM 盘检查：{r.Msg}");
+        };
         bRoot.Click += (s, e) => OpenRootSsh(Log);
 
         statusTimer?.Stop();
@@ -359,7 +424,8 @@ internal static class PageHome
 
     private static string StatusText()
     {
-        bool h = ServiceMgr.PortUp(8000), s = ServiceMgr.PortUp(2222);
+        var ps = ServiceMgr.ListeningPorts();
+        bool h = ps.Contains(8000), s = ps.Contains(2222);
         var (t, tErr) = Backend.TunnelStatus();
         string tText = t ? "已连通" : (string.IsNullOrEmpty(tErr) ? "未连接" : "未连接（" + tErr + "）");
         return $"HTTP 8000：{(h ? "正常" : "未启动")}   |   反向 SSH 2222：{(s ? "正常" : "未启动")}   |   车机隧道 2200：{tText}";

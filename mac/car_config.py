@@ -3,11 +3,11 @@
 
 - 内置配置目录 catalog.tsv（键名\t类别\t模块\t中文说明\t默认值\t...）
 - 读车机当前值：走反向 SSH 隧道执行 `ldvs`
-- 写值：执行 `sdv <key> <value>`，随后 ldvs 回读校验
-- 初读值备份首次读取时写入 ~/Library/Application Support/TeslaRootSSH/backups/initial_config.json
+- 写值：单次 SSH 内 `lv` 读旧值 → `sdv <key> <value>` → `lv` 回读校验
+- 初读值备份首次读取时原子写入 backups/initial_config.json（绝不写入空字典）
 - 每次改动记 backups/config_changes.csv
 
-被 SwiftUI app 通过子进程调用，输出 JSON。
+被 SwiftUI / WinForms app 通过子进程调用，输出 JSON。
 """
 import os
 import sys
@@ -21,7 +21,15 @@ from datetime import datetime
 
 ROOT = os.path.dirname(os.path.abspath(__file__))
 CATALOG = os.path.join(ROOT, "catalog.tsv")
-BACKUP = os.path.expanduser("~/Library/Application Support/TeslaRootSSH/backups")
+if os.name == "nt":
+    BACKUP = os.path.join(os.environ.get("APPDATA", os.path.expanduser("~")), "TeslaRootSSH", "backups")
+    for _s in (sys.stdout, sys.stderr):
+        try:
+            _s.reconfigure(encoding="utf-8")
+        except Exception:
+            pass
+else:
+    BACKUP = os.path.expanduser("~/Library/Application Support/TeslaRootSSH/backups")
 SSH_KEY = os.path.join(ROOT, "ssh", "id_tesla")
 SSH_PORT = "2200"
 _tunnel_probe = {"error": ""}
@@ -36,12 +44,19 @@ def shq(s):
 
 
 def ssh_run(cmd, timeout=25):
-    args = ["ssh", "-i", SSH_KEY, "-p", SSH_PORT,
-            "-o", "StrictHostKeyChecking=no", "-o", "UserKnownHostsFile=/dev/null",
-            "-o", "ConnectTimeout=6", "-o", "BatchMode=yes",
+    null = "NUL" if os.name == "nt" else "/dev/null"
+    ssh = "ssh"
+    if os.name == "nt":
+        cand = os.path.join(os.environ.get("SystemRoot", r"C:\Windows"), "System32", "OpenSSH", "ssh.exe")
+        if os.path.exists(cand):
+            ssh = cand
+    args = [ssh, "-i", SSH_KEY, "-p", SSH_PORT,
+            "-o", "StrictHostKeyChecking=no", "-o", "UserKnownHostsFile=" + null,
+            "-o", "ConnectTimeout=10", "-o", "BatchMode=yes",
             "root@127.0.0.1", cmd]
     try:
-        p = subprocess.run(args, capture_output=True, text=True, timeout=timeout)
+        p = subprocess.run(args, capture_output=True, text=True,
+                           encoding="utf-8", errors="replace", timeout=timeout)
         return p.returncode, p.stdout, p.stderr
     except subprocess.TimeoutExpired:
         return 124, "", "timeout"
@@ -61,7 +76,7 @@ def tunnel_up():
     if not port_open(int(SSH_PORT)):
         _tunnel_probe["error"] = "127.0.0.1:2200 未监听（车机 revwatch 尚未建立反向隧道）"
         return False
-    rc, o, e = ssh_run("echo __OK__", timeout=6)
+    rc, o, e = ssh_run("echo __OK__", timeout=12)
     if rc == 0 and "__OK__" in o:
         _tunnel_probe["error"] = ""
         return True
@@ -102,39 +117,54 @@ def load_catalog():
 
 
 def parse_ldvs(text):
-    """ldvs 输出解析：兼容 Name,Value CSV 与旧式 key=value 输出。"""
+    """ldvs 输出解析：兼容两种格式 —— CSV（`Name,Value` 表头 + `key,value` 每行）
+    与旧的 key=value。2026.26.200.11 fsd-cn 构建的 ldvs 输出是 CSV（6036 行），
+    旧实现只认 `=` 会把绝大多数键丢掉、回落到 catalog 默认值。
+    """
     vals = {}
     for line in text.splitlines():
         line = line.strip()
         if not line:
             continue
-        # 新版车机的 ldvs 会先输出 Name,Value 表头；数据行以首个逗号
-        # 分隔键和值（值自身可能包含逗号、等号或空格）。旧版本仍可能
-        # 只输出 key=value，保留兼容分支。
         if re.fullmatch(r"Name\s*,\s*Value", line, flags=re.IGNORECASE):
             continue
         if "," in line:
-            key, _, value = line.partition(",")
-            key, value = key.strip(), value.strip()
-            if key and not any(ch.isspace() for ch in key) and "=" not in key:
-                vals[key] = value
+            k, _, v = line.partition(",")
+            k, v = k.strip(), v.strip()
+            if k and not any(ch.isspace() for ch in k) and "=" not in k:
+                vals[k] = v
                 continue
         if "=" in line:
-            key, _, value = line.partition("=")
-            key, value = key.strip(), value.strip()
-            if key and not any(ch.isspace() for ch in key):
-                vals[key] = value
+            k, _, v = line.partition("=")
+            k, v = k.strip(), v.strip()
+            if k and not any(ch.isspace() for ch in k):
+                vals[k] = v
     return vals
 
 
 def read_live():
     rc, o, e = ssh_run(
-        "printf '__TRS_BEGIN__\\n'; /usr/local/bin/ldvs; printf '\\n__TRS_END__\\n'",
-        timeout=30)
-    if rc != 0 or "__TRS_BEGIN__" not in o:
+        "printf '__TRS_BEGIN__\\n'; /usr/local/bin/ldvs; "
+        "lrc=$?; printf '\\n__TRS_LDVS_RC=%s\\n__TRS_END__\\n' \"$lrc\"",
+        timeout=45)
+    if rc != 0 or "__TRS_BEGIN__" not in o or "__TRS_END__" not in o:
         return None, (e or "隧道未连通或 ldvs 执行失败")
-    body = o.split("__TRS_BEGIN__", 1)[1].split("__TRS_END__", 1)[0]
-    return parse_ldvs(body), None
+    seg = o.split("__TRS_BEGIN__", 1)[1].split("__TRS_END__", 1)[0]
+    ldvs_rc = 0
+    if "__TRS_LDVS_RC=" in seg:
+        body, _, tail = seg.rpartition("__TRS_LDVS_RC=")
+        try:
+            ldvs_rc = int(tail.strip().splitlines()[0])
+        except Exception:
+            ldvs_rc = 1
+    else:
+        body = seg
+    if ldvs_rc != 0:
+        return None, (e or "ldvs 退出码异常（rc=%d）" % ldvs_rc)
+    vals = parse_ldvs(body)
+    if not vals:
+        return None, "ldvs 返回空内容（QtCarDvServer 可能正在重启）"
+    return vals, None
 
 
 def initial_path():
@@ -149,18 +179,24 @@ def load_initial():
     p = initial_path()
     if os.path.exists(p):
         try:
-            return json.load(open(p, encoding="utf-8")).get("vals", {})
+            with open(p, encoding="utf-8") as f:
+                return json.load(f).get("vals", {})
         except Exception:
             return {}
     return {}
 
 
 def save_initial(vals):
+    if not vals:
+        return initial_path()
     ensure_backup()
     p = initial_path()
     if not os.path.exists(p):
-        json.dump({"ts": datetime.now().isoformat(), "vals": vals},
-                  open(p, "w", encoding="utf-8"), ensure_ascii=False, indent=1)
+        tmp = p + ".tmp"
+        with open(tmp, "w", encoding="utf-8") as f:
+            json.dump({"ts": datetime.now().isoformat(), "vals": vals},
+                      f, ensure_ascii=False, indent=1)
+        os.replace(tmp, p)
     return p
 
 
@@ -176,69 +212,111 @@ def log_change(key, old, new, ok, note=""):
                     key, old, new, "ok" if ok else "fail", note])
 
 
+_BOOL_TRUE = frozenset(("true", "1", "on", "yes", "开"))
+_BOOL_FALSE = frozenset(("false", "0", "off", "no", "关"))
+
+
 def _bool_same(a, b):
-    def norm(x):
-        return str(x).strip().lower() in ("true", "1", "on", "yes", "开")
-    return norm(a) == norm(b)
+    sa = str(a).strip().lower()
+    sb = str(b).strip().lower()
+    a_bool = sa in _BOOL_TRUE or sa in _BOOL_FALSE
+    b_bool = sb in _BOOL_TRUE or sb in _BOOL_FALSE
+    if a_bool and b_bool:
+        return (sa in _BOOL_TRUE) == (sb in _BOOL_TRUE)
+    return str(a).strip() == str(b).strip()
+
+
+def _unquote_lv(s):
+    s = (s or "").strip()
+    if len(s) >= 2 and s[0] == '"' and s[-1] == '"':
+        return s[1:-1]
+    return s
 
 
 def write_item(key, value):
-    """写单项：sdv 写入 → 回读校验 → 记日志。返回 dict。"""
-    live, err = read_live()
-    if live is None:
-        return dict(ok=False, msg="离线不可写：" + (err or ""))
-    old = live.get(key, "")
-    cmd = ("printf '__TRS_SDV_BEGIN__\\n'; /usr/local/bin/sdv %s %s; "
-           "echo \"__TRS_RC=$?\"; printf '__TRS_SDV_END__\\n'" % (shq(key), shq(value)))
-    rc, o, e = ssh_run(cmd, timeout=25)
-    m = None
-    for tok in o.split():
-        if tok.startswith("__TRS_RC="):
-            m = tok
+    """写单项：单次 SSH 内用 lv 读旧值 → sdv 写入 → lv 回读校验（免去两次 6000 行全量 ldvs）。"""
+    qk = shq(key)
+    qv = shq(value)
+    cmd = (
+        "_rd() { "
+        "  _v=$(/usr/local/bin/lv $1 2>/dev/null | head -n 1); "
+        "  if [ -z \"$_v\" ]; then "
+        "    _v=$(/usr/local/bin/ldvs 2>/dev/null | awk -F, -v k=$1 '$1==k{print substr($0,length(k)+2); exit}'); "
+        "  fi; "
+        "  printf '%%s' \"$_v\"; "
+        "}; "
+        "OLD=$(_rd %s); "
+        "printf '__TRS_OLD=%%s\\n' \"$OLD\"; "
+        "printf '__TRS_SDV_BEGIN__\\n'; "
+        "/usr/local/bin/sdv %s %s; "
+        "SRC=$?; "
+        "printf '\\n__TRS_RC=%%s\\n__TRS_SDV_END__\\n' \"$SRC\"; "
+        "NOW=$(_rd %s); "
+        "printf '__TRS_NOW=%%s\\n' \"$NOW\""
+        % (qk, qk, qv, qk)
+    )
+    rc, o, e = ssh_run(cmd, timeout=30)
+    if rc != 0 and "__TRS_RC=" not in (o or ""):
+        return dict(ok=False, msg="离线不可写：" + (e or "SSH 执行失败"))
+    old = ""
+    now = ""
     sdv_rc = None
-    if m:
-        try:
-            sdv_rc = int(m.split("=", 1)[1])
-        except Exception:
-            sdv_rc = None
-    # 回读校验
-    live2, _ = read_live()
-    now = live2.get(key, "") if live2 else ""
+    for line in (o or "").splitlines():
+        if line.startswith("__TRS_OLD="):
+            old = _unquote_lv(line[len("__TRS_OLD="):])
+        elif line.startswith("__TRS_NOW="):
+            now = _unquote_lv(line[len("__TRS_NOW="):])
+        elif line.startswith("__TRS_RC="):
+            try:
+                sdv_rc = int(line[len("__TRS_RC="):].strip())
+            except Exception:
+                sdv_rc = None
     ok = (sdv_rc == 0) and (now != "" or value == "") and (
         _bool_same(now, value) or str(now).strip() == str(value).strip())
     log_change(key, old, value, ok,
                "sdv_rc=%s readback=%s" % (sdv_rc, now))
-    return dict(ok=ok, sdv_rc=sdv_rc, old=old, now=now, raw=o.strip()[:400])
+    return dict(ok=ok, sdv_rc=sdv_rc, old=old, now=now, raw=(o or "").strip()[:400])
 
 
 def dump():
     items = load_catalog()
-    up = tunnel_up()
-    live = None
-    err = None
-    if up:
-        live, err = read_live()
-    if live is not None:
+    live, err = read_live()
+    up = (live is not None) or tunnel_up()
+    if live:
         save_initial(live)
     initial = load_initial()
     out = []
     editable = 0
     changed = 0
+    live_missing = 0
     for it in items:
         k = it["key"]
-        cur = (live or {}).get(k, it["default"])
+        missing = False
+        if live is not None and k in live:
+            cur = live[k]
+            src = "live"
+        else:
+            cur = it["default"]
+            if live is not None:
+                missing = True
+                src = "default"
+                live_missing += 1
+            else:
+                src = "offline"
         ini = initial.get(k, None)
-        is_changed = (ini is not None and cur != "" and not _bool_same(cur, ini)
+        is_changed = (ini is not None and not missing and cur != "" and not _bool_same(cur, ini)
                       and str(cur).strip() != str(ini).strip())
         if is_changed:
             changed += 1
         editable += 1
         out.append(dict(key=k, kind=it["kind"], module=it["module"], desc=it["desc"],
                         default=it["default"], current=cur, initial=ini,
-                        changed=is_changed, editable=True))
+                        changed=is_changed, editable=True,
+                        live_missing=missing, source=src))
     return dict(tunnel=up, offline=(live is None), error=err,
                 tunnel_error=_tunnel_probe.get("error", ""),
-                total=len(items), editable=editable, changed=changed, items=out)
+                total=len(items), editable=editable, changed=changed,
+                live_missing=live_missing, items=out)
 
 
 def export_csv(path):
@@ -246,11 +324,13 @@ def export_csv(path):
     ensure_backup()
     with open(path, "w", newline="", encoding="utf-8-sig") as f:
         w = csv.writer(f)
-        w.writerow(["可改", "原始键名", "当前值", "初读值", "中文说明", "模块", "类别"])
+        w.writerow(["可改", "原始键名", "当前值", "初读值", "中文说明", "模块", "类别", "车机是否有此键"])
         for it in d["items"]:
             w.writerow(["是" if it["editable"] else "否", it["key"], it["current"],
                         it["initial"] if it["initial"] is not None else "",
-                        it["desc"], it["module"], it["kind"]])
+                        it["desc"], it["module"], it["kind"],
+                        "含默认值（本构建无此键）" if it.get("live_missing")
+                        else ("-" if it.get("source") == "offline" else "是")])
     return dict(ok=True, path=path, count=len(d["items"]))
 
 

@@ -1,5 +1,5 @@
 #!/bin/sh
-# 启动 PC 端所有服务：生成 fixip.sh + HTTP:18000 + 反向SSH:2222
+# 启动 PC 端所有服务：生成 fixip.sh + HTTP:8000 + 反向SSH:2222
 # 用法: ./run.sh          启动
 #       ./run.sh stop     停止
 cd "$(dirname "$0")" || exit 1
@@ -27,7 +27,7 @@ stop >/dev/null 2>&1
 echo "[*] 生成 fixip.sh ..."
 $PY make_fixip.py || exit 1
 
-echo "[*] 启动 agent_server.py (HTTP :18000) ..."
+echo "[*] 启动 agent_server.py (HTTP :8000) ..."
 $PY agent_server.py >/dev/null 2>&1 & echo $! > .agent.pid
 
 echo "[*] 启动 rev_ssh_server.py (反向SSH :2222) ..."
@@ -36,7 +36,7 @@ $PY rev_ssh_server.py >/dev/null 2>&1 & echo $! > .rev.pid
 sleep 1.5
 echo "[*] 当前监听:"
 if command -v lsof >/dev/null 2>&1; then
-    lsof -nP -iTCP:18000 -iTCP:2222 -sTCP:LISTEN 2>/dev/null | awk 'NR==1||/LISTEN/'
+    lsof -nP -iTCP:8000 -iTCP:2222 -sTCP:LISTEN 2>/dev/null | awk 'NR==1||/LISTEN/'
 fi
 echo ""
 echo "下一步:"

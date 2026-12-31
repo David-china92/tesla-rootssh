@@ -7,6 +7,19 @@ log(){ echo "$@" >> "$RES"; }
 log "=== fixip setup $(date) ==="
 log "uid=$(id)"
 
+# U 盘命令是在 udevd 环境里被拉起的 → 本脚本和它之后起的所有后台进程（revwatch / 独立 sshd /
+# tailscaled …）会继承 memory cgroup /udevd（限 200 MiB，实测 oom_kill 已几十次 → 后台进程
+# 被随机 OOM 杀掉、隧道掉线）。先把本脚本自己迁到 apps（1000 MiB），子进程再 fork 就跟着进来。
+if [ -d /sys/fs/cgroup/memory/apps ]; then
+  echo $$ > /sys/fs/cgroup/memory/apps/cgroup.procs 2>/dev/null || true
+  log "cgroup=$(cat /proc/self/cgroup 2>/dev/null | grep memory: )"
+fi
+# 避开 audiod 与声卡 irq/25 独占的 CPU 1（audio cpuset），避免后台脚本/哈希校验挤占音频 RT 配额
+if [ -d /sys/fs/cgroup/cpuset/low_prio_ui ]; then
+  echo $$ > /sys/fs/cgroup/cpuset/low_prio_ui/cgroup.procs 2>/dev/null || true
+  log "cpuset=$(cat /proc/self/cgroup 2>/dev/null | grep cpuset: )"
+fi
+
 mkdir -p /home/tesla/.ssh /root/.ssh /var/run/sshd /tmp
 chmod 755 /var/run/sshd 2>/dev/null
 
@@ -35,6 +48,8 @@ PasswordAuthentication no
 KbdInteractiveAuthentication no
 AuthorizedKeysFile /home/tesla/.ssh/authorized_keys
 StrictModes no
+MaxStartups 30:30:100
+MaxSessions 20
 PidFile /tmp/sshd_tesla.pid
 Subsystem sftp internal-sftp
 EOF
@@ -50,11 +65,21 @@ if [ -f "$PIDFILE" ]; then
 fi
 echo $$ > "$PIDFILE"
 trap 'rm -f "$PIDFILE"' EXIT
-LOG=/home/tesla/revwatch.log
+trap 'rm -f "$PIDFILE"; exit 143' HUP INT TERM
+LOG=/tmp/revwatch.log
 SSH=/usr/bin/ssh
 KEY=/home/tesla/.ssh/id_rev
 CONF=/home/tesla/.ssh/sshd_tesla.conf
 echo "=== revwatch start $(date) ===" >> "$LOG"
+is_priv() {
+  case "$1" in
+    10.*|192.168.*|169.254.*|172.1[6-9].*|172.2[0-9].*|172.3[0-1].*) return 0 ;;
+    *) return 1 ;;
+  esac
+}
+route_dev() {
+  ip route get "$1" 2>/dev/null | awk '{for(i=1;i<=NF;i++) if($i=="dev"){print $(i+1); exit}}'
+}
 while true; do
   mkdir -p /var/run/sshd
   chmod 755 /var/run/sshd 2>/dev/null
@@ -63,12 +88,27 @@ while true; do
   fi
   # 优先用 ARP 表里电脑 MAC 对应的当前 IP，再试常见地址
   CAND=""
-  IPMAC=$(ip neigh 2>/dev/null | awk '$5=="__PC_MAC__" {print $1}' | head -1)
+  PC_MAC="__PC_MAC__"
+  IPMAC=""
+  [ -n "$PC_MAC" ] && IPMAC=$(ip neigh 2>/dev/null | awk -v m="$PC_MAC" '$5==m && $NF!="FAILED" && $NF!="INCOMPLETE" {print $1}' | head -1)
   [ -n "$IPMAC" ] && CAND="$IPMAC "
   CAND="$CAND __PC_IPS__ 192.168.137.1"
+  TRIED=0
+  SEEN=" "
   for H in $CAND; do
     [ -n "$H" ] || continue
-    echo "$(date) try $H" >> "$LOG"
+    case "$SEEN" in *" $H "*) continue ;; esac
+    SEEN="$SEEN$H "
+    DEV=""
+    if is_priv "$H"; then
+      DEV=$(route_dev "$H")
+      # 私网 IP 走蜂窝口(eth0.2 等)或无路由时注定不可达，跳过避免 24x7 骚扰 4G 基带并刷写 /home 日志
+      case "$DEV" in
+        ""|eth0.2|eth0.2:*|rmnet*|wwan*|ppp*) continue ;;
+      esac
+    fi
+    TRIED=1
+    echo "$(date) try $H (dev=${DEV:-wan})" >> "$LOG"
     "$SSH" -N -T -i "$KEY" -p 2222 \
       -o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null \
       -o PreferredAuthentications=publickey -o PubkeyAuthentication=yes \
@@ -78,23 +118,65 @@ while true; do
     sleep 1
   done
   # 日志太大就截短
-  if [ -f "$LOG" ] && [ "$(wc -c < "$LOG")" -gt 120000 ]; then
+  if [ -f "$LOG" ] && [ "$(wc -c < "$LOG" 2>/dev/null || echo 0)" -gt 120000 ]; then
     tail -200 "$LOG" > /tmp/revwatch.trim && cat /tmp/revwatch.trim > "$LOG"
   fi
-  sleep 3
+  if [ "$TRIED" -eq 0 ]; then
+    sleep 15
+  else
+    sleep 3
+  fi
 done
 EOF
 chmod 755 /home/tesla/revwatch.sh.new
 chown tesla:tesla /home/tesla/revwatch.sh.new
+REV_CHANGED=0
+if [ ! -f /home/tesla/revwatch.sh ] || ! cmp -s /home/tesla/revwatch.sh.new /home/tesla/revwatch.sh 2>/dev/null; then
+  REV_CHANGED=1
+fi
 mv -f /home/tesla/revwatch.sh.new /home/tesla/revwatch.sh
 
+if [ "$REV_CHANGED" = 1 ] && [ -f /tmp/revwatch.pid ]; then
+  OLD_RW=$(cat /tmp/revwatch.pid 2>/dev/null)
+  if [ -n "$OLD_RW" ] && kill -0 "$OLD_RW" 2>/dev/null; then
+    kill "$OLD_RW" 2>/dev/null || true
+    sleep 1
+  fi
+fi
 if [ -f /tmp/revwatch.pid ] && kill -0 "$(cat /tmp/revwatch.pid 2>/dev/null)" 2>/dev/null; then
   log "watchdog already running pid=$(cat /tmp/revwatch.pid)"
 else
-  setsid /bin/sh /home/tesla/revwatch.sh >/home/tesla/revwatch.out 2>&1 </dev/null &
+  setsid /bin/sh /home/tesla/revwatch.sh >/tmp/revwatch.out 2>&1 </dev/null &
   log "watchdog launched pid=$!"
 fi
 sleep 1
 log "sshd2222=$(ss -lnt 2>/dev/null | grep ':2222 ' | head -1)"
 log "done $(date)"
+# 若内核开启 xpin，在启动 tailscale-kit 与 boot_restore 前先安全关闭
+if [ -w /sys/kernel/security/xpin/enforce ]; then
+  echo 0 > /sys/kernel/security/xpin/enforce 2>/dev/null || true
+fi
+# tailscale-kit (installed at /home/tailscale-kit; /home is noexec so use exec bind under /tmp)
+if [ -f /home/tailscale-kit/bin/tailscaled ]; then
+  mkdir -p /tmp/tailscale-kit
+  TS_MNT_OK=1
+  if ! awk '$2=="/tmp/tailscale-kit"' /proc/mounts 2>/dev/null | grep -q .; then
+    mount --bind /home/tailscale-kit /tmp/tailscale-kit 2>/dev/null || TS_MNT_OK=0
+  fi
+  if [ "$TS_MNT_OK" = 1 ] && mount -o remount,bind,exec,nosuid,nodev /tmp/tailscale-kit 2>/dev/null; then
+    setsid /bin/sh /tmp/tailscale-kit/bin/start-tailscaled.sh >> /tmp/rev_res.txt 2>&1 </dev/null &
+  else
+    log "tailscale-kit mount/remount failed"
+  fi
+fi
+# === boot-restore autostart (tesla-rootssh) ===
+# 车机重启后后台按原厂 SHA-256 校验自动重挂补丁（不阻塞 udevd；立刻写 PID 防 EAP 抢跑）
+if [ -f /home/tesla/car-menu/boot_restore.sh ]; then
+  BR_PID=$(cat /tmp/boot_restore.pid 2>/dev/null)
+  if [ -z "$BR_PID" ] || ! kill -0 "$BR_PID" 2>/dev/null; then
+    setsid /bin/sh /home/tesla/car-menu/boot_restore.sh >> /home/tesla/car-menu/boot_restore.log 2>&1 </dev/null &
+    echo $! > /tmp/boot_restore.pid
+  fi
+fi
+# === end boot-restore autostart ===
 exit 0

@@ -258,7 +258,7 @@ install_binaries() {
 		die "安装目录位于 noexec 挂载：$INSTALL_DIR"
 	fi
 
-	if [ "$FORCE" != "1" ] && [ -x "$INSTALL_DIR/bin/tailscale" ] && [ -x "$INSTALL_DIR/bin/tailscaled" ]; then
+	if [ "$FORCE" != "1" ] && [ -z "$FROM_DIR" ] && [ -x "$INSTALL_DIR/bin/tailscale" ] && [ -x "$INSTALL_DIR/bin/tailscaled" ]; then
 		_existing=$("$INSTALL_DIR/bin/tailscale" version 2>/dev/null | head -n 1 | tr -d '\r')
 		if [ "$_existing" = "$VERSION" ]; then
 			say "已存在同版本二进制（${_existing}），跳过安装"
@@ -295,7 +295,7 @@ install_binaries() {
 	_actual=$(sha256_of "$_tgz" 2>/dev/null) || die "找不到 sha256sum / shasum / openssl，无法校验下载文件"
 	case "$_actual" in
 		"$_expected") ;;
-		*) die "SHA-256 校验失败！期望 ${_expected}，实际 ${_actual}（已中止，未安装任何文件）" ;;
+		*) rm -f "$_tgz" "$_sha" 2>/dev/null; die "SHA-256 校验失败！期望 ${_expected}，实际 ${_actual}（已中止，未安装任何文件）" ;;
 	esac
 	say "SHA-256 校验通过：$_actual"
 
@@ -304,7 +304,7 @@ install_binaries() {
 	mkdir -p "$_xdir"
 	if ! tar -xzf "$_tgz" -C "$_xdir" 2>/dev/null; then
 		rm -rf "$_xdir" 2>/dev/null; mkdir -p "$_xdir"
-		gzip -dc "$_tgz" | tar -xf - -C "$_xdir" || die "解压安装包失败"
+		gzip -dc "$_tgz" | tar -xf - -C "$_xdir" || { rm -rf "$_xdir" "$_tgz" "$_sha" 2>/dev/null; die "解压安装包失败"; }
 	fi
 	_src=""
 	for _cand in "$_xdir"/*/ "$_xdir"; do
@@ -359,21 +359,44 @@ BIN="$DIR/bin/tailscaled"
 SOCK="$DIR/run/tailscaled.sock"
 PIDF="$DIR/run/tailscaled.pid"
 STATE="$DIR/state/tailscaled.state"
-LOG="$DIR/log/tailscaled.log"
+LOG="/tmp/tailscaled.log"
 mkdir -p "$DIR/run" "$DIR/state" "$DIR/log" 2>/dev/null
+
+# 迁入 system memory cgroup 与避开 CPU 1 的 low_prio_ui cpuset（若存在）
+if [ -d /sys/fs/cgroup/memory/system ]; then
+	echo $$ > /sys/fs/cgroup/memory/system/cgroup.procs 2>/dev/null || true
+elif [ -d /sys/fs/cgroup/memory/apps ]; then
+	echo $$ > /sys/fs/cgroup/memory/apps/cgroup.procs 2>/dev/null || true
+fi
+if [ -d /sys/fs/cgroup/cpuset/low_prio_ui ]; then
+	echo $$ > /sys/fs/cgroup/cpuset/low_prio_ui/cgroup.procs 2>/dev/null || true
+fi
+
+ts_pid_alive() {
+	_p="$1"
+	[ -n "$_p" ] && [ "$_p" -gt 1 ] 2>/dev/null || return 1
+	kill -0 "$_p" 2>/dev/null || return 1
+	grep -qx 'tailscaled' "/proc/$_p/comm" 2>/dev/null && return 0
+	grep -qa 'tailscaled' "/proc/$_p/cmdline" 2>/dev/null
+}
 
 FOREGROUND=0
 [ "${1:-}" = "--foreground" ] && FOREGROUND=1
 
 if [ "$FOREGROUND" != "1" ]; then
-	if [ -f "$PIDF" ] && kill -0 "$(cat "$PIDF" 2>/dev/null)" 2>/dev/null && [ -S "$SOCK" ]; then
-		echo "tailscaled 已在运行（pid $(cat "$PIDF")）"
+	OLD_PID=$(cat "$PIDF" 2>/dev/null)
+	if ts_pid_alive "$OLD_PID" && [ -S "$SOCK" ]; then
+		echo "tailscaled 已在运行（pid ${OLD_PID}）"
 		exit 0
 	fi
 	rm -f "$SOCK" "$PIDF" 2>/dev/null
 fi
 
-set -- --state="$STATE" --statedir="$DIR/state" --socket="$SOCK" --port="${TS_PORT:-41641}"
+if [ -f "$LOG" ] && [ "$(wc -c < "$LOG" 2>/dev/null || echo 0)" -gt 200000 ]; then
+	tail -n 200 "$LOG" > /tmp/tailscaled.log.trim 2>/dev/null && mv -f /tmp/tailscaled.log.trim "$LOG" 2>/dev/null || : > "$LOG"
+fi
+
+set -- --state="$STATE" --statedir="$DIR/state" --socket="$SOCK" --port="${TS_PORT:-41641}" --no-logs-no-support
 if [ "${TS_MODE:-userspace}" = "userspace" ]; then
 	set -- "$@" --tun=userspace-networking
 	if [ -n "${TS_PROXY_PORT:-}" ] && [ "${TS_PROXY_PORT:-0}" != "0" ]; then
@@ -385,7 +408,9 @@ if [ "$FOREGROUND" = "1" ]; then
 	exec "$BIN" "$@"
 fi
 
-if command -v nohup >/dev/null 2>&1; then
+if command -v setsid >/dev/null 2>&1; then
+	setsid "$BIN" "$@" >>"$LOG" 2>&1 </dev/null &
+elif command -v nohup >/dev/null 2>&1; then
 	nohup "$BIN" "$@" >>"$LOG" 2>&1 </dev/null &
 else
 	"$BIN" "$@" >>"$LOG" 2>&1 </dev/null &
@@ -394,14 +419,16 @@ PID=$!
 echo "$PID" > "$PIDF"
 
 i=0
-while [ "$i" -lt 60 ]; do
+MAX_WAIT=15
+if sleep 0.25 2>/dev/null; then MAX_WAIT=60; fi
+while [ "$i" -lt "$MAX_WAIT" ]; do
 	if [ -S "$SOCK" ] && kill -0 "$PID" 2>/dev/null; then
 		echo "tailscaled 已启动（pid ${PID}）"
 		exit 0
 	fi
 	kill -0 "$PID" 2>/dev/null || break
 	i=$((i + 1))
-	sleep 0.25 2>/dev/null || sleep 1
+	if [ "$MAX_WAIT" = 60 ]; then sleep 0.25 2>/dev/null || sleep 1; else sleep 1; fi
 done
 echo "tailscaled 启动失败，日志末尾：" >&2
 tail -n 15 "$LOG" >&2 2>/dev/null
@@ -414,10 +441,20 @@ TSEOF
 DIR=$(CDPATH= cd -P "$(dirname "$0")/.." && pwd)
 PIDF="$DIR/run/tailscaled.pid"
 SOCK="$DIR/run/tailscaled.sock"
+ts_pid_alive() {
+	_p="$1"
+	[ -n "$_p" ] && [ "$_p" -gt 1 ] 2>/dev/null || return 1
+	kill -0 "$_p" 2>/dev/null || return 1
+	grep -qx 'tailscaled' "/proc/$_p/comm" 2>/dev/null && return 0
+	grep -qa 'tailscaled' "/proc/$_p/cmdline" 2>/dev/null
+}
 if [ -f "$PIDF" ]; then
-	kill "$(cat "$PIDF" 2>/dev/null)" 2>/dev/null || true
-	sleep 1 2>/dev/null || true
-	kill -9 "$(cat "$PIDF" 2>/dev/null)" 2>/dev/null || true
+	OLD_PID=$(cat "$PIDF" 2>/dev/null)
+	if ts_pid_alive "$OLD_PID"; then
+		kill "$OLD_PID" 2>/dev/null || true
+		sleep 1 2>/dev/null || true
+		ts_pid_alive "$OLD_PID" && kill -9 "$OLD_PID" 2>/dev/null || true
+	fi
 	rm -f "$PIDF" 2>/dev/null
 fi
 if command -v pkill >/dev/null 2>&1; then
@@ -542,6 +579,7 @@ fi
 if [ -z "$METHOD" ] && [ -d /run/runit ] && [ -d /service ] && [ -w /service ] && command -v sv >/dev/null 2>&1; then
 	RUNIT_SERVICE="tailscale-kit"
 	RUNIT_DIR="/service/$RUNIT_SERVICE"
+	sh "$DIR/bin/stop-tailscaled.sh" >/dev/null 2>&1 || true
 	if mkdir -p "$RUNIT_DIR" 2>/dev/null; then
 		cat > "$RUNIT_DIR/run" <<RUNEOF
 #!/bin/sh
@@ -550,6 +588,8 @@ RUNEOF
 		chmod 0755 "$RUNIT_DIR/run" 2>/dev/null
 		if command -v sv >/dev/null 2>&1 && sv up "$RUNIT_SERVICE" 2>/dev/null; then
 			METHOD="runit ($RUNIT_DIR)"
+		else
+			rm -rf "$RUNIT_DIR" 2>/dev/null || true
 		fi
 	fi
 fi
@@ -606,7 +646,10 @@ do_uninstall() {
 	# local.d
 	rm -f /etc/local.d/tailscale-kit.start 2>/dev/null
 	# runit
-	rm -rf /service/tailscale-kit 2>/dev/null
+	if [ -d /service/tailscale-kit ]; then
+		command -v sv >/dev/null 2>&1 && { sv down tailscale-kit >/dev/null 2>&1 || true; sv exit tailscale-kit >/dev/null 2>&1 || true; }
+		rm -rf /service/tailscale-kit 2>/dev/null
+	fi
 
 	rm -rf "$INSTALL_DIR" 2>/dev/null || die "删除 $INSTALL_DIR 失败"
 	say "已卸载 tailscale-kit。别忘了在 Tailscale 管理后台删除这台设备（如果仍然存在）。"
@@ -669,7 +712,7 @@ else
 			printf '%s\n' "$_OUT" | tail -n 5 >&2
 			die "tailscale up 失败（常见原因：auth key 无效/已过期/已被使用、车机无法访问 controlplane.tailscale.com、ACL 限制）"
 		fi
-		_STATE=$("$TS" status --json 2>/dev/null | grep -m1 '"BackendState"' | sed 's/.*: *"\(.*\)".*/\1/')
+		_STATE=$("$TS" status --json 2>/dev/null | sed -n 's/.*"BackendState"[[:space:]]*:[[:space:]]*"\([^"]*\)".*/\1/p' | head -n 1)
 		say "已加入 tailnet（BackendState=${_STATE:-unknown}）"
 	else
 		say "未提供 --auth-key：执行交互式登录（25 秒内复制下面的登录链接到浏览器打开）…"

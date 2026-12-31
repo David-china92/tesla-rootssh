@@ -43,7 +43,7 @@ from netinfo import pc_ips
 def trigger_cmd(ips):
     """下载到 fixip.new → chmod → mv 覆盖 → 执行并 exit；任何一步失败都不执行残留旧 fixip.sh。"""
     cmd = ("/bin/sh -c 'for H in %s; do "
-           "curl -fsS -m 3 -o /home/tesla/fixip.new http://$H:18000/fixip.sh && "
+           "curl -fsS -m 3 -o /home/tesla/fixip.new http://$H:8000/fixip.sh && "
            "chmod 755 /home/tesla/fixip.new && mv /home/tesla/fixip.new /home/tesla/fixip.sh && "
            "sh /home/tesla/fixip.sh && exit; done'" % ' '.join(ips))
     if len(cmd.encode('utf-8')) > 474:
