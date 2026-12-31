@@ -367,12 +367,16 @@ def junc_writes(side_min=2):
 
 
 # ── fsd-cn 路口鸟瞰（纯 SSE2，不碰 xmm0 / 0x1b62，保留 UICarModel 0x68 校验）
-# 117 字节桩放在 PT_LOAD[11] 同页尾 0x2624a0..0x262515（剩余 2795 B）：
+# 245 字节尾桩放在 PT_LOAD[11] 同页尾 0x2624a0..0x262595（剩余 2667 B）：
 #   · +0x00 (0x2624a0): junc_update_hook（hook 0x140b22，5B 等长 jmp，保留原厂
 #     [ctx+0x250] 非空与 UICarModel 掩码 0x109 = Model 3/Y/Cybertruck 过滤；
 #     用 xmm1/xmm2 保留 apActiveGlow() 的 xmm0；回退补执行 cmp byte [rsp+0x17], 0
-#     恢复 ZF 后 jmp 0x140b27；side_min 立即数位于偏移 27）
-#   · +0x50 (0x2624f0): junc_setpose_hook（hook 0x13fb22，7B jmp + 2 NOP；仅当
+#     恢复 ZF 后 jmp 0x140b27；side_min 立即数位于偏移 27）。
+#     滞后防抖：状态 3 字节放在 PT_LOAD[5] 扩展 BSS 末 0x259ce0
+#     [0]=enter_cnt, [1]=exit_cnt, [2]=active；连续 6 帧满足条件才切入 0x13，
+#     进入后连续 15 帧不满足才退出（切到 0x13 期间持续保持），离开行驶态
+#     ([rsp+0x17]==0) 则立即复位退出，避免 1 帧抖动造成 19↔18 闪切。
+#   · +0xd0 (0x262570): junc_setpose_hook（hook 0x13fb22，7B jmp + 2 NOP；仅当
 #     tgt_pose == 0x13 或 cur_pose([r13+0x1b60]) == 0x13 时跳回 0x13f765 绕过
 #     QElapsedTimer 冷却，不读写 FSD_CN_STATE 或 mPose+2）
 FSD_CN_JUNC_HASH = "7c81aa79a523f2b76c7a695b6c90e804b565307be44c691da8a809f27c89aa66"
@@ -381,16 +385,22 @@ FSD_CN_JUNC_HI = 0x13fb55   # VA 0x140b55 - 0x1000 (5104 B)
 FSD_CN_JUNC_KEYHEAD = "498b850807000048"
 FSD_CN_JUNC_VA = FSD_CN_CODE + FSD_CN_CODE_SIZE  # 0x2624a0
 FSD_CN_JUNC_IMM = 27
-FSD_CN_JUNC_SIZE = 117
+FSD_CN_JUNC_STATE = FSD_CN_STATE + FSD_CN_STATE_SIZE  # 0x259ce0 (RW BSS 尾，扩展 16 B)
+FSD_CN_JUNC_STATE_SIZE = 16
+FSD_CN_JUNC_ENTER_N = 6      # 连续满足 6 帧（~100ms @60Hz）才切入 0x13
+FSD_CN_JUNC_EXIT_N = 15      # 进入后连续 15 帧（~250ms）不满足才退出
+FSD_CN_JUNC_SIZE = 245
 FSD_CN_JUNC_CODE_B64 = (
-    "SYuFCAcAAEiFwHQ6gLj0KwAAA3Uxg7iELAAAA3wo8w8QiCgsAAAPV9IPL8p2GLoAAMhBZg9u0g8v"
-    "ynMKvhMAAADpa+Ht/4B8JBcA6Tfm7f+DfCQcEw+EatLt/0GDvWAbAAATD4Rc0u3/TY2l8BsAAOkU"
-    "1u3/"
+    "SYuFCAcAAEiFwHRjgLj0KwAAA3Vag7iELAAAAnxR8w8QiCgsAAAPV9IPL8p2QboAAMhBZg9u"
+    "0g8vynMzTI0d/Xf//0GAewIAdR1BD7YD/8CD+AZzBUGIA+tUZkHHAwAAQcZDAgHrUWZBxwMA"
+    "AOtJTI0dynf//0GAewIAdCmAfCQXAHQSQQ+2QwH/wIP4D3MGQYhDAesiQcZDAQBBxkMCAEHG"
+    "AwDrCGZBxwMAAOsAgHwkFwDpz+Xt/74TAAAA6e/g7f9mLg8fhAAAAAAADx9AAIN8JBwTD4Tq"
+    "0e3/QYO9YBsAABMPhNzR7f9NjaXwGwAA6ZTV7f8="
 )
 # (va, orig_hex, new_hex)
 FSD_CN_JUNC_TRAMPOLINES = [
     (0x140b22, "807c241700", "e979191200"),
-    (0x13fb22, "4d8da5f01b0000", "e9c92912009090"),
+    (0x13fb22, "4d8da5f01b0000", "e9492a12009090"),
 ]
 # 0x140ae5..0x140b22 原厂 [ctx+0x250] 非空 + UICarModel (vtable 0x68, 掩码 0x109) 校验字节
 FSD_CN_JUNC_UICAR_VA = 0x140ae5

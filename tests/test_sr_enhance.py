@@ -433,6 +433,12 @@ class TestOfflineFsdPatch(unittest.TestCase):
             self.assertEqual(last_j[1], 5)
             self.assertEqual(last_j[5], SR.FSD_CN_CODE + SR.FSD_CN_CODE_SIZE + LSD.FSD_CN_JUNC_SIZE - SR.FSD_CN_PH)
             self.assertEqual(last_j[6], last_j[5])
+            rw_j = hs_j[5]
+            self.assertEqual(rw_j[0], 1)
+            self.assertEqual(rw_j[3] + rw_j[6],
+                             SR.FSD_CN_STATE + SR.FSD_CN_STATE_SIZE + LSD.FSD_CN_JUNC_STATE_SIZE)
+            self.assertLessEqual(SR.FSD_CN_STATE + SR.FSD_CN_STATE_SIZE + LSD.FSD_CN_JUNC_STATE_SIZE,
+                                 SR.FSD_CN_PH)
             segs_j = sorted(((h[3] & ~0xFFF), ((h[3] + h[6] + 0xFFF) & ~0xFFF))
                             for h in hs_j if h[0] == 1)
             for a, b in zip(segs_j, segs_j[1:]):
@@ -832,6 +838,9 @@ class TestJunctionCameraContract(unittest.TestCase):
         page_end = (code_end + 0xFFF) & ~0xFFF
         self.assertEqual(code_end, 0x2624A0)
         self.assertEqual(page_end - code_end, 2912)
+        self.assertLessEqual(LSD.FSD_CN_JUNC_SIZE, page_end - code_end)
+        self.assertEqual(LSD.FSD_CN_JUNC_STATE, SR.FSD_CN_STATE + SR.FSD_CN_STATE_SIZE)
+        self.assertLessEqual(LSD.FSD_CN_JUNC_STATE + LSD.FSD_CN_JUNC_STATE_SIZE, SR.FSD_CN_PH)
         for hook_va in (0x140AD9, 0x13FB22, 0x140651, 0x13F765):
             rel = code_end - (hook_va + 5)
             self.assertTrue(-0x80000000 <= rel <= 0x7FFFFFFF, hex(hook_va))
@@ -957,8 +966,14 @@ class TestJunctionCameraContract(unittest.TestCase):
         self.assertIn("cmp\tbyte ptr [rsp + 0x17], 0x0", r.stdout)
         self.assertIn("cmp\tdword ptr [rsp + 0x1c], 0x13", r.stdout)
         self.assertIn("cmp\tdword ptr [r13 + 0x1b60], 0x13", r.stdout)
+        # 滞后防抖（6 帧进 / 15 帧出）与 BSS 状态引用
+        self.assertIn("cmp\teax, 0x6", r.stdout)
+        self.assertIn("cmp\teax, 0xf", r.stdout)
+        self.assertIn("# 0x259ce0", r.stdout)
+        self.assertEqual(LSD.FSD_CN_JUNC_STATE + LSD.FSD_CN_JUNC_STATE_SIZE, 0x259cf0)
+        self.assertLessEqual(LSD.FSD_CN_JUNC_SIZE, 0x263000 - 0x2624a0)
         # Check exact rel32 jump targets inside stub
-        targets = {0x2624e1: 0x140651, 0x2624eb: 0x140b27, 0x2624f5: 0x13f765, 0x262503: 0x13f765, 0x262510: 0x13fb29}
+        targets = {0x26255d: 0x140651, 0x262553: 0x140b27, 0x262575: 0x13f765, 0x262583: 0x13f765, 0x262590: 0x13fb29}
         for va, bs, _txt in ins:
             if va in targets:
                 if bs[0] == 0xE9:

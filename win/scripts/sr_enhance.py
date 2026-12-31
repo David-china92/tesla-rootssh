@@ -70,10 +70,10 @@ FSD_CN_CODE_SIZE = LSD.FSD_CN_CODE_SIZE
 FSD_CN_STATE_SIZE = LSD.FSD_CN_STATE_SIZE
 FSD_CN_LIB_NEW_SIZE = FSD_CN_CODE + FSD_CN_CODE_SIZE
 FSD_CN_ZIP_NEW_SIZE = 125466891
-FSD_CN_LIB_JUNC_NEW_SIZE = FSD_CN_LIB_NEW_SIZE + LSD.FSD_CN_JUNC_SIZE  # 2 499 861
+FSD_CN_LIB_JUNC_NEW_SIZE = FSD_CN_LIB_NEW_SIZE + LSD.FSD_CN_JUNC_SIZE  # 2 499 989
 FSD_CN_NEW_LIB = "67b33ce44ce2ed502bf35a9f725c759804360887af1fca46898005e7cd72a4e5"
-FSD_CN_NEW_LIB_SIDE2 = "e8d40a967aba6cb063e6d25b89b7e2e6a03703cf8054e673b56fa71baaf10c66"
-FSD_CN_NEW_LIB_SIDE3 = "d9376f392c5b74dcafc3a3cd2575139959022dab0629db941b0acb00b79f2f32"
+FSD_CN_NEW_LIB_SIDE2 = "27dd2be03783e0b771aedecfce19d2b9cc51e647517d462e5d2a0abd87700bd5"
+FSD_CN_NEW_LIB_SIDE3 = "1db08cb44f317047d1d2f882487baadacae5a288377d69a736027e5a7bb5979a"
 
 # 上游 _build_ca.py 的 dd 补丁（文件偏移 + 原字节 + 新字节）
 DDPATCH = [
@@ -209,6 +209,7 @@ PROFILE_FSD_CN = _mk_profile(
     junc_hash=LSD.FSD_CN_JUNC_HASH, junc_lo=LSD.FSD_CN_JUNC_LO, junc_hi=LSD.FSD_CN_JUNC_HI,
     junc_keyhead=LSD.FSD_CN_JUNC_KEYHEAD, junc_va=LSD.FSD_CN_JUNC_VA, junc_off=LSD.FSD_CN_JUNC_VA,
     junc_imm=LSD.FSD_CN_JUNC_IMM, junc_size=LSD.FSD_CN_JUNC_SIZE, junc_tail=True,
+    junc_state_size=LSD.FSD_CN_JUNC_STATE_SIZE,
     junc_writes=LSD.fsd_cn_junc_writes,
     junc_trampolines=[(va - 0x1000, newhex) for va, _oldhex, newhex in LSD.FSD_CN_JUNC_TRAMPOLINES],
     junc_new_size=FSD_CN_LIB_JUNC_NEW_SIZE,
@@ -358,7 +359,9 @@ def _elf_writes(head, size, profile=None, side=0):
     p = _profile(profile)
     PH_, CODE_, STATE_ = p["ph"], p["code"], p["state"]
     CODE_SIZE_, STATE_SIZE_ = p["code_size"], p["state_size"]
-    tail_extra = p.get("junc_size", 0) if (side and p.get("junc") and p.get("junc_tail")) else 0
+    junc_active = bool(side and p.get("junc") and p.get("junc_tail"))
+    tail_extra = p.get("junc_size", 0) if junc_active else 0
+    state_extra = p.get("junc_state_size", 0) if junc_active else 0
     code = p["code_bytes"]()
     if len(code) != CODE_SIZE_:
         raise ValueError("代码页长度不符：%d != %d" % (len(code), CODE_SIZE_))
@@ -373,7 +376,7 @@ def _elf_writes(head, size, profile=None, side=0):
         raise ValueError("段表超出已取回的头部（%d 字节）" % len(head))
     headers = [list(ph.unpack_from(head, e_phoff + i * ph.size)) for i in range(e_phnum)]
     hsize = (e_phnum + 1) * ph.size
-    if not (size < PH_ and PH_ + hsize <= CODE_ and 0 < STATE_SIZE_ <= PH_ - STATE_):
+    if not (size < PH_ and PH_ + hsize <= CODE_ and 0 < STATE_SIZE_ + state_extra <= PH_ - STATE_):
         raise ValueError("段表/代码页布局超出预期（文件 %d 字节）" % size)
     if tail_extra and CODE_ + CODE_SIZE_ + tail_extra > ((CODE_ + CODE_SIZE_ + 0xFFF) & ~0xFFF):
         raise ValueError("路口鸟瞰尾桩超出代码页末尾页界")
@@ -383,7 +386,7 @@ def _elf_writes(head, size, profile=None, side=0):
         raise ValueError("最后一个 PT_LOAD 不是 RW")
     if rw[3] + rw[6] != STATE_:
         raise ValueError("RW 段尾 0x%x 与 .state 0x%x 不符" % (rw[3] + rw[6], STATE_))
-    rw[6] += STATE_SIZE_
+    rw[6] += STATE_SIZE_ + state_extra
     code_span = CODE_ + CODE_SIZE_ + tail_extra - PH_
     headers.append([1, 5, PH_, PH_, PH_, code_span, code_span, 4096])
     table = b"".join(ph.pack(*h) for h in headers)

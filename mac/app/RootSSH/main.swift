@@ -1752,7 +1752,7 @@ struct MCUView: View {
                              + "构建全程 apviz 照常跑，仅最后换挂载那几秒是停的。"
                              + "路口鸟瞰：左右车道数之和 ≥ 门限且停止线距离 0~25 m 时切 SR 鸟瞰视角（pose 0x13）；"
                              + "原构建打 3 块代码（0x141b10 决策块 + 两处跳板），"
-                             + "fsd-cn 构建使用纯 SSE2 尾桩（0x2624a0，117 B + 两处跳板，保留 UICarModel 校验，覆盖 Model 3 / Y / Cybertruck）；"
+                             + "fsd-cn 构建使用纯 SSE2 尾桩（0x2624a0，245 B + 两处跳板，6 帧进/15 帧出滞后防抖，保留 UICarModel 校验，覆盖 Model 3 / Y / Cybertruck）；"
                              + "其余不支持该能力的构建（junc_supported=false）会自动跳过。")
                             .font(.caption).foregroundStyle(.secondary)
 
