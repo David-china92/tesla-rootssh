@@ -178,10 +178,17 @@ def read_live():
     return vals, None
 
 
+_VIN_KEYS = frozenset(("VIN", "VAPI_APESETTINGSVIN", "VAPI_APEBACKUPSETTINGSVIN"))
+
+
 def vehicle_id(vals):
-    """只使用已有数据中明确标注的 VIN，不推断车型或用配置值代替身份。"""
+    """只使用已有数据中明确标注的 VIN，不推断车型或用配置值代替身份。
+
+    实车 ldvs（2026.26.200.11 fsd-cn）的 VIN 字段是
+    VAPI_apeSettingsVIN 与 VAPI_apeBackupSettingsVIN。
+    """
     vins = {_unquote_lv(v).upper() for k, v in (vals or {}).items()
-            if k.upper() == "VIN" or k.upper().endswith("_VIN")}
+            if k.upper() in _VIN_KEYS or k.upper().endswith("_VIN")}
     if len(vins) != 1:
         return None
     vin = vins.pop()

@@ -142,6 +142,24 @@ class ConfigTests(unittest.TestCase):
         self.assertEqual(data["TWO"], "a,b")
         self.assertTrue(self.snapshot(data)["items"][0]["editable"])
 
+    def test_real_car_vin_fields_and_unrelated_vin_like_keys(self):
+        vin_hash = config.vehicle_id({"VIN": A})
+        for fields in ({"VAPI_apeSettingsVIN": A},
+                       {"VAPI_apeBackupSettingsVIN": A},
+                       {"VAPI_apeSettingsVIN": A, "VAPI_apeBackupSettingsVIN": A}):
+            self.assertEqual(config.vehicle_id(fields), vin_hash)
+        self.assertFalse(config.vehicle_id({"VAPI_apeSettingsVIN": A,
+                                            "VAPI_apeBackupSettingsVIN": B}))
+        self.assertFalse(config.vehicle_id({"VAPI_apeSettingsVIN": "bad"}))
+        self.assertFalse(config.vehicle_id({"FEATURE_allowVinInChargingTelemetry": "true",
+                                            "GUI_vinClipAssociation": "false"}))
+        r = self.snapshot({"VAPI_apeSettingsVIN": A,
+                           "VAPI_apeBackupSettingsVIN": A, "ONE": "true"})
+        self.assertEqual(r["vehicle"], vin_hash)
+        self.assertEqual(r["editable"], 1)
+        self.assertEqual(r["changed"], 0)
+        self.assertNotIn(A, Path(config.initial_path(vin_hash)).read_text())
+
     def test_later_keys_do_not_replace_primary(self):
         d = self.snapshot({"VIN": A, "ONE": "true"})
         primary = Path(config.initial_path(d["vehicle"]))
