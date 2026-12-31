@@ -39,6 +39,8 @@ internal static class PageFiles
         string? openedFile = null;
         int generation = 0;
         bool saving = false;
+        bool reading = false;
+        string savedText = "";
         string newline = "\n";
         var root = new Panel { Dock = DockStyle.Fill, BackColor = Ui.Bg };
         int y = 12;
@@ -86,78 +88,128 @@ internal static class PageFiles
 
         void SetStatus(string t) => status.Text = t;
 
-        void InvalidateEditor()
+        bool ConfirmDiscard()
         {
-            generation++;
-            openedFile = null;
-            save.Enabled = revert.Enabled = false;
-            editor.ReadOnly = true;
-            opened.Text = "未打开文件";
+            if (openedFile == null || editor.Text == savedText) return true;
+            return MessageBox.Show(root, $"「{openedFile}」有未保存的修改。要放弃这些修改吗？",
+                "未保存的修改", MessageBoxButtons.YesNo, MessageBoxIcon.Warning,
+                MessageBoxDefaultButton.Button2) == DialogResult.Yes;
         }
-        InvalidateEditor();
+
+        void UpdateEditor()
+        {
+            bool active = !reading && !saving && openedFile != null;
+            editor.ReadOnly = !active;
+            save.Enabled = revert.Enabled = active;
+            upload.Enabled = !reading && !saving;
+        }
+
+        void ClearEditor()
+        {
+            openedFile = null;
+            editor.Text = savedText = "";
+            opened.Text = "未打开文件";
+            UpdateEditor();
+        }
+        ClearEditor();
+
+        int BeginRead()
+        {
+            reading = true;
+            UpdateEditor();
+            return ++generation;
+        }
+
+        void EndRead(int request)
+        {
+            if (root.IsDisposed || request != generation) return;
+            reading = false;
+            path.Text = curPath;
+            if (openedFile != null)
+            {
+                foreach (ListViewItem entry in list.Items)
+                    entry.Selected = entry.Tag is string filename &&
+                        curPath.TrimEnd('/') + "/" + filename == openedFile;
+            }
+            UpdateEditor();
+        }
 
         async void LoadDir()
         {
             if (saving) return;
-            InvalidateEditor();
-            var request = generation;
             var p = path.Text;
             if (p != p.Trim()) { SetStatus("路径首尾有空格，请确认后重新输入"); return; }
             if (p == "") p = "/";
-            list.Items.Clear();
-            SetStatus("读取中…");
-            var (rc, o) = await Backend.SshRunAsync($"ls -la {Shq(p)} 2>&1", 20000);
-            if (request != generation || root.IsDisposed) return;
-            list.Items.Clear();
-            if (rc != 0 || o.Contains("Permission denied") || o.Contains("Connection refused") || o.Contains("No such file"))
+            var request = BeginRead();
+            try
             {
-                var msg = o.Replace("\r", "").Split('\n').FirstOrDefault(l => l.Trim() != "") ?? "";
-                SetStatus(rc == 124 ? "读取超时（隧道未连通？）" : "读取失败（检查隧道是否连通）");
-                if (msg.Length > 0) SetStatus("读取失败：" + msg.Trim());
-                return;
-            }
-            var seen = new HashSet<string>(StringComparer.Ordinal);
-            int skipped = 0;
-            foreach (var raw in o.Split('\n'))
-            {
-                if (raw == "" || raw.StartsWith("total ")) continue;
-                if (!TryEntry(raw, out var name, out var size, out var isDir))
-                { skipped++; continue; }
-                if (!seen.Add(name))
+                SetStatus("读取中…");
+                var (rc, o) = await Backend.SshRunAsync($"ls -la {Shq(p)} 2>&1", 20000);
+                if (request != generation || root.IsDisposed) return;
+                if (rc != 0 || o.Contains("Permission denied") || o.Contains("Connection refused") || o.Contains("No such file"))
                 {
-                    list.Items.Clear();
-                    SetStatus("存在重复名称，已停止加载以免误选");
+                    var msg = o.Replace("\r", "").Split('\n').FirstOrDefault(l => l.Trim() != "") ?? "";
+                    SetStatus(rc == 124 ? "读取超时（隧道未连通？）" : "读取失败（检查隧道是否连通）");
+                    if (msg.Length > 0) SetStatus("读取失败：" + msg.Trim());
                     return;
                 }
-                var it = new ListViewItem(new[] { name, isDir ? "目录" : "文件", size });
-                it.Tag = name;
-                list.Items.Add(it);
+                var entries = new List<ListViewItem>();
+                var seen = new HashSet<string>(StringComparer.Ordinal);
+                int skipped = 0;
+                foreach (var raw in o.Split('\n'))
+                {
+                    if (raw == "" || raw.StartsWith("total ")) continue;
+                    if (!TryEntry(raw, out var name, out var size, out var isDir))
+                    { skipped++; continue; }
+                    if (!seen.Add(name))
+                    {
+                        SetStatus("存在重复名称，已停止加载以免误选");
+                        return;
+                    }
+                    var it = new ListViewItem(new[] { name, isDir ? "目录" : "文件", size });
+                    it.Tag = name;
+                    entries.Add(it);
+                }
+                bool keepOpen = openedFile != null && entries.Any(it => it.SubItems[1].Text == "文件"
+                    && p.TrimEnd('/') + "/" + it.Text == openedFile);
+                if (!keepOpen)
+                {
+                    if (!ConfirmDiscard()) { SetStatus("已保留当前文件和修改"); return; }
+                    ClearEditor();
+                }
+                list.Items.Clear();
+                list.Items.AddRange(entries.ToArray());
+                curPath = p;
+                SetStatus($"{list.Items.Count} 项" + (skipped > 0 ? $"，忽略 {skipped} 行目录元数据或无法确认的条目" : ""));
             }
-            curPath = p;
-            SetStatus($"{list.Items.Count} 项" + (skipped > 0 ? $"，忽略 {skipped} 行目录元数据或无法确认的条目" : ""));
+            finally { EndRead(request); }
         }
 
         async void OpenFile(string name)
         {
             var full = curPath.TrimEnd('/') + "/" + name;
             if (saving) return;
-            InvalidateEditor();
-            var request = generation;
-            SetStatus("载入中…");
-            var (rc, o) = await Backend.SshRunAsync($"cat {Shq(full)}", 30000, fileContent: true);
-            if (request != generation || root.IsDisposed) return;
-            if (rc != 0 || o.Contains('\0') || o.Contains('\uFFFD') || o.Length > 2_000_000)
-            { SetStatus("读取失败或无法无损编辑，请用导出"); return; }
-            var text = o.Replace("\r\n", "\n");
-            newline = o.Contains("\r\n") ? "\r\n" : "\n";
-            if (text.Contains('\r') || text.Replace("\n", newline) != o)
-            { SetStatus("文件含混合换行，已禁止保存"); return; }
-            editor.Text = text.Replace("\n", "\r\n");
-            openedFile = full;
-            opened.Text = "已打开：" + full;
-            editor.ReadOnly = false;
-            save.Enabled = revert.Enabled = true;
-            SetStatus($"{Encoding.UTF8.GetByteCount(o)} 字节");
+            var request = BeginRead();
+            try
+            {
+                SetStatus("载入中…");
+                var (rc, o) = await Backend.SshRunAsync($"cat {Shq(full)}", 30000, fileContent: true);
+                if (request != generation || root.IsDisposed) return;
+                if (rc != 0 || o.Contains('\0') || o.Contains('\uFFFD') || o.Length > 2_000_000)
+                { SetStatus("读取失败或无法无损编辑，请用导出"); return; }
+                var text = o.Replace("\r\n", "\n");
+                var fileNewline = o.Contains("\r\n") ? "\r\n" : "\n";
+                if (text.Contains('\r') || text.Replace("\n", fileNewline) != o)
+                { SetStatus("文件含混合换行，已禁止保存"); return; }
+                if (!ConfirmDiscard()) { SetStatus("已保留当前文件和修改"); return; }
+                newline = fileNewline;
+                editor.Text = text.Replace("\n", "\r\n");
+                savedText = editor.Text;
+                openedFile = full;
+                opened.Text = "已打开：" + full;
+                SetStatus($"{Encoding.UTF8.GetByteCount(o)} 字节");
+            }
+            finally { EndRead(request); }
         }
 
         up.Click += (s, e) =>
@@ -186,11 +238,10 @@ internal static class PageFiles
 
         save.Click += async (s, e) =>
         {
-            if (saving || openedFile == null) { SetStatus("先双击打开一个文件"); return; }
+            if (saving || reading || openedFile == null) { SetStatus("先双击打开一个文件"); return; }
             if (!ServiceMgr.PortUp(2200)) { SetStatus("隧道未连通"); return; }
             saving = true;
-            save.Enabled = revert.Enabled = false;
-            editor.ReadOnly = true;
+            UpdateEditor();
             SetStatus("保存中…");
             var tmp = Path.Combine(Path.GetTempPath(), "trs_edit_" + Guid.NewGuid().ToString("N") + ".txt");
             try
@@ -200,14 +251,14 @@ internal static class PageFiles
                 if (rc != 0) { SetStatus("上传失败：" + o.Trim()); return; }
                 var cmd = $"cp -a {Shq(openedFile)} {Shq(openedFile + ".bak")} 2>/dev/null && mv -f {Shq(openedFile + ".trs_new")} {Shq(openedFile)} && echo __OK__";
                 var (rc2, o2) = await Backend.SshRunAsync(cmd, 30000);
+                if (rc2 == 0 && o2.Contains("__OK__")) savedText = editor.Text;
                 SetStatus(rc2 == 0 && o2.Contains("__OK__") ? "已保存（原文件备份为 .bak）" : "保存失败：" + o2.Trim());
             }
             catch (Exception ex) { SetStatus("保存失败：" + ex.Message); }
             finally
             {
                 saving = false;
-                save.Enabled = revert.Enabled = openedFile != null;
-                editor.ReadOnly = openedFile == null;
+                if (!root.IsDisposed) UpdateEditor();
                 try { File.Delete(tmp); } catch (IOException) { }
             }
         };
@@ -215,19 +266,22 @@ internal static class PageFiles
         revert.Click += async (s, e) =>
         {
             if (openedFile == null) { SetStatus("先打开文件"); return; }
-            if (saving) return;
+            if (reading || saving || !ConfirmDiscard()) return;
             saving = true;
-            save.Enabled = revert.Enabled = false;
-            editor.ReadOnly = true;
+            UpdateEditor();
             var request = generation;
             var (rc, o) = await Backend.SshRunAsync(
                 $"if [ -f {Shq(openedFile + ".bak")} ]; then cp -a {Shq(openedFile + ".bak")} {Shq(openedFile)} && echo __OK__; else echo __NOBAK__; fi", 30000);
             if (request != generation || root.IsDisposed) return;
             saving = false;
-            editor.ReadOnly = false;
-            save.Enabled = revert.Enabled = true;
-            SetStatus(rc == 0 && o.Contains("__OK__") ? "已还原 .bak" : "还原失败，请检查备份");
-            if (rc == 0 && o.Contains("__OK__")) OpenFile(Path.GetFileName(openedFile));
+            UpdateEditor();
+            if (rc == 0 && o.Contains("__OK__"))
+            {
+                var name = Path.GetFileName(openedFile);
+                ClearEditor();
+                OpenFile(name);
+            }
+            else SetStatus("还原失败，请检查备份");
         };
 
         export.Click += (s, e) =>

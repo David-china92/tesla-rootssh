@@ -127,12 +127,14 @@ final class Backend: ObservableObject {
 
     // 文件管理
     @Published var files: [FileEntry] = []
-    @Published var filePath = "/"
+    @Published var filePath = "/home/tesla"
     @Published var fileMsg = ""
     @Published var fileText = ""
     @Published private(set) var openedPath: String?
     @Published private(set) var savingFile = false
+    @Published private(set) var readingFiles = false
     private var fileRequest = UUID()
+    private var hasUnconfirmedDraft = false
     private var openedOriginal: Data?
     private var refreshingStatus = false
 
@@ -777,19 +779,27 @@ extension Backend {
     }
 
     // MARK: 文件管理
+    private func canReplaceFileText() -> Bool {
+        let edited = openedOriginal.map { !$0.elementsEqual(fileText.utf8) } ?? false
+        guard edited || hasUnconfirmedDraft else { return true }
+        return confirmDedicated(title: "放弃未保存的修改？",
+                                text: "编辑器里的修改尚未确认保存。取消后会保留当前内容。",
+                                okTitle: "放弃修改")
+    }
+
     func listFiles(_ path: String) async {
         guard !savingFile else { return }
         let request = UUID()
         fileRequest = request
-        filePath = path
-        files = []
+        readingFiles = true
+        defer { if fileRequest == request { readingFiles = false } }
         let inner = "cd \(Backend.q(path)) 2>/dev/null && for f in * .*; do " +
             "case \"$f\" in .|..) continue;; esac; [ -e \"$f\" ] || continue; " +
             "if [ -d \"$f\" ]; then t=d; else t=f; fi; " +
             "sz=$(wc -c <\"$f\" 2>/dev/null); echo \"$t|$sz|$f\"; done"
         let (rc, o) = await ssh(inner)
         guard fileRequest == request else { return }
-        guard rc == 0 else { fileMsg = "无法进入 \(path)"; files = []; return }
+        guard rc == 0 else { fileMsg = "无法进入 \(path)，已保留当前目录"; return }
         var out: [FileEntry] = []
         var p = path
         if !p.hasSuffix("/") { p += "/" }
@@ -803,11 +813,16 @@ extension Backend {
             out.append(FileEntry(name: name, path: p + name, isDir: isDir, size: sz, mode: "", mtime: nil))
         }
         out.sort { ($0.isDir ? 0 : 1, $0.name) < ($1.isDir ? 0 : 1, $1.name) }
-        if let openedPath, !out.contains(where: { $0.path == openedPath }) {
+        if let openedPath, !out.contains(where: { $0.path == openedPath && !$0.isDir }) {
+            guard canReplaceFileText(), fileRequest == request else {
+                fileMsg = "已保留当前文件和未保存的修改"
+                return
+            }
             self.openedPath = nil
             openedOriginal = nil
             fileText = ""
         }
+        filePath = path
         files = out
         fileMsg = "\(path)（\(out.count) 项）"
     }
@@ -816,20 +831,24 @@ extension Backend {
         guard !savingFile else { return }
         let request = UUID()
         fileRequest = request
-        openedPath = nil
-        openedOriginal = nil
-        fileText = ""
+        readingFiles = true
+        defer { if fileRequest == request { readingFiles = false } }
         fileMsg = "正在读取文件…"
         let (rc, o) = await ssh("stat -c '%s' \(Backend.q(path)) 2>/dev/null; echo __CUT__; cat \(Backend.q(path))")
         guard fileRequest == request else { return }
         guard rc == 0, let split = o.range(of: "__CUT__\n"),
               let size = Int(o[..<split.lowerBound].trimmingCharacters(in: .whitespacesAndNewlines)) else {
-            fileMsg = "读取失败，已禁止保存"; return
+            fileMsg = "读取失败，已保留编辑器原有内容"; return
         }
         let body = String(o[split.upperBound...])
         guard size <= 2_000_000, size == body.utf8.count, !body.utf8.contains(0) else {
             fileMsg = "超出编辑限制或内容不完整，请用导出"; return
         }
+        guard canReplaceFileText(), fileRequest == request else {
+            fileMsg = "已保留未保存的修改"
+            return
+        }
+        hasUnconfirmedDraft = false
         openedPath = path
         openedOriginal = Data(body.utf8)
         fileText = body
@@ -837,7 +856,7 @@ extension Backend {
     }
 
     func saveFile(_ path: String) async {
-        guard openedPath == path, let original = openedOriginal, !savingFile else { fileMsg = "请先打开目标文件"; return }
+        guard openedPath == path, let original = openedOriginal, !savingFile, !readingFiles else { fileMsg = "请先打开目标文件"; return }
         savingFile = true
         defer { savingFile = false }
         // 成功后清理临时原件。中断时保留独立的只读原件，重试不会覆盖它。
@@ -855,6 +874,7 @@ extension Backend {
         guard rc == 0 else {
             openedPath = nil
             openedOriginal = nil
+            hasUnconfirmedDraft = true
             fileMsg = "保存未确认，请先核对文件。原文保留在 \(recovery.path)"
             return
         }
@@ -1719,22 +1739,22 @@ struct FilesView: View {
                 .font(.subheadline).foregroundStyle(.secondary)
             HStack(spacing: 8) {
                 Button("↑ 上一级") { up() }
-                Button("刷新") { Task { await backend.listFiles(backend.filePath) } }
+                Button("刷新") { browse(backend.filePath) }
                 TextField("路径，如 /home/tesla", text: $pathField)
                     .textFieldStyle(.roundedBorder)
-                    .onSubmit { Task { await backend.listFiles(pathField) } }
-                Button("前往") { Task { await backend.listFiles(pathField) } }
+                    .onSubmit { browse(pathField) }
+                Button("前往") { browse(pathField) }
             }
             HStack(spacing: 8) {
                 Text("常用：").foregroundStyle(.secondary)
                 ForEach(["/", "/home/tesla", "/etc", "/usr/local/bin", "/tmp"], id: \.self) { p in
-                    Button(p) { pathField = p; Task { await backend.listFiles(p) } }.controlSize(.small)
+                    Button(p) { browse(p) }.controlSize(.small)
                 }
                 Spacer()
                 Button("导出选中") {
                     if let f = selectedFile, !f.isDir { Task { await backend.exportFile(f.path) } }
                 }.disabled((selectedFile?.isDir ?? true))
-                Button("上传文件…") { upload() }
+                Button("上传文件…") { upload() }.disabled(backend.readingFiles || backend.savingFile)
             }
             Text(backend.fileMsg).font(.caption).foregroundStyle(.secondary).textSelection(.enabled)
             HSplitView {
@@ -1750,30 +1770,47 @@ struct FilesView: View {
                         Spacer()
                         Button("保存") {
                             if let f = selectedFile, !f.isDir { Task { await backend.saveFile(f.path) } }
-                        }.disabled(backend.savingFile || backend.openedPath == nil || selectedFile?.path != backend.openedPath)
+                        }.disabled(backend.readingFiles || backend.savingFile || backend.openedPath == nil || selectedFile?.path != backend.openedPath)
                             .controlSize(.small)
                     }.padding(6)
                     Divider()
                     TextEditor(text: $backend.fileText)
-                        .disabled(backend.openedPath == nil || backend.openedPath != selectedFile?.path || backend.savingFile)
+                        .disabled(backend.readingFiles || backend.openedPath == nil || backend.openedPath != selectedFile?.path || backend.savingFile)
                         .font(.system(.body, design: .monospaced))
                 }
                 .frame(minWidth: 420)
             }
         }
         .padding(20)
-        .onAppear { Task { await backend.listFiles(pathField) } }
+        .onAppear {
+            pathField = backend.filePath
+            selID = backend.openedPath
+            if backend.files.isEmpty && !backend.readingFiles { browse(backend.filePath) }
+        }
+    }
+
+    private func browse(_ path: String) {
+        Task {
+            await backend.listFiles(path)
+            guard !backend.readingFiles else { return }
+            pathField = backend.filePath
+            selID = backend.openedPath
+        }
     }
 
     private func up() {
         let par = (backend.filePath as NSString).deletingLastPathComponent
         let np = par.isEmpty ? "/" : par
-        pathField = np
-        Task { await backend.listFiles(np) }
+        browse(np)
     }
     private func open(_ f: FileEntry) {
-        if f.isDir { pathField = f.path; Task { await backend.listFiles(f.path) } }
-        else { Task { await backend.readFile(f.path) } }
+        if f.isDir { browse(f.path) }
+        else {
+            Task {
+                await backend.readFile(f.path)
+                if !backend.readingFiles { selID = backend.openedPath }
+            }
+        }
     }
     private func upload() {
         let p = NSOpenPanel(); p.allowsMultipleSelection = false
