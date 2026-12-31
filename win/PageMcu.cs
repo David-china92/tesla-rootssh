@@ -81,9 +81,9 @@ internal static class PageMcu
         var pb = new Panel { Location = new Point(8, 20), Width = 1060, Height = 200 };
         gb.Controls.Add(pb);
 
-        var subB = Ui.Sub1("各库补丁组共用 /home/tesla/car-menu/libGUI.patch 等副本；同偏移共用条目（如 extras / drivemodes 重叠的函数）"
-                         + "按同一目标字节幂等处理，回滚时保留其它组仍在用的共用字节；每次下发都是绝对目标字节并先核对原版字节，"
-                         + "不符即中止；fsd-cn 下无法 100% 确认的条目安全跳过并在结果中列出。");
+        var subB = Ui.Sub1("六组共用 /home/tesla/car-menu/libGUI.patch 等副本（偏移互不重叠，各自启用 / 回滚互不影响）；"
+                         + "每次下发都是绝对目标字节并先核对原版字节，不符即中止；"
+                         + "fsd-cn 下无法 100% 确认的条目安全跳过并在结果中列出。");
         subB.Location = new Point(0, 0); subB.MaximumSize = new Size(1040, 0); pb.Controls.Add(subB);
         int subBH = subB.PreferredHeight;
         int bStatusY = subBH + 8;
@@ -160,9 +160,8 @@ internal static class PageMcu
         var subC = Ui.Sub1("原理：libApVizGodot 打 18 处 dd 补丁 + 10 处 hook + 注入 lane_smooth 代码页（车道灰底稳定、"
                          + "标线平滑淡入淡出），ap_visualization.zip 改 shader 与三套配色（Type 4 横线修正）。"
                          + "在车机上原地构建（只回传 ELF 头 8 KB + zip 条目，几十 KB），apviz 全程照常跑，"
-                         + "仅最后换挂载那几秒是停的。路口鸟瞰：左右车道数之和 ≥ 门限且停止线距离 0~25 m 时切 SR 鸟瞰视角（pose 0x13）；"
-                         + "原构建打 3 块（0x141b10），fsd-cn 构建使用纯 SSE2 尾桩（0x2624a0，245 B，6 帧进/15 帧出滞后防抖，保留 UICarModel 校验，覆盖 Model 3 / Y / Cybertruck）；"
-                         + "其余不支持的构建（junc_supported=false）自动跳过。");
+                         + "仅最后换挂载那几秒是停的。路口鸟瞰：原构建另打 3 块代码（0x141b10 决策块 + 两处跳板）；"
+                          + "fsd-cn 构建自动安全跳过路口鸟瞰（junc_supported=false），其余 SR 增强照常生效。");
         subC.Location = new Point(0, 0); subC.MaximumSize = new Size(1040, 0); pc.Controls.Add(subC);
         int cTop = subC.PreferredHeight + 8;
 

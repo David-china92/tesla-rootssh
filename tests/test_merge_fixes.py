@@ -435,13 +435,17 @@ class TestM2M3M6Fixes(unittest.TestCase):
     def test_tesla_groups_keep_fsd_cn_offsets_and_sym_names(self):
         import tesla_groups
         by_id = {g["id"]: g for g in tesla_groups.GROUPS}
-        self.assertIn("extras", by_id)
-        self.assertIn("media", by_id)
+        # 本地独有 fullscreen 组（静态全屏 UI）保留在六组之后
+        self.assertEqual(list(by_id), ["vent", "theater", "drivemodes",
+                                       "otahide", "summon", "fsd", "fullscreen"])
         fsd = by_id["fsd"]["patches"]
-        # fsd-cn 实测偏移保留，同时带上 mangled 符号名供换构建时按 .dynsym 重定位
+        # B2：基础 off/old 保持原版构建，fsd-cn 的实测偏移放 per_build（带符号名供换构建重定位）
         has = [p for p in fsd if p["var"] == "CG" and "hasFSDControl" in p["sub"]][0]
-        self.assertEqual(has["off"], 57967088)
+        self.assertEqual(has["off"], 63995552)
         self.assertEqual(has.get("sym"), "_ZN12VehicleUtils13hasFSDControlEv")
+        self.assertEqual(has["per_build"]["fsd-cn"]["off"], 57967088)
+        self.assertEqual(car_patch._eff_patches("fsd", "default")[0]["off"], 63995552)
+        self.assertEqual(car_patch._eff_patches("fsd", "fsd-cn")[0]["off"], 57967088)
         for g in ("vent", "theater", "otahide", "fsd"):
             for p in by_id[g]["patches"]:
                 if "sym" in p:
@@ -901,38 +905,6 @@ class TestSync5e2e086(unittest.TestCase):
                 mock.patch.object(car_patch.mcu_mod, "_umount_all", return_value=(True, "left=0")):
             yield mem, enabled, calls
 
-    def test_media_only_does_not_misreport_otahide_and_shared_revert_is_safe(self):
-        layout = self._fsdcn_layout()
-        with self._lib_env(layout, []) as (mem, enabled, calls):
-            res = car_patch.apply_lib("media")
-            self.assertTrue(res["ok"], res)
-            media_pats = car_patch._eff_patches("media")
-            for p in media_pats:
-                self.assertEqual(mem[(p["var"], int(p["off"]))], p["new"].lower())
-            for p in media_pats[3:]:
-                self.assertEqual(len(p["new"]), 8)  # 共享 3 处统一为 4 字节
-            self.assertEqual(mem[("CG", 38158704)], "c3909090")
-            self.assertEqual(mem[("CG", 50403312)], "c3909090")
-            self.assertEqual(mem[("CG", 41744304)], "c3909090")
-
-            st = car_patch.status(["otahide", "media"])
-            self.assertTrue(st["ok"], st)
-            self.assertEqual(st["groups"]["media"]["state"], "on")
-            self.assertEqual(st["groups"]["otahide"]["state"], "off")
-
-            # 只开 media 时点回滚 otahide（UI 不应开放，直接调用也要安全）：
-            # 只保留共享字节、不写任何 dd，不截断 4B / 不留 0x90 破坏指令
-            before = dict(mem)
-            calls.clear()
-            rr = car_patch.revert_lib("otahide")
-            self.assertTrue(rr["ok"], rr)
-            self.assertFalse(any("dd of=" in c for c in calls), calls)
-            self.assertEqual(mem, before)
-            self.assertEqual(mem[("CG", 38158704)], "c3909090")
-            self.assertEqual(mem[("CG", 50403312)], "c3909090")
-            self.assertEqual(mem[("CG", 41744304)], "c3909090")
-            self.assertTrue(any("保留共用补丁字节" in s["step"] for s in rr["steps"]), rr)
-
     def test_layout_old_new_poison_is_avoided_and_poisoned_cache_ignored(self):
         ot = car_patch.BY_ID["otahide"]["patches"]
         saved = {}
@@ -951,7 +923,7 @@ class TestSync5e2e086(unittest.TestCase):
         def fake_sym(path, lay, sym, n=None):
             return sym_map[sym], None
 
-        # 复制 media 已先打的场景：读到的 old == entry_new/target new，必须从 media/extras 回查原厂 old
+        # 读到的 old 已是目标/入口补丁字节，且没有其它组可回查原厂 old → 宁可不落盘
         with mock.patch.object(car_patch, "_layout", return_value={}), \
                 mock.patch.object(car_patch, "_file_sizes", return_value={"CG": "100"}), \
                 mock.patch.object(car_patch.mcu_mod, "_elf_layout", return_value={}), \
@@ -959,15 +931,34 @@ class TestSync5e2e086(unittest.TestCase):
                 mock.patch.object(car_patch.mcu_mod, "_rd", return_value=b"\x00\x00\x00"), \
                 mock.patch.object(car_patch, "_save_layout", side_effect=fake_save):
             n, notes = car_patch._ensure_layout("otahide", ["CG"], force=True)
-        self.assertEqual(n, 4, (n, notes))
+        self.assertEqual(n, 1, (n, notes))
         m = saved["otahide"]["map"]
+        # 只有 canUpdate（old != target）能安全落盘；其余 3 处入口已被打过，不得写 old==new
+        self.assertEqual(list(m.keys()), [car_patch._pkey(ot[0])])
         self.assertEqual(m[car_patch._pkey(ot[0])]["old"], "41564155")
-        self.assertEqual(m[car_patch._pkey(ot[1])]["old"], "41574156")
-        self.assertEqual(m[car_patch._pkey(ot[2])]["old"], "55534889")
-        self.assertEqual(m[car_patch._pkey(ot[3])]["old"], "41554154")
         for key, hit in m.items():
             target = hit.get("new") or next(p["new"] for p in ot if car_patch._pkey(p) == key)
             self.assertNotEqual(hit["old"].lower(), target.lower(), key)
+        self.assertTrue(any("未缓存" in x for x in notes), notes)
+        # 同符号异长冲突目标（如 4B/5B/6B）同样不得被当成原厂 old 落盘
+        saved.clear()
+        fake_b = {"var": "CG", "off": 100, "old": "488d6424f8", "sym": "_Zfoo",
+                  "new": "b001c39090"}
+        fake_group2 = {"id": "otahide", "patches": [fake_b]}
+        with mock.patch.dict(car_patch.BY_ID, {"otahide": fake_group2}), \
+                mock.patch.object(car_patch, "GROUPS", [fake_group2]), \
+                mock.patch.object(car_patch, "KINDS", {"otahide": "lib"}), \
+                mock.patch.object(car_patch, "_layout", return_value={}), \
+                mock.patch.object(car_patch, "_file_sizes", return_value={"CG": "100"}), \
+                mock.patch.object(car_patch.mcu_mod, "_elf_layout", return_value={}), \
+                mock.patch.object(car_patch.mcu_mod, "_sym_off",
+                                  return_value=({"off": 500, "old": "b001c39090", "size": 10}, None)), \
+                mock.patch.object(car_patch.mcu_mod, "_rd", return_value=b"\x00"), \
+                mock.patch.object(car_patch, "_save_layout", side_effect=fake_save):
+            nb, notesb = car_patch._ensure_layout("otahide", ["CG"], force=True)
+        self.assertEqual(nb, 0)
+        self.assertEqual(saved["otahide"]["map"], {})
+        self.assertTrue(any("未缓存" in x for x in notesb), notesb)
 
         # 无其它组可回查时宁可不落盘（绝不写 old == new）
         saved.clear()
@@ -1006,73 +997,6 @@ class TestSync5e2e086(unittest.TestCase):
             car_patch._reloc_if_unknown(["otahide"], d)
         ens.assert_called_once()
 
-    def test_otahide_then_media_apply_and_shared_revert_protection(self):
-        layout = self._fsdcn_layout()
-        with self._lib_env(layout, []) as (mem, enabled, calls):
-            # 先开 otahide：4 字节入口 ret
-            r1 = car_patch.apply_lib("otahide")
-            self.assertTrue(r1["ok"], r1)
-            self.assertEqual(mem[("CG", 38158704)], "c3909090")
-            self.assertEqual(mem[("CG", 50403312)], "c3909090")
-            self.assertEqual(mem[("CG", 41744304)], "c3909090")
-            st1 = car_patch.status(["otahide", "media"])
-            self.assertEqual(st1["groups"]["otahide"]["state"], "on")
-            # 只开 otahide（media 独有剧场 3 处仍 old）时 media 不应误报 partial/on
-            self.assertEqual(st1["groups"]["media"]["state"], "off")
-
-            # 再开 media：共享 3 处读 4 字节 new 应正常通过校验并写入
-            r2 = car_patch.apply_lib("media")
-            self.assertTrue(r2["ok"], r2)
-            st2 = car_patch.status(["otahide", "media"])
-            self.assertEqual(st2["groups"]["media"]["state"], "on")
-            self.assertEqual(st2["groups"]["otahide"]["state"], "on")
-
-            # 回滚 otahide：共享 3 处仍被 media 使用 → 保留；仅还原 extras 没在用的 canUpdate
-            calls.clear()
-            rv = car_patch.revert_lib("otahide")
-            self.assertTrue(rv["ok"], rv)
-            dd_cmds = [c for c in calls if "dd of=" in c]
-            self.assertEqual(len(dd_cmds), 1, dd_cmds)
-            self.assertIn("seek=37540960", dd_cmds[0])
-            for off in (38158704, 50403312, 41744304):
-                self.assertNotIn("seek=%d" % off, dd_cmds[0])
-                self.assertEqual(mem[("CG", off)], "c3909090")
-                self.assertEqual(len(mem[("CG", off)]), 8)
-            self.assertEqual(mem[("CG", 37540960)], "41564155")
-            self.assertNotIn("otahide", enabled)
-            st3 = car_patch.status(["otahide", "media"])
-            self.assertEqual(st3["groups"]["otahide"]["state"], "off")
-            self.assertEqual(st3["groups"]["media"]["state"], "on")
-
-            # 回滚 media：此时共享 3 处无其它启用组 → 全部还原 4 字节原厂字节
-            rv2 = car_patch.revert_lib("media")
-            self.assertTrue(rv2["ok"], rv2)
-            for p in car_patch._eff_patches("media"):
-                self.assertEqual(mem[(p["var"], int(p["off"]))], p["old"].lower())
-            st4 = car_patch.status(["otahide", "media"])
-            self.assertEqual(st4["groups"]["media"]["state"], "off")
-            self.assertEqual(st4["groups"]["otahide"]["state"], "off")
-
-    def test_pure_union_status_requires_enabled_record_even_when_all_bytes_new(self):
-        layout = self._fsdcn_layout()
-        with self._lib_env(layout, []) as (mem, enabled, calls):
-            self.assertTrue(car_patch.apply_lib("extras")["ok"])
-            self.assertTrue(car_patch.apply_lib("media")["ok"])
-            # extras + media 覆盖了 otahide 的 4 处字节，但 otahide 从未启用 → 必须仍报 off
-            st = car_patch.status(["otahide", "extras", "media"])
-            self.assertEqual(st["groups"]["otahide"]["state"], "off")
-            self.assertEqual(st["groups"]["extras"]["state"], "on")
-            self.assertEqual(st["groups"]["media"]["state"], "on")
-
-            # 回滚 media 不能拆掉 extras 仍在用的 canUpdate 共享字节
-            enabled.add("extras")
-            rv = car_patch.revert_lib("media")
-            self.assertTrue(rv["ok"], rv)
-            self.assertEqual(mem[("CG", 37540960)], "31c0c390")
-            self.assertEqual(mem[("CG", 38158704)], "41574156")
-            self.assertEqual(mem[("CG", 50403312)], "55534889")
-            self.assertEqual(mem[("CG", 41744304)], "41554154")
-
     def test_base_build_states_unchanged_without_shared_offsets(self):
         with self._lib_env({}, []) as (mem, enabled, calls):
             r = car_patch.apply_lib("otahide")
@@ -1082,46 +1006,6 @@ class TestSync5e2e086(unittest.TestCase):
             self.assertTrue(car_patch.revert_lib("otahide")["ok"])
             st2 = car_patch.status(["otahide"])
             self.assertEqual(st2["groups"]["otahide"]["state"], "off")
-
-    def test_fsd_cn_profile_shared_entry_4b_and_pure_union_status(self):
-        old_prof = car_patch._PROFILE
-        try:
-            car_patch._PROFILE = "fsd-cn"
-            ot = car_patch._eff_patches("otahide", "fsd-cn")
-            me = car_patch._eff_patches("media", "fsd-cn")
-            # otahide/media 共享 3 处统一 4 字节（old/new 一致），与 main B1 修复对齐
-            for a, b in zip(ot[1:], me[3:]):
-                self.assertEqual((a["var"], a["off"], a["old"], a["new"], a["sym"]),
-                                 (b["var"], b["off"], b["old"], b["new"], b["sym"]))
-                self.assertEqual(len(a["new"]), 8)
-            overlay = {}
-            for p in me:
-                overlay[(p["var"], int(p["off"]))] = p["new"]
-
-            def probe_for(ids):
-                bt = {}
-                for gid in ids:
-                    for i, p in enumerate(car_patch._eff_patches(gid, "fsd-cn")):
-                        bt["%s_%d" % (gid, i)] = overlay.get(
-                            (p["var"], int(p["off"])), p["old"]).lower()
-                return {"bt": bt}
-
-            # 只开 media：otahide 纯并集组不在 trs_state 启用记录 → off，不误报
-            d = probe_for(["media", "otahide"])
-            self.assertEqual(car_patch._classify(car_patch.BY_ID["media"], d, {"media"}), "on")
-            self.assertEqual(car_patch._classify(car_patch.BY_ID["otahide"], d, {"media"}), "off")
-            # 真正启用 otahide 时（extras+media 字节也覆盖全）才算 on
-            self.assertEqual(car_patch._classify(car_patch.BY_ID["otahide"], d,
-                                                 {"media", "otahide"}), "partial")
-            for p in car_patch._eff_patches("extras", "fsd-cn"):
-                overlay[(p["var"], int(p["off"]))] = p["new"]
-            d2 = probe_for(["media", "otahide", "extras"])
-            self.assertEqual(car_patch._classify(car_patch.BY_ID["otahide"], d2,
-                                                 {"media", "extras"}), "off")
-            self.assertEqual(car_patch._classify(car_patch.BY_ID["otahide"], d2,
-                                                 {"media", "extras", "otahide"}), "on")
-        finally:
-            car_patch._PROFILE = old_prof
 
     def test_fixip_cgroup_migration_and_gaveup_ui(self):
         block = ('if [ -d /sys/fs/cgroup/memory/apps ]; then\n'
@@ -1280,6 +1164,46 @@ class TestSyncF41d777(unittest.TestCase):
             r2 = subprocess.run(["/bin/sh", "-c", cmd], capture_output=True,
                                 text=True, env=env, timeout=30)
             self.assertEqual(r2.stdout.strip(), "disabled")
+
+
+class TestEapAmd30012Path(unittest.TestCase):
+    """PR#27 的 AMD30012 EAP 补丁副本必须落在 /home 持久路径，且不与 B 区共享副本同名。
+
+    mcu_mod.legacy_cleanup() 每轮都会卸载 /var/car-menu 的挂载并 rm -rf 整个目录，
+    放 /var 会被自己清掉（EAP 重启循环保护失效）。
+    """
+
+    def test_amd30012_uses_home_copy_and_not_legacy_dir(self):
+        import eap_mod
+        cmds = []
+
+        def fake(cmd, timeout=60):
+            cmds.append(cmd)
+            return True, "AMD30012", ""
+
+        with mock.patch.object(eap_mod, "ssh_ok", side_effect=fake):
+            ok, det = eap_mod._amd30012_prepare()
+        self.assertTrue(ok)
+        self.assertEqual(len(cmds), 1)
+        c = cmds[0]
+        self.assertNotIn("/var/car-menu", c)
+        self.assertIn(eap_mod.AMD30012_COPY, c)
+        self.assertTrue(eap_mod.AMD30012_COPY.startswith("/home/tesla/car-menu/"))
+        self.assertNotEqual(eap_mod.AMD30012_COPY,
+                            car_patch.FILES["CU"]["copy"])  # 不与 summon 组共享副本同名
+        self.assertIn("mkdir -p /home/tesla/car-menu", c)
+        self.assertIn("mount --bind", c)
+
+        cmds2 = []
+
+        def fake2(cmd, timeout=60):
+            cmds2.append(cmd)
+            return True, "AMD30012", ""
+
+        with mock.patch.object(eap_mod, "ssh_ok", side_effect=fake2):
+            eap_mod._amd30012_restore()
+        self.assertNotIn("/var/car-menu", cmds2[0])
+        self.assertIn(eap_mod.AMD30012_COPY, cmds2[0])
 
 
 if __name__ == "__main__":

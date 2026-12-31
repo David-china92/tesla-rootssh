@@ -133,9 +133,9 @@ class TestSync0556f92MergeResolution(unittest.TestCase):
         sw = _read(SWIFT_MAIN)
         self.assertIn("func createLVMUSB() async", sw)
         self.assertIn("func inspectLVM() async", sw)
-        self.assertIn('Label("2b. 300.12 车机：LVM 触发盘（整盘 128 MiB，会清空 U 盘）"', sw)
+        self.assertIn('Label("2b. 300.12 车机 · LVM 触发盘（整盘 128 MiB，会清空 U 盘）"', sw)
         self.assertIn("--write-lvm", sw)
-        self.assertIn("300.12 车机：点 2b 区", sw)
+        self.assertIn("是 2026.26.300.12 → 用 2b 区", sw)
         # 本地已有功能：车辆模型 / 全屏、EAP、本地 HTTP 8000 状态
         self.assertIn("struct ModelManagerView: View", sw)
         self.assertIn("case .model:  ModelManagerView(backend: backend)", sw)
@@ -148,11 +148,11 @@ class TestSync0556f92MergeResolution(unittest.TestCase):
 
     def test_win_home_has_2b_and_local_async_fixes_preserved(self):
         cs = _read(PAGE_HOME)
-        self.assertIn('Ui.Group("2b. 300.12 车机：LVM 触发盘（整盘 128 MiB，会清空 U 盘）")', cs)
+        self.assertIn('Ui.Group("2b. 300.12 车机 · LVM 触发盘（整盘 128 MiB，会清空 U 盘）")', cs)
         self.assertIn('Ui.Primary("制作 300.12 LVM 触发盘（整盘写）", 240)', cs)
         self.assertIn("LvmDisk.Write(d.Index, image)", cs)
         self.assertIn("LvmDisk.Inspect(d.Index)", cs)
-        self.assertIn("300.12 车机：点 2b 区", cs)
+        self.assertIn("是 2026.26.300.12 → 用 2b 区", cs)
         # 本地已有的非阻塞写盘修复（bMake/bRes 走 Task.Run + SetBusy 统一禁用按钮）
         self.assertIn("await Task.Run(() => UsbDisk.Write(target.Index, cmd, dedicatedConfirmed: true,", cs)
         self.assertIn("await Task.Run(() => UsbDisk.Restore(target.Index, confirmed: true, expected: target))", cs)

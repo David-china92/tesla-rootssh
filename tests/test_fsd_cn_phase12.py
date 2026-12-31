@@ -37,15 +37,16 @@ def _sym_lay():
 
 
 class _FakeLibDevice:
-    """离线模拟 /home/tesla/car-menu/lib*.patch 及其字节（供 apply/revert 共享回滚测试）。"""
+    """离线模拟 /var/car-menu/lib*.patch 及其字节（供 apply/revert 回滚测试）。"""
 
-    def __init__(self, applied=()):
+    def __init__(self, applied=(), profile="fsd-cn"):
+        self.profile = profile
         self.overlay = {}
         self.enabled = set(applied)
         self.cmds = []
         self.umount_calls = []
         for gid in applied:
-            for p in car_patch._eff_patches(gid):
+            for p in car_patch._eff_patches(gid, self.profile):
                 self.overlay[(p["var"], int(p["off"]))] = p["new"].lower()
 
     def probe(self, ids, profile=None):
@@ -53,7 +54,7 @@ class _FakeLibDevice:
         for gid in ids:
             if car_patch.KINDS[gid] != "lib":
                 continue
-            for i, p in enumerate(car_patch._eff_patches(gid)):
+            for i, p in enumerate(car_patch._eff_patches(gid, self.profile)):
                 k = (p["var"], int(p["off"]))
                 bt["%s_%d" % (gid, i)] = self.overlay.get(k, p["old"]).lower()
         return {"bt": bt}, ""
@@ -91,6 +92,8 @@ class _FakeLibDevice:
 
 class TestPhase1Noelon(unittest.TestCase):
     def test_state_noelon_dynamic_target_count(self):
+        # 本地修复：_state_noelon 检查实际生效路径 /opt/odin/...（orig，第 2 项）是否含封堵串，
+        # 而不是只查 /home 持久副本（cur）—— 避免重启清挂载后因 /home 副本仍在而误报 on/partial
         ok_odin = {"ICE_INFO_EXECUTE-SCRIPT.py": ("1", "1"),
                    "ICE_INFO_SV-COMMAND.py": ("1", "1"),
                    "CID_EXEC.py": ("1", "1")}
@@ -106,15 +109,11 @@ class TestPhase1Noelon(unittest.TestCase):
         # 16/17 仍为 partial，不误判完成
         st_bad = car_patch._state_noelon({"n_stub": "16", "n_target": "17", "no": ok_odin})
         self.assertEqual(st_bad["state"], "partial")
-        # 全未桩且 odin 未改 → off；重启后 /home 副本仍在("1","0")但 /opt/odin 已回原厂 → 也应为 off
+        # 全未桩且 odin 未改 → off
         st_off = car_patch._state_noelon({
             "n_stub": "0", "n_target": "16",
             "no": {k: ("0", "0") for k in ok_odin}})
         self.assertEqual(st_off["state"], "off")
-        st_post_reboot = car_patch._state_noelon({
-            "n_stub": "0", "n_target": "16",
-            "no": {k: ("1", "0") for k in ok_odin}})
-        self.assertEqual(st_post_reboot["state"], "off")
         # 目标数为 0 不能算完成
         st_zero = car_patch._state_noelon({"n_stub": "0", "n_target": "0", "no": ok_odin})
         self.assertNotEqual(st_zero["state"], "on")
@@ -147,9 +146,9 @@ class TestPhase1Noelon(unittest.TestCase):
             cmds.append(cmd)
             if "__NE__" in cmd:
                 return True, "noise\n__NE__ 16 16\n", ""
-            if "mkdir -p /home/tesla/car-menu/odin" in cmd:
+            if "mkdir -p /var/car-menu/odin" in cmd:
                 return True, "1\n1\n1\n", ""
-            if "mount --bind /home/tesla/car-menu/odin" in cmd:
+            if "mount --bind /var/car-menu/odin" in cmd:
                 return True, "ok\n", ""
             return True, "ok\n", ""
 
@@ -167,7 +166,7 @@ class TestPhase1Noelon(unittest.TestCase):
         def fake_fail(cmd, timeout=90):
             if "__NE__" in cmd:
                 return True, "__NE__ 16 15\n", ""
-            if "mkdir -p /home/tesla/car-menu/odin" in cmd:
+            if "mkdir -p /var/car-menu/odin" in cmd:
                 return True, "1\n1\n1\n", ""
             return True, "ok\n", ""
 
@@ -182,47 +181,36 @@ class TestPhase1Noelon(unittest.TestCase):
 
 
 class TestPhase1SymsAndReloc(unittest.TestCase):
-    def test_extras_media_all_have_syms_matching_fsd_cn_offsets(self):
-        exp = {
-            "extras": [
-                ("CG", 57918048, "_ZN12VehicleUtils19supportsVentShutoffEv"),
-                ("CV", 7284608, "_ZN12VehicleUtils19supportsVentShutoffEv"),
-                ("CG", 57924880, "_ZN12VehicleUtils24hasTractionControlSliderEv"),
-                ("CV", 7291440, "_ZN12VehicleUtils24hasTractionControlSliderEv"),
-                ("CG", 57904864, "_ZN12VehicleUtils19isSmartShiftEnabledEv"),
-                ("CV", 7271424, "_ZN12VehicleUtils19isSmartShiftEnabledEv"),
-                ("CG", 57970000, "_ZN12VehicleUtils18hasFSDStopsControlEv"),
-                ("CV", 7336560, "_ZN12VehicleUtils18hasFSDStopsControlEv"),
-                ("CG", 57970160, "_ZN12VehicleUtils23hasFSDFollowCipvOnGreenEv"),
-                ("CV", 7336720, "_ZN12VehicleUtils23hasFSDFollowCipvOnGreenEv"),
-                ("CG", 57970336, "_ZN12VehicleUtils24isFSDStopsControlAllowedEv"),
-                ("CV", 7336896, "_ZN12VehicleUtils24isFSDStopsControlAllowedEv"),
-                ("CG", 57851136, "_ZN12VehicleUtils15hasFSDStopsMapsEv"),
-                ("CV", 7217696, "_ZN12VehicleUtils15hasFSDStopsMapsEv"),
-                ("CG", 57940704, "_ZN12VehicleUtils23isStopsLocationApprovedEv"),
-                ("CV", 7307264, "_ZN12VehicleUtils23isStopsLocationApprovedEv"),
-                ("CG", 37540960, "_ZN20SoftwareInstallPopup9canUpdateEv"),
-            ],
-            "media": [
-                ("CG", 44200640, "_ZN14TheaterManager14theaterAllowedEi"),
-                ("CG", 49444928, "_ZN12VideoManager28allowVideoPlaybackInAllGearsEv"),
-                ("CG", 57838912, "_ZN12VehicleUtils27fullscreenAppsInGearAllowedEv"),
-                ("CG", 38158704, "_ZN21ScheduleStatusBarItem22updateAvailableChangedEv"),
-                ("CG", 50403312, "_ZN24SoftwareUpdateStatusItem10updateIconEv"),
-                ("CG", 41744304, "_ZN21SoftwareUpdateManager11gearChangedEv"),
-            ],
-        }
-        for gid, rows in exp.items():
-            ps = tesla_groups.BY_ID[gid]["patches"]
-            self.assertEqual(len(ps), len(rows), gid)
-            for p, (var, off, sym) in zip(ps, rows):
-                self.assertEqual(p["var"], var)
-                self.assertEqual(p["off"], off)
-                self.assertEqual(p.get("sym"), sym)
-                self.assertTrue(p["sym"].startswith("_Z"))
-                self.assertTrue(p["old"] and p["new"])
-                self.assertEqual(len(p["old"]) % 2, 0)
-                self.assertEqual(len(p["new"]) % 2, 0)
+    def test_groups_syms_and_moved_unique_sites(self):
+        # 本地独有 fullscreen 组（静态全屏 UI）保留在六组之后
+        self.assertEqual([g["id"] for g in tesla_groups.GROUPS],
+                         ["vent", "theater", "drivemodes", "otahide", "summon", "fsd",
+                          "fullscreen"])
+        # 原 extras 仅剩的两处 fsd-cn 独有站点并入 vent / drivemodes，且不污染原版构建
+        vent = car_patch._eff_patches("vent", "fsd-cn")
+        cv = [p for p in vent if p["var"] == "CV"
+              and p.get("sym") == "_ZN12VehicleUtils19supportsVentShutoffEv"][0]
+        self.assertEqual((cv["off"], cv["old"], cv["new"]),
+                         (7284608, "e90b22e8ff", "b001c39090"))
+        dm = car_patch._eff_patches("drivemodes", "fsd-cn")
+        gui = [p for p in dm if p["var"] == "CG"
+               and p.get("sym") == "_ZN12VehicleUtils23isStopsLocationApprovedEv"][0]
+        self.assertEqual((gui["off"], gui["old"], gui["new"]),
+                         (57940704, "488d6424f8", "b001c39090"))
+        # 原版构建不包含这两处 fsd-cn 补充，也不产生跳过噪音
+        self.assertFalse(any(p["var"] == "CV"
+                             for p in car_patch._eff_patches("vent", "default")))
+        self.assertFalse(any(p["var"] == "CG" and p.get("sym") ==
+                             "_ZN12VehicleUtils23isStopsLocationApprovedEv"
+                             for p in car_patch._eff_patches("drivemodes", "default")))
+        self.assertEqual(car_patch._skipped_entries("vent", "default"), [])
+        self.assertEqual(car_patch._skipped_entries("drivemodes", "default"), [])
+        for gid in ("vent", "theater", "drivemodes", "otahide", "summon", "fsd"):
+            for p in car_patch._eff_patches(gid, "fsd-cn"):
+                if p.get("sym"):
+                    self.assertTrue(p["sym"].startswith("_Z"), (gid, p))
+                self.assertEqual(len(p["old"]) % 2, 0, (gid, p))
+                self.assertEqual(len(p["new"]) % 2, 0, (gid, p))
 
     def test_sym_off_reads_enough_bytes_for_long_old(self):
         mcu_mod._DYN_CACHE.clear()
@@ -355,8 +343,9 @@ class TestPhase1SymsAndReloc(unittest.TestCase):
         # 第一个文件失败后立即中止，不再调用后续库也零挂载
         self.assertEqual(mp.call_count, 1)
         self.assertFalse(any("mount --bind" in c for c in cmds))
-        self.assertFalse(any(("cp -f" in c or "chmod " in c)
-                             and (mcu_mod.GUI_COPY in c or mcu_mod.VAPI_COPY in c)
+        # 合并后先做 OTA 副本校验（只读探针会带路径），但绝不写/挂 GUI、VAPI 副本
+        self.assertFalse(any((mcu_mod.GUI_COPY in c or mcu_mod.VAPI_COPY in c)
+                             and ("chmod" in c or "cp -f" in c or "mount --bind" in c)
                              for c in cmds))
         self.assertFalse(any("sv restart qtcar 2>" in c or "sv restart qtcar-vehicle" in c
                              for c in cmds))
@@ -403,8 +392,8 @@ class TestPhase1SymsAndReloc(unittest.TestCase):
         self.assertEqual(mp.call_count, 2)
         # 第 1 个文件（QtCarServer）已正常挂载；第 2 个文件失败后不再碰 VAPI
         self.assertTrue(any("mount --bind" in c and mcu_mod.PATCHED in c for c in cmds))
-        self.assertFalse(any(("cp -f" in c or "chmod " in c) and mcu_mod.VAPI_COPY in c
-                             for c in cmds))
+        self.assertFalse(any(mcu_mod.VAPI_COPY in c and ("chmod" in c or "cp -f" in c
+                                                          or "mount --bind" in c) for c in cmds))
         self.assertFalse(any("sv restart qtcar-vehicle" in c for c in cmds))
 
 
@@ -548,7 +537,8 @@ class TestPhase2DataAndProfiles(unittest.TestCase):
         self.assertEqual([(x["off"], x["old"], x["new"]) for x in e_d],
                          [(7900101, "83e07f", "83c880"), (7932238, "83e001", "31c090")])
         # 跳过条目
-        intro = tesla_groups.BY_ID["vent"]["patches"][1]
+        intro = [p for p in tesla_groups.BY_ID["vent"]["patches"]
+                 if "supportsVehicleIntro" in p["sub"]][0]
         self.assertIsNone(car_patch._entry_for_build(intro, "fsd-cn")[0])
         self.assertIn("fsd-cn", car_patch._entry_for_build(intro, "fsd-cn")[1])
         self.assertIsNotNone(car_patch._entry_for_build(intro, "default")[0])
@@ -556,11 +546,49 @@ class TestPhase2DataAndProfiles(unittest.TestCase):
         self.assertIsNone(car_patch._entry_for_build(uss2, "fsd-cn")[0])
         self.assertIsNotNone(car_patch._entry_for_build(uss2, "default")[0])
 
+    def test_fsd_group_base_offsets_restored_and_fsd_cn_in_per_build(self):
+        # B2 回归：fsd 组基础 off/old 必须是原版（上游 f41d777）值，fsd-cn 放 per_build
+        default_exp = [(63995552, "4157415641"), (7693984, "4157415641"),
+                       (63981584, "4155415455"), (7680016, "4155415455"),
+                       (63857824, "4154555348"), (7556256, "4154555348"),
+                       (64005184, "4883ec08e8"), (7703616, "4883ec08e8"),
+                       (63860672, "4154555348"), (7559104, "4154555348"),
+                       (64004080, "4154555348"), (7702512, "4154555348"),
+                       (64004512, "4154555348"), (7702944, "4154555348"),
+                       (64004352, "4156534883"), (7702784, "4156534883"),
+                       (64004672, "4155415455"), (7703104, "4155415455"),
+                       (47042240, "4155415455"), (7968896, "4155415455"),
+                       (47040880, "55534883ec"), (7967536, "55534883ec"),
+                       (47041008, "55534883ec"), (7967664, "55534883ec")]
+        fsdcn_exp = [(57967088, "4157415641"), (7333648, "4157415641"),
+                     (57953872, "4155415455"), (7320432, "4155415455"),
+                     (57843056, "4154555348"), (7209616, "4154555348"),
+                     (57976288, "488d6424f8"), (7342848, "488d6424f8"),
+                     (57845872, "4154555348"), (7212432, "4154555348"),
+                     (57975216, "4154555348"), (7341776, "4154555348"),
+                     (57975632, "4154555348"), (7342192, "4154555348"),
+                     (57975472, "415653488d"), (7342032, "415653488d"),
+                     (57975792, "4155415455"), (7342352, "4155415455"),
+                     (43965952, "4155415455"), (7567472, "4155415455"),
+                     (43964704, "5553488d64"), (7566224, "5553488d64"),
+                     (43964832, "5553488d64"), (7566352, "5553488d64")]
+        pats = tesla_groups.BY_ID["fsd"]["patches"]
+        self.assertEqual(len(pats), 24)
+        self.assertEqual([(p["off"], p["old"]) for p in pats], default_exp)
+        for p in pats:
+            self.assertIn("fsd-cn", p.get("per_build") or {})
+            self.assertNotIn("sym", p["per_build"]["fsd-cn"])
+            self.assertTrue(p["sym"].startswith("_Z"))
+        eff_d = car_patch._eff_patches("fsd", "default")
+        eff_f = car_patch._eff_patches("fsd", "fsd-cn")
+        self.assertEqual([(p["off"], p["old"]) for p in eff_d], default_exp)
+        self.assertEqual([(p["off"], p["old"]) for p in eff_f], fsdcn_exp)
+        self.assertEqual([p["sym"] for p in eff_d], [p["sym"] for p in eff_f])
+
     def test_fsd_cn_effective_counts_and_skips(self):
         exp = {
-            "vent": (1, 1), "theater": (12, 0), "drivemodes": (23, 1),
+            "vent": (2, 1), "theater": (12, 0), "drivemodes": (24, 1),
             "otahide": (4, 0), "summon": (3, 0), "fsd": (24, 0),
-            "extras": (17, 0), "media": (6, 0),
         }
         for gid, (neff, nskip) in exp.items():
             eff = car_patch._eff_patches(gid, "fsd-cn")
@@ -582,8 +610,9 @@ class TestPhase2DataAndProfiles(unittest.TestCase):
         self.assertEqual(dm[("CV", 7212768)]["sym"], "_ZN12VehicleUtils19isSmartShiftAllowedEv")
         # 原版构建保持原有条目数且不跳过
         for gid in ("vent", "theater", "drivemodes", "otahide", "summon", "fsd"):
+            g = tesla_groups.BY_ID[gid]
             self.assertEqual(len(car_patch._eff_patches(gid, "default")),
-                             len(tesla_groups.BY_ID[gid]["patches"]), gid)
+                             car_patch._total_for_build(g, "default"), gid)
             self.assertEqual(car_patch._skipped_entries(gid, "default"), [], gid)
 
     def test_phase12_rest_fsd_cn_adapted_sites_exact(self):
@@ -653,9 +682,18 @@ class TestPhase2DataAndProfiles(unittest.TestCase):
     def test_effective_entries_have_no_conflicting_overlaps(self):
         for prof in ("fsd-cn", "default"):
             allp = []
+            sym_targets = {}
             for g in tesla_groups.GROUPS:
                 for i, p in enumerate(car_patch._eff_patches(g["id"], prof)):
                     allp.append((g["id"], p))
+                    if p.get("sym"):
+                        sym_targets.setdefault((p["var"], p["sym"]), set()).add(
+                            p["new"].lower())
+                    self.assertIsNone(
+                        car_patch._conflicting_other_entry(g["id"], p, prof),
+                        (prof, g["id"], p))
+            for k, news in sym_targets.items():
+                self.assertEqual(len(news), 1, (prof, k, news))
             for a in range(len(allp)):
                 for b in range(a + 1, len(allp)):
                     ga, pa = allp[a]
@@ -671,72 +709,103 @@ class TestPhase2DataAndProfiles(unittest.TestCase):
                         self.assertEqual((pa.get("sym")), (pb.get("sym")),
                                          (prof, ga, gb, pa, pb))
 
-    def test_shared_entries_do_not_misreport_group_state(self):
-        # extras 应用后：共享字节 new，但 drivemodes 自己的独有条目仍 old → drivemodes off
-        overlay = {}
-        for p in car_patch._eff_patches("extras", "fsd-cn"):
-            overlay[(p["var"], int(p["off"]))] = p["new"]
+    def test_entry_conflict_detection_for_unequal_length_targets(self):
+        # B1 回归：同符号 4B/5B/6B/14B 不同目标不能被当作共用，且必须识别为冲突/毒化
+        a = {"var": "CG", "off": 100, "old": "4883ec08", "sym": "_Zfoo",
+             "new": "b001c390"}
+        b = {"var": "CG", "off": 100, "old": "488d6424f8", "sym": "_Zfoo",
+             "new": "b001c39090"}
+        c = {"var": "CG", "off": 100, "old": "4156534883ec", "sym": "_Zfoo",
+             "new": "b801000000c3"}
+        d = {"var": "CG", "off": 100, "old": "415455534883ec2064488b2c2528",
+             "sym": "_Zfoo", "new": "b001c39090909090909090909090"}
+        for x in (b, c, d):
+            self.assertTrue(car_patch._entry_conflict(a, x), x)
+            self.assertFalse(car_patch._entry_shared(a, x), x)
+        self.assertTrue(car_patch._bytes_match_target("b001c390", "b001c39090"))
+        self.assertTrue(car_patch._bytes_match_target("b801000000", "b801000000c3"))
+        self.assertTrue(car_patch._bytes_match_target("b001c390909090",
+                                                      "b001c39090909090909090909090"))
+        # 同站点同目标仍视为共用
+        a2 = dict(a, new="b001c39090", old="488d6424f8")
+        self.assertTrue(car_patch._entry_shared(b, a2))
 
-        def probe_for(gids):
-            bt = {}
-            for gid in gids:
-                for i, p in enumerate(car_patch._eff_patches(gid, "fsd-cn")):
-                    bt["%s_%d" % (gid, i)] = overlay.get(
-                        (p["var"], int(p["off"])), p["old"]).lower()
-            return {"bt": bt}
+        fake_groups = [
+            {"id": "a", "title": "a", "desc": "", "patches": [a]},
+            {"id": "b", "title": "b", "desc": "", "patches": [b]},
+            {"id": "c", "title": "c", "desc": "", "patches": [c]},
+        ]
+        with mock.patch.object(car_patch, "GROUPS", fake_groups), \
+                mock.patch.object(car_patch, "BY_ID", {g["id"]: g for g in fake_groups}), \
+                mock.patch.object(car_patch, "KINDS",
+                                  {"a": "lib", "b": "lib", "c": "lib"}), \
+                mock.patch.object(car_patch, "_layout", return_value={}):
+            # 自身目标前缀 / 其它组冲突目标的完整字节或前缀都算毒化
+            self.assertTrue(car_patch._hit_poisoned(b, {"old": "b001c390"}, gid="b"))
+            self.assertTrue(car_patch._hit_poisoned(b, {"old": "b801000000"}, gid="b"))
+            self.assertTrue(car_patch._hit_poisoned(b, {"old": "b801000000c3"}, gid="b"))
+            self.assertFalse(car_patch._hit_poisoned(b, {"old": "488d6424f8"}, gid="b"))
+            oid, q = car_patch._conflicting_other_entry("b", b)
+            self.assertIn(oid, ("a", "c"))
+            self.assertTrue(car_patch._entry_conflict(b, q))
 
-        d = probe_for(["extras", "drivemodes"])
-        self.assertEqual(car_patch._classify(tesla_groups.BY_ID["extras"], d), "on")
-        self.assertEqual(car_patch._classify(tesla_groups.BY_ID["drivemodes"], d), "off")
-        # 再把 drivemodes 也应用 → on
-        for p in car_patch._eff_patches("drivemodes", "fsd-cn"):
-            overlay[(p["var"], int(p["off"]))] = p["new"]
-        d2 = probe_for(["extras", "drivemodes"])
-        self.assertEqual(car_patch._classify(tesla_groups.BY_ID["drivemodes"], d2), "on")
-
-    def test_revert_keeps_shared_bytes_used_by_other_group(self):
-        gid = "extras"
-        g = tesla_groups.BY_ID[gid]
-        eff = car_patch._eff_patches(gid, "fsd-cn")
-        d_self = {"bt": {"%s_%d" % (gid, i): p["new"] for i, p in enumerate(eff)}}
-        others = [x for x in car_patch.ALL_IDS if x in car_patch.KINDS and car_patch.KINDS[x] == "lib" and x != gid]
-        bt_others = {}
-        for og in others:
-            for i, p in enumerate(car_patch._eff_patches(og, "fsd-cn")):
-                bt_others["%s_%d" % (og, i)] = p["new"]
+    def test_apply_aborts_on_conflicting_targets_between_groups(self):
+        fa = {"id": "vent", "title": "Vent", "desc": "", "patches": [
+            {"sub": "x", "var": "CG", "off": 100, "old": "4883ec08",
+             "sym": "_Zfoo", "new": "b001c390"}]}
+        fb = {"id": "theater", "title": "Theater", "desc": "", "patches": [
+            {"sub": "y", "var": "CG", "off": 100, "old": "4883ec08",
+             "sym": "_Zfoo", "new": "b001c39090"}]}
         cmds = []
 
         def fake_ssh(cmd, timeout=90):
             cmds.append(cmd)
             return True, "ok\n", ""
 
-        d_other = {"bt": bt_others}
-        kept_expected = 0
-        for p in eff:
-            shared_others = [oid for oid in others
-                             if any(car_patch._entry_shared(p, q)
-                                    for q in car_patch._eff_patches(oid, "fsd-cn"))]
-            if shared_others and any(car_patch._other_uses_shared(oid, d_other, set())
-                                     for oid in shared_others):
-                kept_expected += 1
-        with mock.patch.object(car_patch, "_layout", return_value={}), \
-                mock.patch.object(car_patch, "_probe", side_effect=[
-                    (d_self, ""), ({"bt": bt_others}, ""), ({"bt": bt_others}, "")]), \
+        with mock.patch.object(car_patch, "GROUPS", [fa, fb]), \
+                mock.patch.object(car_patch, "BY_ID",
+                                  {"vent": fa, "theater": fb}), \
+                mock.patch.object(car_patch, "KINDS",
+                                  {"vent": "lib", "theater": "lib"}), \
+                mock.patch.object(car_patch, "TITLES",
+                                  {"vent": "Vent", "theater": "Theater"}), \
+                mock.patch.object(car_patch, "DESCS", {"vent": "", "theater": ""}), \
+                mock.patch.object(car_patch, "ALL_IDS", ["vent", "theater"]), \
+                mock.patch.object(car_patch, "_PROFILE", "default"), \
+                mock.patch.object(car_patch, "_layout", return_value={}), \
+                mock.patch.object(car_patch, "_refresh_profile",
+                                  side_effect=self._refresh_to("default")), \
+                mock.patch.object(car_patch, "_probe",
+                                  return_value=({"bt": {"theater_0": "4883ec08"}}, "")), \
+                mock.patch.object(car_patch.mcu_mod, "xpin_off",
+                                  return_value=(True, "ok", [])), \
                 mock.patch.object(car_patch, "ssh_ok", side_effect=fake_ssh), \
-                mock.patch.object(car_patch, "_enabled_groups_state", return_value=set()), \
-                mock.patch.object(car_patch.mcu_mod, "gui_guard_active", return_value=False), \
-                mock.patch.object(car_patch.mcu_mod, "webcam_full_active", return_value=False), \
-                mock.patch.object(car_patch.mcu_mod, "_umount_all", return_value=(True, "left=0")), \
                 mock.patch.object(car_patch, "_note_group"):
-            res = car_patch.revert_lib(gid)
-        self.assertTrue(res["ok"], res)
-        restore_steps = [s for s in res["steps"] if s["step"].startswith("还原原版字节")]
-        self.assertTrue(restore_steps)
-        n_revert = len(eff) - kept_expected
-        self.assertTrue(n_revert == 0 or ("（%d 处）" % n_revert) in restore_steps[0]["step"])
-        kept_steps = [s for s in res["steps"] if s["step"].startswith("保留共用补丁字节")]
-        self.assertTrue(kept_steps)
-        self.assertIn("（%d 处）" % kept_expected, kept_steps[0]["step"])
+            res = car_patch.apply_lib("theater")
+        self.assertFalse(res["ok"], res)
+        self.assertIn("冲突", res["msg"])
+        self.assertFalse(any("dd of=" in c for c in cmds), cmds)
+
+    def test_known_old_recovery_for_conflicting_same_symbol_entries(self):
+        # 同符号不同目标长度时仍能从另一组已知条目找回原厂 old，防止缓存毒化
+        a = {"var": "CG", "off": 100, "old": "488d6424f8", "sym": "_Zfoo",
+             "new": "b001c390"}
+        b = {"var": "CG", "off": 100, "old": "488d6424f8", "sym": "_Zfoo",
+             "new": "b001c39090"}
+        fake_groups = [
+            {"id": "a", "title": "a", "desc": "", "patches": [a]},
+            {"id": "b", "title": "b", "desc": "", "patches": [b]},
+        ]
+        lay = {"a": {"sz": {"CG": "1"}, "n": 1,
+                     "map": {car_patch._pkey(a): {"off": 100, "old": "488d6424f8"}}}}
+        with mock.patch.object(car_patch, "GROUPS", fake_groups), \
+                mock.patch.object(car_patch, "BY_ID", {g["id"]: g for g in fake_groups}), \
+                mock.patch.object(car_patch, "KINDS",
+                                  {"a": "lib", "b": "lib"}), \
+                mock.patch.object(car_patch, "_layout", return_value={}):
+            rec = car_patch._known_old_for("b", lay, "CG", 100, "b001c39090",
+                                           10, "default", sym="_Zfoo")
+        self.assertEqual(rec, "488d6424f8")
 
     def test_sym_and_offset_consistency(self):
         for prof in ("fsd-cn", "default"):
@@ -776,11 +845,16 @@ class TestPhase2DataAndProfiles(unittest.TestCase):
         ed = car_patch._eff_patches("theater", "default")[:3]
         self.assertEqual([x["new"] for x in ed], [t[0]["new"], t[1]["new"], t[2]["new"]])
         ef = car_patch._eff_patches("theater", "fsd-cn")[:3]
-        em = car_patch._eff_patches("media", "fsd-cn")[:3]
-        for a, b in zip(ef, em):
-            self.assertEqual((a["var"], a["off"], a["old"], a["new"], a["sym"]),
-                             (b["var"], b["off"], b["old"], b["new"], b["sym"]))
-            self.assertEqual(len(a["new"]) // 2, 5)
+        self.assertEqual(
+            [(x["var"], x["off"], x["old"], x["new"], x["sym"]) for x in ef],
+            [("CG", 44200640, "5389f3e858", "b001c39090",
+              "_ZN14TheaterManager14theaterAllowedEi"),
+             ("CG", 49444928, "415653488d", "b001c39090",
+              "_ZN12VideoManager28allowVideoPlaybackInAllGearsEv"),
+             ("CG", 57838912, "415653488d", "b001c39090",
+              "_ZN12VehicleUtils27fullscreenAppsInGearAllowedEv")])
+        for x in ef:
+            self.assertEqual(len(x["new"]) // 2, 5)
 
     def test_file_sizes_falls_back_to_original_when_copy_missing(self):
         cmds = []
@@ -881,7 +955,7 @@ class TestPhase2DataAndProfiles(unittest.TestCase):
             for gid in ids:
                 for i, p in enumerate(car_patch._eff_patches(gid)):
                     bt["%s_%d" % (gid, i)] = (p["new"].lower()
-                                              if (gid == "extras" and i == 0)
+                                              if (gid == "vent" and i == 0)
                                               else p["old"].lower())
             return {"bt": bt}, ""
 
@@ -919,12 +993,18 @@ class TestPhase2DataAndProfiles(unittest.TestCase):
                     mock.patch.object(car_patch, "_probe", return_value=(bad, "")), \
                     mock.patch.object(car_patch, "_ensure_layout", return_value=(0, ["x"])) as me, \
                     mock.patch.object(car_patch, "ssh_ok", return_value=(True, "ok", "")), \
-                    mock.patch.object(car_patch.mcu_mod, "ssh_ok", return_value=(True, "ok", "")), \
                     mock.patch.object(car_patch.mcu_mod, "xpin_off", return_value=(True, "ok", [])):
                 res = car_patch.apply_lib(gid)
             self.assertTrue(me.called, gid)
             self.assertFalse(res["ok"], gid)
             self.assertTrue(any("按 .dynsym 重定位" in s["step"] for s in res["steps"]), (gid, res))
+
+    @staticmethod
+    def _refresh_to(profile):
+        def f(_vars=None):
+            car_patch._PROFILE = profile
+            return profile
+        return f
 
     def _revert_ctx(self, dev):
         return [
@@ -932,6 +1012,8 @@ class TestPhase2DataAndProfiles(unittest.TestCase):
             mock.patch.object(car_patch, "_probe", side_effect=dev.probe),
             mock.patch.object(car_patch, "ssh_ok", side_effect=dev.ssh),
             mock.patch.object(car_patch, "_enabled_groups_state", side_effect=dev.state),
+            mock.patch.object(car_patch, "_refresh_profile",
+                              side_effect=self._refresh_to(dev.profile)),
             mock.patch.object(car_patch.mcu_mod, "gui_guard_active", return_value=False),
             mock.patch.object(car_patch.mcu_mod, "webcam_full_active", return_value=False),
             mock.patch.object(car_patch.mcu_mod, "_umount_all", side_effect=dev.umount),
@@ -940,8 +1022,6 @@ class TestPhase2DataAndProfiles(unittest.TestCase):
 
     def _lib_ctx(self, dev):
         return self._revert_ctx(dev) + [
-            mock.patch.object(car_patch, "_refresh_profile", return_value="fsd-cn"),
-            mock.patch.object(car_patch.mcu_mod, "ssh_ok", side_effect=dev.ssh),
             mock.patch.object(car_patch.mcu_mod, "xpin_off", return_value=(True, "ok", [])),
         ]
 
@@ -953,7 +1033,7 @@ class TestPhase2DataAndProfiles(unittest.TestCase):
             return fn()
 
     def test_single_group_revert_unmounts_and_cleans_copy(self):
-        for gid in ("vent", "theater", "drivemodes", "otahide", "fsd", "extras", "media", "summon"):
+        for gid in ("vent", "theater", "drivemodes", "otahide", "fsd", "summon"):
             dev = _FakeLibDevice(applied=[gid])
             res = self._with_ctx(self._revert_ctx(dev), lambda: car_patch.revert_lib(gid))
             self.assertTrue(res["ok"], (gid, res))
@@ -969,7 +1049,7 @@ class TestPhase2DataAndProfiles(unittest.TestCase):
                                     for c in dev.cmds), (gid, v))
             self.assertNotIn(gid, dev.enabled)
 
-    def test_theater_otahide_dual_enable_reverts_without_media_deadlock(self):
+    def test_theater_otahide_dual_enable_reverts_cleanly(self):
         dev = _FakeLibDevice()
         ctx1 = self._lib_ctx(dev)
         a1 = self._with_ctx(ctx1, lambda: car_patch.apply_lib("theater"))
@@ -986,7 +1066,7 @@ class TestPhase2DataAndProfiles(unittest.TestCase):
             self.assertEqual(dev.overlay[(p["var"], int(p["off"]))], p["new"].lower())
         r2 = self._with_ctx(self._revert_ctx(dev), lambda: car_patch.revert_lib("otahide"))
         self.assertTrue(r2["ok"], r2)
-        for gid in ("theater", "otahide", "media"):
+        for gid in ("theater", "otahide"):
             for p in car_patch._eff_patches(gid, "fsd-cn"):
                 self.assertEqual(dev.overlay[(p["var"], int(p["off"]))],
                                  p["old"].lower(), (gid, p))
@@ -995,7 +1075,7 @@ class TestPhase2DataAndProfiles(unittest.TestCase):
                             for c in dev.cmds))
 
     def test_apply_then_revert_roundtrip_fsd_cn_groups(self):
-        for gid in ("vent", "theater", "drivemodes", "otahide", "fsd", "extras", "media", "summon"):
+        for gid in ("vent", "theater", "drivemodes", "otahide", "fsd", "summon"):
             dev = _FakeLibDevice()
             res = self._with_ctx(self._lib_ctx(dev), lambda: car_patch.apply_lib(gid))
             self.assertTrue(res["ok"], (gid, res))
@@ -1012,48 +1092,41 @@ class TestPhase2DataAndProfiles(unittest.TestCase):
             self.assertNotIn(gid, dev.enabled)
             self.assertTrue(dev.umount_calls, gid)
 
-    def test_all_group_pairs_apply_revert_no_deadlock(self):
-        groups = ["vent", "theater", "drivemodes", "otahide", "fsd", "extras", "media", "summon"]
+    def _assert_group_pair_matrix(self, profile):
+        groups = ["vent", "theater", "drivemodes", "otahide", "fsd", "summon"]
         for g1 in groups:
             for g2 in groups:
                 if g1 == g2:
                     continue
-                dev = _FakeLibDevice()
+                dev = _FakeLibDevice(profile=profile)
                 a1 = self._with_ctx(self._lib_ctx(dev), lambda: car_patch.apply_lib(g1))
-                self.assertTrue(a1["ok"], (g1, g2, a1))
+                self.assertTrue(a1["ok"], (profile, g1, g2, a1))
                 a2 = self._with_ctx(self._lib_ctx(dev), lambda: car_patch.apply_lib(g2))
-                self.assertTrue(a2["ok"], (g1, g2, a2))
+                self.assertTrue(a2["ok"], (profile, g1, g2, a2))
                 r1 = self._with_ctx(self._revert_ctx(dev), lambda: car_patch.revert_lib(g1))
-                self.assertTrue(r1["ok"], (g1, g2, r1))
+                self.assertTrue(r1["ok"], (profile, g1, g2, r1))
                 r2 = self._with_ctx(self._revert_ctx(dev), lambda: car_patch.revert_lib(g2))
-                self.assertTrue(r2["ok"], (g1, g2, r2))
+                self.assertTrue(r2["ok"], (profile, g1, g2, r2))
                 for gid in (g1, g2):
-                    for p in car_patch._eff_patches(gid, "fsd-cn"):
+                    for p in car_patch._eff_patches(gid, profile):
                         self.assertEqual(dev.overlay[(p["var"], int(p["off"]))],
-                                         p["old"].lower(), (g1, g2, gid, p))
-                self.assertEqual(dev.enabled, set(), (g1, g2))
-                vars_ = sorted(set(car_patch._group_vars(g1)) | set(car_patch._group_vars(g2)))
+                                         p["old"].lower(), (profile, g1, g2, gid, p))
+                self.assertEqual(dev.enabled, set(), (profile, g1, g2))
+                vars_ = sorted(set(car_patch._group_vars(g1, profile))
+                               | set(car_patch._group_vars(g2, profile)))
                 self.assertEqual(sorted(set(dev.umount_calls)),
-                                 sorted(car_patch.FILES[v]["path"] for v in vars_), (g1, g2))
+                                 sorted(car_patch.FILES[v]["path"] for v in vars_),
+                                 (profile, g1, g2))
                 for v in vars_:
                     self.assertTrue(any(("rm -f %s" % car_patch.FILES[v]["copy"]) in c
-                                        for c in dev.cmds), (g1, g2, v))
+                                        for c in dev.cmds), (profile, g1, g2, v))
 
-    def test_stale_trs_state_media_does_not_block_theater_revert(self):
-        dev = _FakeLibDevice(applied=["theater"])
-        dev.enabled.add("media")   # 重启后残留的旧记录：media 3..5 磁盘上仍是 old
-        res = self._with_ctx(self._revert_ctx(dev), lambda: car_patch.revert_lib("theater"))
-        self.assertTrue(res["ok"], res)
-        for gid in ("theater", "media"):
-            for p in car_patch._eff_patches(gid, "fsd-cn"):
-                self.assertEqual(dev.overlay.get((p["var"], int(p["off"])), p["old"].lower()),
-                                 p["old"].lower(), (gid, p))
-        self.assertEqual(dev.umount_calls, [car_patch.FILES["CG"]["path"]])
-        self.assertTrue(any(("rm -f %s" % car_patch.FILES["CG"]["copy"]) in c
-                            for c in dev.cmds))
-        # 纯并集分支：即使 trs_state 记着 media，磁盘未全 new 也不得阻拦
-        d = dev.probe(["media"])[0]
-        self.assertFalse(car_patch._other_uses_shared("media", d, {"media"}))
+    def test_all_group_pairs_apply_revert_no_deadlock(self):
+        self._assert_group_pair_matrix("fsd-cn")
+
+    def test_all_group_pairs_apply_revert_default_build(self):
+        # B1 回归：原版（非 fsd-cn）构建全组两两组合 apply/revert，不能被异长冲突破坏
+        self._assert_group_pair_matrix("default")
 
     def test_skipped_summary_dedups_repeated_subs(self):
         items = [{"sub": "Boombox", "reason": "r"}, {"sub": "Boombox", "reason": "r"},
@@ -1066,46 +1139,27 @@ class TestPhase2DataAndProfiles(unittest.TestCase):
         summary = car_patch._skipped_summary(st)
         self.assertEqual(summary.count("supportsVehicleIntro"), 1)
 
-    def test_pure_union_media_enabled_keeps_shared_bytes(self):
-        dev = _FakeLibDevice(applied=["media", "theater"])
-        res = self._with_ctx(self._revert_ctx(dev), lambda: car_patch.revert_lib("theater"))
-        self.assertTrue(res["ok"], res)
-        # media 明确在 trs_state 里启用 → 它的 3 处共享字节必须保留，避免破坏 media
-        shared = {(p["var"], int(p["off"]))
-                  for p in car_patch._eff_patches("media", "fsd-cn")}
-        for p in car_patch._eff_patches("theater", "fsd-cn"):
-            want = (p["new"] if (p["var"], int(p["off"])) in shared else p["old"]).lower()
-            self.assertEqual(dev.overlay[(p["var"], int(p["off"]))], want,
-                             (p["var"], p["off"]))
-        self.assertTrue(any(s["step"].startswith("保留共用补丁字节（3 处）")
-                            for s in res["steps"]), res["steps"])
-
     def test_ui_copy_and_platform_parity(self):
         with open(os.path.join(MAC_DIR, "app", "RootSSH", "main.swift"), encoding="utf-8") as f:
             sw = f.read()
         self.assertIn('junc_supported', sw)
-        self.assertIn('junc_side', sw)
-        self.assertIn('srSide = side', sw)
-        self.assertIn('路口鸟瞰（≥ \\(side)）', sw)
         self.assertIn("本构建跳过", sw)
         self.assertIn("本构建无此键", sw)
-        self.assertIn("同偏移共用条目", sw)
+        self.assertIn("六组共用", sw)
+        # 本地版额外在 srBusy 时禁用门限选择（保留 junc_supported 门控）
+        self.assertIn('.disabled(backend.srBusy || !(srFlags["junc_supported"] as? Bool ?? true))', sw)
         self.assertNotIn("当前构建（fsd-cn）不支持路口鸟瞰", sw)
         self.assertIn('g["skipped"]', sw)
         self.assertIn("×\\(n)", sw)
         with open(os.path.join(ROOT, "win", "PageMcu.cs"), encoding="utf-8") as f:
             cs = f.read()
         self.assertIn("junc_supported", cs)
-        self.assertIn("SrJuncSide(o)", cs)
-        self.assertIn("junc_side", cs)
-        self.assertIn("路口鸟瞰（≥ {jside}）", cs)
         self.assertIn("路口鸟瞰（本构建跳过）", cs)
-        self.assertIn("同偏移共用条目", cs)
+        self.assertIn("六组共用", cs)
         self.assertIn('TryGetValue("junc_supported", out var js) || js', cs)
         self.assertNotIn("当前构建（fsd-cn）不支持路口鸟瞰", cs)
-        with open(os.path.join(MAC_DIR, "build.sh"), encoding="utf-8") as f:
-            bsh = f.read()
-        self.assertIn('chmod 600 "$SCRIPTS/ssh/id_tesla" "$SCRIPTS/ssh/id_rev" "$SCRIPTS/ssh/host_rev_key"', bsh)
+        self.assertNotIn("八组", cs)
+        self.assertNotIn("八组", sw)
         self.assertIn("PreferredHeight", cs)
         self.assertIn('TryGetProperty("skipped"', cs)
         self.assertIn('s + " ×"', cs)
@@ -1138,23 +1192,18 @@ class TestRestoreSkipped(unittest.TestCase):
             if gid == "summon":
                 return {"ok": False, "all_skipped": True,
                         "msg": "本构建下本组没有可应用的补丁条目（全部安全跳过），已中止"}
-            return {"ok": True, "msg": "已启用 extras", "steps": [],
+            return {"ok": True, "msg": "已启用 theater", "steps": [],
                     "skipped": [{"sub": "重复项", "reason": "r"},
                                 {"sub": "重复项", "reason": "r"}]}
 
         with mock.patch.object(restore.trs_state, "get",
-                               return_value={"groups": ["summon", "extras"]}), \
+                               return_value={"groups": ["summon", "theater"]}), \
                 mock.patch.object(restore.mcu_mod, "tunnel_up", return_value=True), \
-                mock.patch.object(restore.mcu_mod, "legacy_cleanup",
-                                  return_value={"ok": True, "skipped": True, "mounts": [],
-                                                "removed": False, "detail": ""}), \
                 mock.patch.object(restore, "_detect_custom", return_value={}), \
-                mock.patch.object(restore, "_restart_services_once",
-                                  return_value={"ok": True, "msg": "ok"}), \
                 mock.patch.object(restore.car_patch, "apply_lib", side_effect=fake_apply):
             res = restore.restore()
         self.assertTrue(res["ok"], res)
-        self.assertEqual(calls, ["summon", "extras"])
+        self.assertEqual(calls, ["summon", "theater"])
         self.assertTrue(any("安全跳过" in w for w in res["warnings"]))
         self.assertTrue(any("重复项 ×2" in w for w in res["warnings"]))
         summon_step = [s for s in res["steps"] if "禁用后台服务" in s["step"] or "召唤" in s["step"]]

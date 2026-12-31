@@ -37,6 +37,16 @@ HOOK_END = "# === end eap-keepalive autostart ==="
 SDV = "/usr/local/bin/sdv"
 LDVS = "/usr/local/bin/ldvs"
 
+# AMD 2026.26.300.12: writing VAPI_autopilot triggers CarConfigChangeProcessRestarter.
+# Patch only the exact known build; the library is stripped and exports restartProcess.
+AMD30012_LIB = "/usr/tesla/UI/lib/libQtCarUtils.so.1.0.0"
+# 独立副本：不与 B 区 summon 组的共享 /home/tesla/car-menu/libUtils.patch 混用
+# （summon 组整份 cp 重置/回滚删副本时会动那份文件；EAP 补丁只是 restartProcess 首字节 c3）
+AMD30012_COPY = "/home/tesla/car-menu/libUtils.eap.patch"
+AMD30012_ORIG_SHA = "0f23fb29509982e93ddf5154e62deef08fbb36fe612ca1d5972e29c869e6d849"
+AMD30012_PATCHED_SHA = "677d92e1b98523e7076478f5a71621f867171877a432b98a476e2fa6ad6d1fa1"
+AMD30012_RESTART_OFF = 4704928  # 0x47caa0; symbol CarConfigChangeProcessRestarter::restartProcess at VMA 0x47daa0
+
 # 必须保持的 EAP 开关（true/false 由 value 决定）
 EAP_FEATURES = [
     ("FEATURE_dasLaneSupportSystemEnabled", "true"),
@@ -251,6 +261,56 @@ def _b64(s):
     return base64.b64encode(s.encode("utf-8")).decode("ascii")
 
 
+def _amd30012_prepare():
+    """On the exact AMD 300.12 build, patch the QtCar config-change restarter.
+
+    Writing VAPI_autopilot=Enhanced makes QtCar restart itself, which reverts the
+    value and creates a loop.  Patch restartProcess() to ret and bind-mount a
+    copy.  Return True only when the target library is the known AMD 300.12 build.
+
+    副本固定放 /home/tesla/car-menu/libUtils.eap.patch：/var 是易失/小分区，且
+    mcu_mod.legacy_cleanup() 会把 /var/car-menu 下的挂载卸掉并整目录删除（B 区/一键
+    恢复每轮都会跑）→ 放 /var 会被自己人清掉，重启后也失效。与 B 区 summon 组共享的
+    libUtils.patch 分开命名，避免两边互相覆盖/删除。副本哈希不是补丁后哈希时重做。
+    """
+    cmd = (
+        "H=$(sha256sum %s 2>/dev/null | awk '{print $1}'); "
+        "if [ \"$H\" = '%s' ]; then "
+        "mkdir -p /home/tesla/car-menu; "
+        "if [ \"$(sha256sum %s 2>/dev/null | awk '{print $1}')\" != '%s' ]; then "
+        "cp -f %s %s && "
+        "printf '\\303' | dd of=%s bs=1 seek=%d conv=notrunc 2>/dev/null; "
+        "fi; chmod 755 %s; "
+        "elif [ \"$H\" = '%s' ]; then true; "
+        "else echo OTHER; exit 0; fi; "
+        "echo 0 > /sys/kernel/security/xpin/enforce 2>/dev/null; "
+        "if ! awk -v t='%s' '$2==t{found=1} END{exit !found}' /proc/mounts; then "
+        "[ -f %s ] && mount --bind %s %s && "
+        "mount -o remount,bind,exec,nosuid,nodev %s 2>/dev/null; "
+        "fi; echo AMD30012"
+    ) % (AMD30012_LIB, AMD30012_ORIG_SHA, AMD30012_COPY, AMD30012_PATCHED_SHA,
+         AMD30012_LIB, AMD30012_COPY, AMD30012_COPY, AMD30012_RESTART_OFF, AMD30012_COPY,
+         AMD30012_PATCHED_SHA,
+         AMD30012_LIB, AMD30012_COPY, AMD30012_COPY, AMD30012_LIB, AMD30012_LIB)
+    ok, out, err = ssh_ok(cmd, timeout=60)
+    return ok and "AMD30012" in (out or ""), (out or err).strip()
+
+
+def _amd30012_restore():
+    """Remove the AMD restartProcess bind mount, restoring xpin only for AMD30012."""
+    cmd = (
+        "H=$(sha256sum %s 2>/dev/null | awk '{print $1}'); "
+        "if [ \"$H\" = '%s' ]; then "
+        "n=0; while awk -v t='%s' '$2==t{found=1} END{exit !found}' /proc/mounts; do "
+        "umount '%s' 2>/dev/null || umount -l '%s' 2>/dev/null || break; "
+        "n=$((n+1)); [ \"$n\" -gt 10 ] && break; done; "
+        "rm -f %s; [ -e /sys/kernel/security/xpin/enforce ] && echo 1 > /sys/kernel/security/xpin/enforce 2>/dev/null; "
+        "echo AMD30012; else echo OTHER; fi"
+    ) % (AMD30012_LIB, AMD30012_PATCHED_SHA, AMD30012_LIB, AMD30012_LIB, AMD30012_LIB, AMD30012_COPY)
+    ok, out, err = ssh_ok(cmd, timeout=60)
+    return ok, (out or err).strip()
+
+
 def _features_str():
     return " ".join("%s=%s" % (k, v) for k, v in EAP_FEATURES)
 
@@ -410,6 +470,16 @@ def apply(do_autostart=True):
     if not ok:
         return {"ok": False, "msg": "写入 keepalive 失败：%s" % e, "steps": steps}
 
+    is_amd30012, amd_detail = _amd30012_prepare()
+    if is_amd30012:
+        steps.append({"step": "适配 AMD 300.12 QtCar 配置重启", "ok": True,
+                      "detail": "patched libQtCarUtils.so restartProcess"})
+        ok, o, e = ssh_ok("sv stop qtcar 2>/dev/null; sv stop qtcar-vehicle 2>/dev/null; "
+                          "sv force-stop qtcar 2>/dev/null; sv force-stop qtcar-vehicle 2>/dev/null; "
+                          "sleep 2; echo stopped", timeout=30)
+        steps.append({"step": "暂停 QtCar/QtCarVehicle", "ok": ok,
+                      "detail": (o or e).strip()[-200:]})
+
     # 先手动跑一轮 once（不启动常驻循环），保证立刻生效
     ok, o, e = ssh_ok(
         "/bin/sh %s --once >/dev/null 2>&1; "
@@ -436,6 +506,12 @@ def apply(do_autostart=True):
     steps.append({"step": "重启 eap-keepalive 常驻（加载新脚本）",
                   "ok": any(x in (o or "") for x in ("launched", "disabled")),
                   "detail": (o or e).strip()[-200:]})
+
+    if is_amd30012:
+        ok, o, e = ssh_ok("sv start qtcar 2>/dev/null; sv start qtcar-vehicle 2>/dev/null; echo started",
+                          timeout=30)
+        steps.append({"step": "启动 QtCar/QtCarVehicle", "ok": ok,
+                      "detail": (o or e).strip()[-200:]})
 
     if do_autostart:
         if ok is not None and True:
@@ -499,6 +575,12 @@ def revert():
     ok, o, e = ssh_ok("mkdir -p %s && : > %s && rm -f %s/.vapi.retry %s/.vapi.next %s/.vapi.gaveup "
                       "&& echo done" % (EAP_DIR, EAP_DISABLED, EAP_DIR, EAP_DIR, EAP_DIR), timeout=30)
     steps.append({"step": "置 disabled（哨兵）", "ok": ok, "detail": (o or e).strip()})
+
+    rok, rdet = _amd30012_restore()
+    steps.append({"step": "还原 AMD 300.12 QtCar 重启补丁", "ok": rok,
+                  "detail": rdet[:200]})
+    if "AMD30012" in rdet:
+        ssh_ok("sv restart qtcar 2>/dev/null; sv restart qtcar-vehicle 2>/dev/null; echo restarted", timeout=30)
 
     bad = [s for s in steps if not s["ok"]]
     if not bad:

@@ -245,6 +245,10 @@ internal static class PageConfig
 
     internal static bool Success(string output)
     {
+        catalog.Clear();
+        missingCount = 0;
+        offlineMode = true;
+        // 先试车机真实 dump（隧道连通时 current 为真机当前值；live_missing 标记本构建无此键）
         try
         {
             using var doc = JsonDocument.Parse(output);

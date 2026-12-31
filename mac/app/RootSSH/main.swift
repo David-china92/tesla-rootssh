@@ -114,6 +114,11 @@ final class Backend: ObservableObject {
     // 300.12 LVM 触发链（整盘 128 MiB，会清空 U 盘）
     @Published var lvmMsg = ""
     @Published var lvmBusy = false
+    /// 车机芯片：amd（Ryzen，默认）/ atom（Intel MCU2）——两者 LVM 元数据 pe 调参不同
+    @Published var lvmChip = "amd"
+    /// 300.12 盘面代理：ssh（默认，LBA 131072 = ssh_agent.sh 反连 PC）
+    /// / sector（扇区邮箱，预埋 id; uname -a，免网络）/ sector_trigger（扇区邮箱 + 预埋拉 fixip.sh 的触发命令）
+    @Published var lvmAgent = "ssh"
 
     // 配置页
     @Published var cfg: CfgDump?
@@ -304,6 +309,51 @@ final class Backend: ObservableObject {
         cancel.keyEquivalent = "\r"
         ok.keyEquivalent = ""
         return alert.runModal() == .alertSecondButtonReturn
+
+    /// lvm_usb.py --inspect 的 JSON → 一行可读的判读。
+    /// 最关键的是 ran：LBA 131329 首字节 'L' = 越界写命中过（加载器跑过）。
+    /// 扇区邮箱盘（agent_mode=sector）再读命令区 / 输出区 / 状态区：out 里有 uid=0(root) 就是 ROOT。
+    nonisolated static func lvmFriendly(_ o: String) -> String {
+        guard let s = o.range(of: "{"),
+              let d = String(o[s.lowerBound...]).data(using: .utf8),
+              let j = try? JSONSerialization.jsonObject(with: d) as? [String: Any] else {
+            return String(o.suffix(300))
+        }
+        let chip = (j["chip"] as? String) ?? ""
+        let hosts = (j["hosts"] as? String) ?? ""
+        let mode = (j["agent_mode"] as? String) ?? ""
+        var out = "设备 \((j["model"] as? String) ?? "?")  \(j["size_gb"] ?? "?") GB"
+        if j["is_lvm_boot"] as? Bool == true {
+            let cn = chip == "atom" ? "Atom（Intel MCU2 · ice）" : (chip == "amd" ? "AMD（Ryzen · infoz）" : chip)
+            out += "\n✅ 300.12 LVM 触发盘，芯片 \(cn.isEmpty ? "?" : cn)"
+        } else {
+            out += "\n❌ 不是 300.12 的 LVM 触发盘（blob 的 sha256 不匹配任何芯片）"
+        }
+        if mode == "sector" { out += "；代理 = 扇区邮箱（免网络）" }
+        else if j["has_agent"] as? Bool == true { out += "；代理 = SSH 反连 ssh_agent.sh" }
+        if mode != "sector" {
+            if hosts.isEmpty { out += "；REV_HOSTS 为空" } else { out += "；REV_HOSTS=\(hosts)" }
+        }
+        if j["ran"] as? Bool == true {
+            out += "\n✅ 车机跑过这个盘（LBA 131329 = 0x4C）——越界写命中了 cmd->filter"
+        } else if let m = j["marker_byte"] as? Int {
+            out += String(format: "\n⚠️ 车机没跑过这个盘（LBA 131329 = 0x%02X，不是 0x4C）"
+                          + "——芯片/pe 不匹配，或 udev 没起 pvscan；看 esp32/README.md 的分段判读", m)
+        }
+        if mode == "sector" {
+            let cmd = (j["cmd"] as? String) ?? ""
+            let st = (j["status"] as? String) ?? ""
+            let outTxt = (j["out"] as? String) ?? ""
+            if !cmd.isEmpty { out += "\n命令区 131200：" + cmd.replacingOccurrences(of: "\n", with: " ⏎ ").prefix(160) }
+            if !st.isEmpty { out += "\n状态 131328：\(st)" }
+            if !outTxt.isEmpty { out += "\n输出区 131264：\n\(outTxt.prefix(1200))" }
+            if j["root_confirmed"] as? Bool == true {
+                out += "\n✅ ROOT CONFIRMED：输出区含 uid=0(root)"
+            } else if j["ran"] as? Bool == true && outTxt.isEmpty {
+                out += "\n⚠️ 加载器跑过但输出区还空：插车等 10 秒以上再拔；或检查 131200 的 id 是否递增（改命令要换 id）"
+            }
+        }
+        return out
     }
 
     func pyScript(_ name: String, _ args: [String] = []) async -> (Int32, String) {
@@ -650,11 +700,16 @@ extension Backend {
         // 和 200.x 的「一键制作」一样先起服务：root 代理会来 HTTP 8000 拉 fixip.sh（EAP 开机自启用它），
         // 隧道也要靠本机的 rev_ssh_server 2222 接车机反连。
         await startServices(silent: true)
-        lvmMsg = "② 生成 128 MiB LVM 镜像（REV_HOSTS=\(ip)）…"
+        lvmMsg = lvmAgent == "ssh"
+            ? "② 生成 128 MiB LVM 镜像（REV_HOSTS=\(ip)）…"
+            : "② 生成 128 MiB LVM 镜像（扇区邮箱，\(lvmAgent == "sector_trigger" ? "预埋触发命令 IP=\(ip)" : "预埋 id; uname -a")）…"
         // 选中的网卡 IP 排最前（revwatch 先试它），其余 IP 依次兜底
         var ipArgs = [ip]
         for n in nics where !n.ip.isEmpty && !ipArgs.contains(n.ip) { ipArgs.append(n.ip) }
-        let (brc, bo) = await pyScript("lvm_usb.py", ["--build", "--ips", ipArgs.joined(separator: " ")])
+        var buildArgs = ["--build", "--ips", ipArgs.joined(separator: " "), "--chip", lvmChip]
+        if lvmAgent == "sector" { buildArgs += ["--agent", "sector"] }
+        if lvmAgent == "sector_trigger" { buildArgs += ["--agent", "sector", "--trigger"] }
+        let (brc, bo) = await pyScript("lvm_usb.py", buildArgs)
         guard brc == 0, let bd = bo.data(using: .utf8),
               let bj = try? JSONSerialization.jsonObject(with: bd) as? [String: Any],
               let img = bj["path"] as? String else {
@@ -681,6 +736,10 @@ extension Backend {
         if rc == 0 && o.contains("\"ok\": true") {
             lvmMsg = "✅ 300.12 LVM 触发盘制作成功：整盘 128 MiB，会清空 U 盘原有数据。"
                   + "\n插到车机 USB 口，等 5~10 秒再拔掉。"
+            if lvmAgent != "ssh" {
+                lvmMsg += "\n扇区邮箱模式：插车 10 秒后拔回电脑，点「LVM 盘检查」看输出区有没有 uid=0(root)"
+                       + "（或 Linux ice 5.4.302-PLK）。"
+            }
         } else {
             lvmMsg = "❌ LVM 写盘失败：\n\(Backend.friendly(o))"
         }
@@ -689,7 +748,7 @@ extension Backend {
     func inspectLVM() async {
         guard !selectedDisk.isEmpty else { lvmMsg = "⚠️ 先选择 U 盘"; return }
         let (_, o) = await pyScript("lvm_usb.py", ["--inspect", selectedDisk])
-        lvmMsg = "LVM 盘检查：\n" + o
+        lvmMsg = "LVM 盘检查：\n" + Backend.lvmFriendly(o)
     }
 
     // MARK: Root SSH
@@ -1548,16 +1607,35 @@ struct HomeView: View {
                                 .disabled(backend.busy || backend.selectedDisk.isEmpty)
                         }
                     }.padding(4)
-                } label: { Label("2. 专用 U 盘（只写末尾 N-2 扇区，不保证保留现有文件，仅用专用空盘）", systemImage: "sdcard") }
+                } label: { Label("2. 200.11 及以下车机 · REMOVE_CMD 盘（只写末尾 N-2 扇区，不会清空现有文件）", systemImage: "sdcard") }
 
                 GroupBox {
                     VStack(alignment: .leading, spacing: 8) {
-                        Text("2026.26.300.12 车机走 LVM 触发链（B_66030 恶意 PV 元数据 → LBA0 加载器 → LBA 131072 root 代理），"
-                             + "与上面 200.x 的 REMOVE_CMD 末扇区链是两条独立的路。")
+                        Text("2026.26.300.12 车机走 LVM 触发链（恶意 PV 元数据 → LBA0 加载器 → LBA 131072 代理），"
+                             + "和上面 200.11 的 REMOVE_CMD 末扇区链是两条独立的路：U 盘只能二选一（整盘被识别成 LVM2_member 就不再是 isw_raid_member）。")
                             .font(.caption).foregroundStyle(.secondary)
-                        Text("整盘写入 128 MiB 镜像，会清空该 U 盘的原有文件（专用 U 盘，≥ 128 MiB）。"
-                             + "镜像里的 REV_HOSTS 用当前选中的网卡 IP（换 Wi-Fi 要重做）。")
+                        Text("整盘写入 128 MiB 镜像，会清空该 U 盘原有文件（专用盘，≥ 128 MiB）。"
+                             + "电脑和车机同一个 Wi-Fi；换 IP 要重做。")
                             .font(.caption).foregroundStyle(.secondary)
+                        HStack(spacing: 8) {
+                            Text("车机芯片").font(.caption).foregroundStyle(.secondary)
+                            Picker("", selection: $backend.lvmChip) {
+                                Text("AMD（Ryzen · infoz）").tag("amd")
+                                Text("Atom（Intel MCU2 · ice）").tag("atom")
+                            }.labelsHidden().frame(width: 190)
+                            Text("选错芯片 = pvscan 读完元数据就退出（不执行加载器）")
+                                .font(.caption).foregroundStyle(.secondary)
+                        }
+                        HStack(spacing: 8) {
+                            Text("代理").font(.caption).foregroundStyle(.secondary)
+                            Picker("", selection: $backend.lvmAgent) {
+                                Text("SSH 反连（需本机 HTTP 8000 + 2222）").tag("ssh")
+                                Text("扇区邮箱（预埋 id; uname -a，免网络）").tag("sector")
+                                Text("扇区邮箱 + 预埋触发命令（拉 fixip.sh）").tag("sector_trigger")
+                            }.labelsHidden().frame(width: 320)
+                            Text("邮箱版插车 10 秒 → 拔回电脑 →「LVM 盘检查」看输出区")
+                                .font(.caption).foregroundStyle(.secondary)
+                        }
                         HStack(spacing: 10) {
                             Button {
                                 Task { await backend.createLVMUSB() }
@@ -1572,7 +1650,7 @@ struct HomeView: View {
                                 .textSelection(.enabled).frame(maxWidth: .infinity, alignment: .leading)
                         }
                     }.padding(4)
-                } label: { Label("2b. 300.12 车机：LVM 触发盘（整盘 128 MiB，会清空 U 盘）", systemImage: "internaldrive") }
+                } label: { Label("2b. 300.12 车机 · LVM 触发盘（整盘 128 MiB，会清空 U 盘）", systemImage: "internaldrive") }
 
                 GroupBox {
                     VStack(alignment: .leading, spacing: 10) {
@@ -1608,8 +1686,10 @@ struct HomeView: View {
                     }.padding(4)
                 } label: { Label("3. 一键操作", systemImage: "gearshape.2") }
 
-                Text("用法：插好带可靠 UUID 且非 GPT/MBR 有效布局的专用 U 盘（空盘或已完整备份；弱身份/占位/重复盘不列出/会清空选择）→ 点「一键制作」并确认 → 把 U 盘插到车机等 3~5 秒再拔掉 → 通道连通后自动读取配置。电脑和车机必须在同一个可互通的 Wi-Fi；换 Wi-Fi 后要重新制作一次 U 盘。"
-                     + "300.12 车机：点 2b 区「制作 300.12 LVM 触发盘（整盘写）」（会清空 U 盘），插车机等 5~10 秒再拔。")
+                Text("先对固件选路：车机 软件 → 版本号 是 2026.26.200.11 及以下 → 用 2 区 + 3 区「一键制作 U 盘并启动 SSH」（只写末扇区，不清盘）；"
+                     + "是 2026.26.300.12 → 用 2b 区（整盘写，会清空 U 盘，插车机等 5~10 秒再拔）。"
+                     + "两条链互斥：U 盘整盘被认成 LVM2_member 时 REMOVE_CMD 不会触发，反之亦然。"
+                     + "电脑和车机必须在同一个可互通的 Wi-Fi；换 Wi-Fi / 换 IP 后要重新制作一次。")
                     .font(.caption).foregroundStyle(.secondary)
             }
             .padding(22)
@@ -1685,8 +1765,8 @@ struct ConfigView: View {
                     .font(.caption).foregroundStyle(.secondary)
                 Spacer()
                 if let c = backend.cfg {
-                    Text("显示 \(rows.count)/\(c.total)   |   可改 \(rows.filter(\.editable).count)   |   已改 \(changes.count)"
-                         + ((c.liveMissing ?? 0) > 0 ? "   |   全表缺少 \(c.liveMissing ?? 0)" : ""))
+                    Text("显示 \(filtered.count)/\(c.total)   |   可改 \(c.editable)   |   已改 \(c.changed)"
+                         + ((c.liveMissing ?? 0) > 0 ? "   |   本构建无 \(c.liveMissing ?? 0)" : ""))
                         .font(.caption).bold()
                 }
                 if backend.cfgLoading { ProgressView().controlSize(.small) }
@@ -2297,9 +2377,9 @@ struct MCUView: View {
                 // ───────────────────────── B. 库补丁组
                 GroupBox {
                     VStack(alignment: .leading, spacing: 10) {
-                        Text("八组共用 /home/tesla/car-menu/libGUI.patch 等副本；同偏移共用条目（如 extras / drivemodes 重叠的函数）"
-                             + "按同一目标字节幂等处理，回滚时保留其它组仍在用的共用字节；每次下发都是绝对目标字节并先核对原版字节，"
-                             + "不符即中止；fsd-cn 下无法 100% 确认的条目会安全跳过并在结果中明确列出。")
+                        Text("六组共用 /home/tesla/car-menu/libGUI.patch 等副本（偏移互不重叠，各自启用 / 回滚互不影响）；"
+                             + "每次下发都是绝对目标字节并先核对原版字节，不符即中止；"
+                             + "fsd-cn 下无法 100% 确认的条目会安全跳过并在结果中明确列出。")
                             .font(.caption).foregroundStyle(.secondary)
 
                         HStack {
@@ -2770,6 +2850,12 @@ struct RootSSHApp: App {
             j += "\"cdhash\": \"\(cd)\", "
             j += "\"adhoc\": \(s.adhoc), "
             j += "\"bundle_id\": \"\(bid)\", "
+            // 几何信息：ioctl 双节点 / IOKit / diskutil 哪条读到、另一条 errno 是什么
+            let gd = DiskWriter.geometryDiag(dev)
+            let gsrc = DiskWriter.esc(gd.g?.source ?? "")
+            let gerr = DiskWriter.esc(gd.err)
+            let gtotal = gd.g?.total ?? 0
+            let gbps = gd.g?.bps ?? 0
             j += "\"ok\": \(okv), "
             j += "\"path\": \"\(pp)\", "
             j += "\"errs\": \"\(er)\", "

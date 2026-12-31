@@ -89,7 +89,7 @@ class TestRestoreCustomPlan(unittest.TestCase):
     def test_restore_batches_lib_groups_and_restarts_once(self):
         events = []
         with mock.patch.object(restore.trs_state, "get",
-                               return_value={"groups": ["media", "summon"]}), \
+                               return_value={"groups": ["theater", "summon"]}), \
                 mock.patch.object(restore.mcu_mod, "tunnel_up", return_value=True), \
                 mock.patch.object(restore.mcu_mod, "legacy_cleanup", return_value=_fake_legacy()), \
                 mock.patch.object(restore, "_detect_custom", return_value={}), \
@@ -104,14 +104,14 @@ class TestRestoreCustomPlan(unittest.TestCase):
                                       or {"ok": True, "msg": "restarted", "steps": []})):
             res = restore.restore()
         self.assertTrue(res["ok"], res)
-        self.assertEqual(events[:2], [("apply", "media", False), ("apply", "summon", False)])
+        self.assertEqual(events[:2], [("apply", "theater", False), ("apply", "summon", False)])
         self.assertEqual(events[2], ("restart", ["qtcar", "qtcar-vehicle"]))
         self.assertEqual([e[0] for e in events], ["apply", "apply", "restart"])
 
     def test_restore_defers_service_restarts_for_mcu_and_refreshes_flags(self):
         events = []
         with mock.patch.object(restore.trs_state, "get",
-                               return_value={"mcu": 1, "webcam_full": 1, "groups": ["media", "extras"]}), \
+                               return_value={"mcu": 1, "webcam_full": 1, "groups": ["theater", "otahide"]}), \
                 mock.patch.object(restore.mcu_mod, "tunnel_up", return_value=True), \
                 mock.patch.object(restore.mcu_mod, "legacy_cleanup", return_value=_fake_legacy()), \
                 mock.patch.object(restore, "_detect_custom", return_value={}), \
