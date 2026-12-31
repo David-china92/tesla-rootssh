@@ -4,12 +4,14 @@
 - 内置配置目录 catalog.tsv（键名\t类别\t模块\t中文说明\t默认值\t...）
 - 读车机当前值：走反向 SSH 隧道执行 `ldvs`
 - 写值：单次 SSH 内 `lv` 读旧值 → `sdv <key> <value>` → `lv` 回读校验
-- 初读值备份首次读取时原子写入 backups/initial_config.json（绝不写入空字典）
+- 初读值按车辆分开保存，旧版无归属的备份只保留，不自动还原
 - 每次改动记 backups/config_changes.csv
 
 被 SwiftUI / WinForms app 通过子进程调用，输出 JSON。
 """
 import os
+import hashlib
+import tempfile
 import sys
 import re
 import json
@@ -17,6 +19,7 @@ import csv
 import subprocess
 import socket
 import argparse
+from contextlib import contextmanager
 from datetime import datetime
 
 ROOT = os.path.dirname(os.path.abspath(__file__))
@@ -126,19 +129,30 @@ def parse_ldvs(text):
         line = line.strip()
         if not line:
             continue
+        # 新版车机的 ldvs 会先输出 Name,Value 表头；数据行以首个逗号
+        # 分隔键和值（值自身可能包含逗号、等号或空格），key 含空白/等号
+        # 视为噪声行跳过。旧版本仍可能只输出 key=value，保留兼容分支。
         if re.fullmatch(r"Name\s*,\s*Value", line, flags=re.IGNORECASE):
             continue
-        if "," in line:
-            k, _, v = line.partition(",")
-            k, v = k.strip(), v.strip()
-            if k and not any(ch.isspace() for ch in k) and "=" not in k:
-                vals[k] = v
-                continue
-        if "=" in line:
-            k, _, v = line.partition("=")
-            k, v = k.strip(), v.strip()
-            if k and not any(ch.isspace() for ch in k):
-                vals[k] = v
+        k, sep, v = line.partition(",")
+        if not sep or "=" in k:
+            k, sep, v = line.partition("=")
+        k, v = k.strip(), v.strip()
+        if not sep or not k or any(ch.isspace() for ch in k):
+            continue
+        # 保留列表中原有的逗号，只对一对完整的 CSV 引号做解码。
+        if sep == "," and v.startswith('"') and v.endswith('"'):
+            try:
+                fields = next(csv.reader([v], strict=True))
+            except csv.Error:
+                return {}
+            if len(fields) != 1:
+                return {}
+            v = fields[0]
+        if k in vals and vals[k] != v:
+            # 同名键冲突时无法确定来源，不能让最后一行覆盖之前的身份。
+            return {}
+        vals[k] = v
     return vals
 
 
@@ -147,57 +161,130 @@ def read_live():
         "printf '__TRS_BEGIN__\\n'; /usr/local/bin/ldvs; "
         "lrc=$?; printf '\\n__TRS_LDVS_RC=%s\\n__TRS_END__\\n' \"$lrc\"",
         timeout=45)
-    if rc != 0 or "__TRS_BEGIN__" not in o or "__TRS_END__" not in o:
-        return None, (e or "隧道未连通或 ldvs 执行失败")
-    seg = o.split("__TRS_BEGIN__", 1)[1].split("__TRS_END__", 1)[0]
-    ldvs_rc = 0
-    if "__TRS_LDVS_RC=" in seg:
-        body, _, tail = seg.rpartition("__TRS_LDVS_RC=")
-        try:
-            ldvs_rc = int(tail.strip().splitlines()[0])
-        except Exception:
-            ldvs_rc = 1
-    else:
-        body = seg
+    if rc != 0 or o.count("__TRS_BEGIN__") != 1 or o.count("__TRS_END__") != 1:
+        return None, (e or "配置读取失败或返回内容不完整")
+    seg, end, _ = o.partition("__TRS_BEGIN__")[2].partition("__TRS_END__")
+    body, marker, tail = seg.rpartition("__TRS_LDVS_RC=")
+    if not end or not marker or "__TRS_LDVS_RC=" in body or not re.fullmatch(r"[0-9]{1,3}", tail.strip()):
+        return None, "配置读取缺少完整的退出状态"
+    ldvs_rc = int(tail.strip())
     if ldvs_rc != 0:
         return None, (e or "ldvs 退出码异常（rc=%d）" % ldvs_rc)
     vals = parse_ldvs(body)
     if not vals:
-        return None, "ldvs 返回空内容（QtCarDvServer 可能正在重启）"
+        return None, "配置为空、格式不完整或同名字段冲突"
     return vals, None
 
 
-def initial_path():
-    return os.path.join(BACKUP, "initial_config.json")
+def vehicle_id(vals):
+    """只使用已有数据中明确标注的 VIN，不推断车型或用配置值代替身份。"""
+    vins = {_unquote_lv(v).upper() for k, v in (vals or {}).items()
+            if k.upper() == "VIN" or k.upper().endswith("_VIN")}
+    if len(vins) != 1:
+        return None
+    vin = vins.pop()
+    if not re.fullmatch(r"[A-HJ-NPR-Z0-9]{17}", vin) or len(set(vin)) == 1:
+        return None
+    return hashlib.sha256(vin.encode("ascii")).hexdigest()
+
+
+def initial_path(vehicle=None):
+    if vehicle is None:
+        return os.path.join(BACKUP, "initial_config.json")
+    if not re.fullmatch(r"[a-f0-9]{64}", vehicle):
+        raise ValueError("无效的车辆标识")
+    return os.path.join(BACKUP, "initial_config_" + vehicle + ".json")
 
 
 def changes_csv():
     return os.path.join(BACKUP, "config_changes.csv")
 
 
-def load_initial():
-    p = initial_path()
-    if os.path.exists(p):
-        try:
-            with open(p, encoding="utf-8") as f:
-                return json.load(f).get("vals", {})
-        except Exception:
-            return {}
-    return {}
+def _read_record(path, vehicle):
+    with open(path, encoding="utf-8") as f:
+        obj = json.load(f)
+    if not isinstance(obj, dict) or obj.get("vehicle") != vehicle:
+        raise ValueError("备份归属不匹配")
+    vals = obj.get("vals")
+    if not isinstance(vals, dict) or not vals or not all(
+            isinstance(k, str) and isinstance(v, str) for k, v in vals.items()):
+        raise ValueError("初读值备份内容无效")
+    return vals
 
 
-def save_initial(vals):
-    if not vals:
-        return initial_path()
+def _extra_name(key):
+    return hashlib.sha256(key.encode("utf-8")).hexdigest() + ".json"
+
+
+def load_initial(vehicle=None):
+    path = initial_path(vehicle)
+    extra = path + ".d"
+    try:
+        vals = _read_record(path, vehicle)
+    except FileNotFoundError:
+        if os.path.lexists(extra) or os.path.lexists(path):
+            raise ValueError("缺少完整的初读记录")
+        return {}
+    try:
+        names = os.listdir(extra)
+    except FileNotFoundError:
+        return vals
+    for name in names:
+        if not name.endswith(".json"):
+            continue
+        entry = _read_record(os.path.join(extra, name), vehicle)
+        key = next(iter(entry))
+        if len(entry) != 1 or name != _extra_name(key) or vals.get(key):
+            raise ValueError("初读记录内容冲突")
+        vals.update(entry)
+    return vals
+
+
+@contextmanager
+def _staged_text(path, encoding):
+    # 临时文件与目标同目录，避免写到一半就破坏现有文件。
+    f = tempfile.NamedTemporaryFile(mode="w", dir=os.path.dirname(os.path.abspath(path)),
+                                    prefix=".config-", encoding=encoding, newline="", delete=False)
+    try:
+        with f:
+            yield f
+            f.flush()
+            os.fsync(f.fileno())
+    except BaseException:
+        os.unlink(f.name)
+        raise
+
+
+def _publish_initial(p, vehicle, vals):
+    with _staged_text(p, "utf-8") as f:
+        json.dump({"ts": datetime.now().isoformat(), "vehicle": vehicle, "vals": vals},
+                  f, ensure_ascii=False, indent=1)
+    # 只发布完整且不存在的初读记录。并发读取得到同一份原件。
+    try:
+        os.link(f.name, p)
+    except FileExistsError:
+        pass
+    finally:
+        os.unlink(f.name)
+
+
+def save_initial(vals, vehicle=None):
+    path = initial_path(vehicle)
+    usable = {k: v for k, v in vals.items() if v.strip()}
+    if not usable:
+        return path
     ensure_backup()
-    p = initial_path()
-    if not os.path.exists(p):
-        tmp = p + ".tmp"
-        with open(tmp, "w", encoding="utf-8") as f:
-            json.dump({"ts": datetime.now().isoformat(), "vals": vals},
-                      f, ensure_ascii=False, indent=1)
-        os.replace(tmp, p)
-    return p
+    previous = load_initial(vehicle)
+    if not previous:
+        _publish_initial(path, vehicle, usable)
+        previous = load_initial(vehicle)
+    # 保持原件不可变。迟到的键分别记录首次非空值，多个进程也不会覆盖对方。
+    for key, value in usable.items():
+        if not previous.get(key):
+            extra = path + ".d"
+            os.makedirs(extra, mode=0o700, exist_ok=True)
+            _publish_initial(os.path.join(extra, _extra_name(key)), vehicle, {key: value})
+    return path
 
 
 def log_change(key, old, new, ok, note=""):
@@ -278,13 +365,30 @@ def write_item(key, value):
     return dict(ok=ok, sdv_rc=sdv_rc, old=old, now=now, raw=(o or "").strip()[:400])
 
 
+def _snapshot(vehicle, key, current, initial):
+    data = json.dumps([vehicle, key, current, initial], separators=(",", ":"))
+    return hashlib.sha256(data.encode("utf-8")).hexdigest()
+
+
 def dump():
     items = load_catalog()
     live, err = read_live()
     up = (live is not None) or tunnel_up()
-    if live:
-        save_initial(live)
-    initial = load_initial()
+    vehicle = vehicle_id(live)
+    initial = {}
+    warning = ""
+    if vehicle:
+        # 仅保存配置目录中的键。备份文件及界面不包含 VIN 明文。
+        snapshot = {it["key"]: live[it["key"]] for it in items if it["key"] in live}
+        try:
+            save_initial(snapshot, vehicle)
+            initial = load_initial(vehicle)
+            if not initial:
+                warning = "未读取到可备份的配置项"
+        except (OSError, ValueError):
+            warning = "初读值备份不可用，请检查备份目录和现有文件"
+    elif live:
+        warning = "无法确认车辆身份，已暂停初读备份和还原"
     out = []
     editable = 0
     changed = 0
@@ -298,31 +402,72 @@ def dump():
         else:
             cur = it["default"]
             if live is not None:
+                # 车机 ldvs 里没有这个键（如 fsd-cn 缺 20 个 catalog 键）：
+                # current 回落为 catalog 默认值，但必须明确标记，不伪装成车机实测值
                 missing = True
                 src = "default"
                 live_missing += 1
             else:
                 src = "offline"
         ini = initial.get(k, None)
-        is_changed = (ini is not None and not missing and cur != "" and not _bool_same(cur, ini)
+        is_changed = (src == "live" and ini not in (None, "") and cur != "" and not _bool_same(cur, ini)
                       and str(cur).strip() != str(ini).strip())
         if is_changed:
             changed += 1
-        editable += 1
+        backed_up = bool(vehicle and src == "live" and cur and ini)
+        can_edit = (backed_up and cur.strip().lower() in (_BOOL_TRUE | _BOOL_FALSE)
+                    and ini.strip().lower() in (_BOOL_TRUE | _BOOL_FALSE))
+        editable += int(can_edit)
         out.append(dict(key=k, kind=it["kind"], module=it["module"], desc=it["desc"],
                         default=it["default"], current=cur, initial=ini,
-                        changed=is_changed, editable=True,
+                        changed=is_changed, editable=can_edit,
+                        snapshot=_snapshot(vehicle, k, cur, ini) if backed_up else None,
                         live_missing=missing, source=src))
     return dict(tunnel=up, offline=(live is None), error=err,
                 tunnel_error=_tunnel_probe.get("error", ""),
+                vehicle=vehicle, backup_warning=warning,
                 total=len(items), editable=editable, changed=changed,
                 live_missing=live_missing, items=out)
 
 
+def restore_item(key, expected, snapshot=None):
+    return checked_change(key, expected, snapshot, None)
+
+
+def checked_change(key, expected, snapshot, value):
+    if not expected:
+        return dict(ok=False, msg="请先读取当前车辆的配置")
+    live, err = read_live()
+    if not live or vehicle_id(live) != expected:
+        return dict(ok=False, msg=err or "车辆身份变化或无法确认，已取消操作")
+    if key not in live or not live[key] or not any(it["key"] == key for it in load_catalog()):
+        return dict(ok=False, msg="当前车辆缺少该配置或当前值为空")
+    try:
+        initial = load_initial(expected)
+    except (OSError, ValueError):
+        return dict(ok=False, msg="初读值备份无效，已取消操作")
+    if not initial.get(key):
+        return dict(ok=False, msg="无初读值")
+    if value is None and _bool_same(live[key], initial[key]):
+        return dict(ok=True, skipped=True, msg="当前值已与初读值相同")
+    if snapshot != _snapshot(expected, key, live[key], initial[key]):
+        return dict(ok=False, msg="当前值或初读值与预览不一致，请重新读取")
+    if value is not None:
+        if (value not in ("true", "false") or
+                any(v.strip().lower() not in (_BOOL_TRUE | _BOOL_FALSE)
+                    for v in (live[key], initial[key]))):
+            return dict(ok=False, msg="仅允许修改已备份的布尔值")
+        if _bool_same(live[key], value):
+            return dict(ok=True, skipped=True, msg="当前值已符合要求")
+    return write_item(key, initial[key] if value is None else value)
+
+
 def export_csv(path):
+    name = os.path.basename(path).casefold()
+    if not name.endswith(".csv") or name == "config_changes.csv":
+        raise ValueError("请选择独立的 CSV 文件，不能覆盖备份或变更记录")
     d = dump()
-    ensure_backup()
-    with open(path, "w", newline="", encoding="utf-8-sig") as f:
+    with _staged_text(path, "utf-8-sig") as f:
         w = csv.writer(f)
         w.writerow(["可改", "原始键名", "当前值", "初读值", "中文说明", "模块", "类别", "车机是否有此键"])
         for it in d["items"]:
@@ -331,6 +476,11 @@ def export_csv(path):
                         it["desc"], it["module"], it["kind"],
                         "含默认值（本构建无此键）" if it.get("live_missing")
                         else ("-" if it.get("source") == "offline" else "是")])
+    try:
+        os.replace(f.name, path)
+    except OSError:
+        os.unlink(f.name)
+        raise
     return dict(ok=True, path=path, count=len(d["items"]))
 
 
@@ -357,6 +507,8 @@ def main():
     ap.add_argument("--tunnel-status", action="store_true")
     ap.add_argument("--write", nargs=2, metavar=("KEY", "VALUE"))
     ap.add_argument("--restore", metavar="KEY")
+    ap.add_argument("--expect-vehicle", metavar="ID")
+    ap.add_argument("--expect-snapshot", metavar="ID")
     ap.add_argument("--export", metavar="PATH")
     ap.add_argument("--probe", action="store_true")
     a = ap.parse_args()
@@ -372,13 +524,9 @@ def main():
         print(json.dumps({k: d[k] for k in ("tunnel", "tunnel_error", "offline", "total", "editable", "changed")},
                          ensure_ascii=False))
     elif a.write:
-        print(json.dumps(write_item(a.write[0], a.write[1]), ensure_ascii=False))
+        print(json.dumps(checked_change(a.write[0], a.expect_vehicle, a.expect_snapshot, a.write[1]), ensure_ascii=False))
     elif a.restore:
-        ini = load_initial()
-        if a.restore not in ini:
-            print(json.dumps(dict(ok=False, msg="无初读值"), ensure_ascii=False))
-        else:
-            print(json.dumps(write_item(a.restore, ini[a.restore]), ensure_ascii=False))
+        print(json.dumps(restore_item(a.restore, a.expect_vehicle, a.expect_snapshot), ensure_ascii=False))
     elif a.export:
         print(json.dumps(export_csv(os.path.expanduser(a.export)), ensure_ascii=False))
     else:

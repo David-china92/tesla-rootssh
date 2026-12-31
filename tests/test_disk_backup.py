@@ -1199,7 +1199,12 @@ class DeviceFlowTests(unittest.TestCase):
                 proc.stdin.write("\n"); proc.stdin.flush()
             except Exception:
                 pass
-            proc.wait(timeout=5)
+            try:
+                proc.communicate(timeout=5)
+            except subprocess.TimeoutExpired:
+                proc.kill()
+                proc.communicate()
+                raise
 
     def test_target_short_read_forbidden_before_occupied(self):
         lay = usbdisk.analyze_layout(make_valid_mbr(65536, 512),

@@ -4,16 +4,27 @@ using System.Drawing;
 using System.IO;
 using System.Linq;
 using System.Text;
+using System.Text.Json;
 using System.Windows.Forms;
 
 namespace TeslaRootSSH;
 
 internal static class PageConfig
 {
-    private sealed record Row(string key, string kind, string module, string desc, string def, bool liveMissing);
+    private sealed record Row(string key, string kind, string module, string desc, string def, bool liveMissing, bool editable = false, bool changed = false, string snapshot = "");
     private static readonly List<Row> catalog = new();
     private static int missingCount = 0;
-    private static bool offlineMode = false;
+    private static bool offlineMode = true;
+    private static bool busy;
+    private static string vehicle = "";
+    private static string backupWarning = "";
+
+    internal static (string vehicle, string snapshot, string current)? Preview(string key)
+    {
+        var item = catalog.FirstOrDefault(r => r.key == key && r.editable);
+        if (busy || offlineMode || vehicle == "" || item == null || item.snapshot == "") return null;
+        return (vehicle, item.snapshot, item.def);
+    }
 
     public static Control Build()
     {
@@ -23,16 +34,16 @@ internal static class PageConfig
         
 
         var h1 = Ui.H1("车机配置开关"); h1.Location = new Point(20, y); Add(h1); y += 36;
-        var sub = Ui.Sub1("SSH 通道连通后自动读取车机全量配置表并生成可改开关。"); sub.Location = new Point(20, y); Add(sub); y += 30;
+        var sub = Ui.Sub1("点击重新读取获取当前值。仅实测的布尔值可直接切换。"); sub.Location = new Point(20, y); Add(sub); y += 30;
 
         var search = new TextBox { Location = new Point(70, y), Width = 210 }; Add(new Label { Text = "搜索", AutoSize = true, ForeColor = Ui.Fg, Location = new Point(24, y + 4) }); Add(search);
         var kind = new ComboBox { DropDownStyle = ComboBoxStyle.DropDownList, Location = new Point(300, y), Width = 110 }; Add(kind);
         var mod = new ComboBox { DropDownStyle = ComboBoxStyle.DropDownList, Location = new Point(420, y), Width = 150 }; Add(mod);
-        var onlyEdit = new CheckBox { Text = "只看可改", Checked = true, AutoSize = true, ForeColor = Ui.Fg, Location = new Point(585, y) }; Add(onlyEdit);
+        var onlyEdit = new CheckBox { Text = "只看可改", Checked = false, AutoSize = true, ForeColor = Ui.Fg, Location = new Point(585, y) }; Add(onlyEdit);
         var reload = Ui.Btn("重新读取", 90); reload.Location = new Point(690, y); Add(reload);
         y += 34;
 
-        var status = Ui.Sub1("离线：内置配置表已载入，SSH 通道连通后自动读取车机当前值"); status.Location = new Point(20, y); Add(status);
+        var status = Ui.Sub1("正在读取配置…"); status.Location = new Point(20, y); Add(status);
         var countLbl = Ui.Sub1(""); countLbl.Location = new Point(860, y); Add(countLbl); y += 24;
 
         var grid = new DataGridView
@@ -63,90 +74,139 @@ internal static class PageConfig
         var bRestoreAll = Ui.Btn("一键还原初读值", 130); bRestoreAll.Location = new Point(420, y); Add(bRestoreAll);
         var bExport = Ui.Btn("导出当前表", 110); bExport.Location = new Point(560, y); Add(bExport);
         y += 40;
-        var note = Ui.Sub1("改动前自动记录旧值，初读值保存在 backups；部分派生开关重启后可能自动恢复。"); note.Location = new Point(20, y); Add(note);
+        var note = Ui.Sub1("确认车辆身份后按车保存初读值。还原仅处理与初读值不同的项目。"); note.Location = new Point(20, y); Add(note);
 
-        LoadCatalog();
-        kind.Items.Add("全部大类"); foreach (var k in catalog.Select(r => r.kind).Distinct()) kind.Items.Add(k); kind.SelectedIndex = 0;
-        mod.Items.Add("全部模块"); foreach (var m in catalog.Select(r => r.module).Distinct().OrderBy(x => x)) mod.Items.Add(m); mod.SelectedIndex = 0;
+        async Task RunExclusive(Func<Task> action)
+        {
+            if (busy || root.IsDisposed) return;
+            busy = true;
+            root.Enabled = false;
+            try { await action(); }
+            catch (Exception ex)
+            {
+                catalog.Clear();
+                offlineMode = true;
+                vehicle = "";
+                if (!root.IsDisposed) { Refresh(); status.Text = "操作未完成：" + ex.Message; }
+            }
+            finally
+            {
+                busy = false;
+                if (!root.IsDisposed) root.Enabled = true;
+            }
+        }
+
+        async Task ReadAndRefresh()
+        {
+            if (root.IsDisposed) return;
+            status.Text = "读取中…";
+            var result = await Task.Run(() => Backend.RunPython("car_config.py", "--dump"));
+            if (root.IsDisposed) return;
+            LoadCatalog(result);
+            if (kind.Items.Count == 0)
+            {
+                kind.Items.Add("全部大类");
+                foreach (var k in catalog.Select(r => r.kind).Distinct()) kind.Items.Add(k);
+                kind.SelectedIndex = 0;
+                mod.Items.Add("全部模块");
+                foreach (var m in catalog.Select(r => r.module).Distinct().OrderBy(x => x)) mod.Items.Add(m);
+                mod.SelectedIndex = 0;
+            }
+            Refresh();
+        }
+
+        void UpdateButtons()
+        {
+            var selected = grid.SelectedRows.Count > 0 ? grid.SelectedRows[0].Tag as Row : null;
+            bTrue.Enabled = bFalse.Enabled = !offlineMode && selected?.editable == true;
+            bRestore.Enabled = !offlineMode && vehicle != "" && selected?.changed == true;
+        }
 
         void Refresh()
         {
             string q = search.Text.Trim().ToLower();
             var rows = catalog.Where(r =>
+                (!onlyEdit.Checked || r.editable) &&
                 (kind.SelectedIndex <= 0 || r.kind == (string)kind.SelectedItem!) &&
                 (mod.SelectedIndex <= 0 || r.module == (string)mod.SelectedItem!) &&
                 (q == "" || r.key.ToLower().Contains(q) || r.desc.Contains(q) || r.module.Contains(q)));
             grid.Rows.Clear();
             foreach (var r in rows)
             {
-                int idx = grid.Rows.Add("是", r.key,
+                int idx = grid.Rows.Add(r.editable ? "是" : "否", r.key,
                     r.liveMissing ? BoolText(r.def) + " [默认]" : BoolText(r.def),
                     r.liveMissing ? r.desc + "（本构建无此键，显示默认值）" : r.desc,
                     r.module);
                 grid.Rows[idx].Tag = r;
             }
+            status.Text = offlineMode ? "读取失败或离线，当前显示内置默认值" :
+                $"已读取当前值，{catalog.Count(r => r.changed)} 项有变化。{backupWarning}";
+            UpdateButtons();
+            bRestoreAll.Enabled = !offlineMode && vehicle != "" && catalog.Any(r => r.changed);
             countLbl.Text = $"显示 {grid.Rows.Count}/{catalog.Count}" + (missingCount > 0 ? $"  本构建无 {missingCount}" : "");
         }
         search.TextChanged += (s, e) => Refresh();
         kind.SelectedIndexChanged += (s, e) => Refresh();
         mod.SelectedIndexChanged += (s, e) => Refresh();
         onlyEdit.CheckedChanged += (s, e) => Refresh();
-        reload.Click += (s, e) =>
-        {
-            status.Text = "读取中…";
-            LoadCatalog(); Refresh();
-            status.Text = ServiceMgr.PortUp(2200)
-                ? ("已连通：当前值为车机真实值" + (missingCount > 0 ? $"（本构建缺少 {missingCount} 个 catalog 键，显示为默认值）" : ""))
-                : "离线：内置配置表已载入，SSH 通道连通后自动读取车机当前值";
-        };
+        reload.Click += async (s, e) => await RunExclusive(ReadAndRefresh);
         grid.SelectionChanged += (s, e) =>
         {
+            UpdateButtons();
             if (grid.SelectedRows.Count > 0)
             {
                 var r = grid.SelectedRows[0];
                 detail.Text = $"{r.Cells[1].Value}   [{r.Cells[4].Value}]   {r.Cells[3].Value}";
                 if (r.Tag is Row row && row.liveMissing)
-                    detail.Text += "\r\n⚠️ 本构建的 ldvs 没有此键：当前显示的是 catalog 默认值，并非车机实测值，写入可能无效。";
+                    detail.Text += "\r\n⚠️ 本构建的 ldvs 没有此键：当前显示的是 catalog 默认值，并非车机实测值，已禁止修改。";
             }
         };
-        void WriteSel(string value)
+        async Task WriteSel(string value)
         {
             if (grid.SelectedRows.Count == 0) { Msg("先选中一行"); return; }
-            var key = grid.SelectedRows[0].Cells[1].Value?.ToString() ?? "";
-            if (!ServiceMgr.PortUp(2200)) { Msg("隧道未连通：先在①页启动 SSH 通道"); return; }
-            var (rc, o) = Backend.RunPython("car_config.py", $"--write \"{key}\" \"{value}\"");
-            var good = rc == 0 && o.Contains("\"ok\": true");
+            if (offlineMode || grid.SelectedRows[0].Tag is not Row { editable: true } item || item.snapshot == "") return;
+            var key = item.key;
+            var (rc, o) = await Task.Run(() => Backend.RunPython("car_config.py", $"--write \"{key}\" \"{value}\" --expect-vehicle {vehicle} --expect-snapshot {item.snapshot}"));
+            if (root.IsDisposed) return;
+            var good = rc == 0 && Success(o);
             Msg(good ? $"{key} = {value} 写入成功（已回读校验）" : $"写入失败：{o.Trim()}");
-            if (good) grid.SelectedRows[0].Cells[2].Value = BoolText(value);
+            await ReadAndRefresh();
         }
 
-        bTrue.Click += (s, e) => WriteSel("true");
-        bFalse.Click += (s, e) => WriteSel("false");
-        bRestore.Click += (s, e) =>
+        bTrue.Click += async (s, e) => await RunExclusive(() => WriteSel("true"));
+        bFalse.Click += async (s, e) => await RunExclusive(() => WriteSel("false"));
+        async Task Restore(List<Row> keys)
         {
-            if (grid.SelectedRows.Count == 0) { Msg("先选中一行"); return; }
-            var key = grid.SelectedRows[0].Cells[1].Value?.ToString() ?? "";
-            if (!ServiceMgr.PortUp(2200)) { Msg("隧道未连通：先在①页启动 SSH 通道"); return; }
-            var (rc, o) = Backend.RunPython("car_config.py", $"--restore \"{key}\"");
-            Msg(rc == 0 && o.Contains("\"ok\": true") ? $"已还原 {key} 初读值" : $"还原失败：{o.Trim()}");
-            Refresh();
-        };
-        bRestoreAll.Click += (s, e) =>
-        {
-            if (!ServiceMgr.PortUp(2200)) { Msg("隧道未连通：先在①页启动 SSH 通道"); return; }
-            if (MessageBox.Show("把所有已改动项还原为初读值？", "确认", MessageBoxButtons.OKCancel) != DialogResult.OK) return;
-            var keys = catalog.Select(r => r.key).ToList();
-            int ok = 0, bad = 0;
-            foreach (var k in keys)
+            if (offlineMode || vehicle == "" || keys.Count == 0) { Msg("没有可确认的初读值差异"); return; }
+            if (MessageBox.Show($"确认还原 {keys.Count} 个已改动项？任一项核对失败将停止。", "确认",
+                MessageBoxButtons.OKCancel, MessageBoxIcon.Warning, MessageBoxDefaultButton.Button2) != DialogResult.OK) return;
+            int completed = 0;
+            string failure = "";
+            foreach (var row in keys)
             {
-                var (rc, o) = Backend.RunPython("car_config.py", $"--restore \"{k}\"");
-                if (rc == 0 && o.Contains("\"ok\": true")) ok++; else bad++;
+                if (root.IsDisposed) return;
+                var key = row.key;
+                status.Text = $"正在核对 {completed+1}/{keys.Count}…";
+                var (rc, o) = await Task.Run(() => Backend.RunPython("car_config.py", $"--restore \"{key}\" --expect-vehicle {vehicle} --expect-snapshot {row.snapshot}"));
+                if (root.IsDisposed) return;
+                if (rc != 0 || !Success(o))
+                {
+                    failure = $"\n{key} 未完成，已停止。请检查车辆身份和备份。";
+                    break;
+                }
+                completed++;
             }
-            Msg($"还原完成：成功 {ok}，失败 {bad}");
-            Refresh();
+            await ReadAndRefresh();
+            Msg($"还原核对完成 {completed}/{keys.Count}{failure}");
+        }
+        bRestore.Click += async (s, e) =>
+        {
+            if (grid.SelectedRows.Count > 0 && grid.SelectedRows[0].Tag is Row { changed: true } row)
+                await RunExclusive(() => Restore(new List<Row> { row }));
         };
+        bRestoreAll.Click += async (s, e) => await RunExclusive(() => Restore(catalog.Where(r => r.changed).ToList()));
         bExport.Click += (s, e) => Export(grid);
-        Refresh();
+        root.HandleCreated += async (s, e) => await RunExclusive(ReadAndRefresh);
         return root;
     }
 
@@ -159,28 +219,49 @@ internal static class PageConfig
     }
     private static void Msg(string t) => MessageBox.Show(t, "Tesla Root SSH", MessageBoxButtons.OK, MessageBoxIcon.Information);
 
-    private static void LoadCatalog()
+    internal static bool Success(string output)
+    {
+        try
+        {
+            using var doc = JsonDocument.Parse(output);
+            return doc.RootElement.ValueKind == JsonValueKind.Object &&
+                doc.RootElement.TryGetProperty("ok", out var ok) && ok.ValueKind == JsonValueKind.True;
+        }
+        catch (JsonException) { return false; }
+    }
+
+    private static void LoadCatalog((int code, string output) result)
     {
         catalog.Clear();
         missingCount = 0;
         offlineMode = true;
+        vehicle = backupWarning = "";
         // 先试车机真实 dump（隧道连通时 current 为真机当前值；live_missing 标记本构建无此键）
         try
         {
-            var (rc, o) = Backend.RunPython("car_config.py", "--dump");
+            var (rc, o) = result;
             if (rc == 0 && o.Contains("\"items\""))
             {
                 using var doc = System.Text.Json.JsonDocument.Parse(o);
                 // 只有 dump 明确 offline=false 才视为连通；离线导出时「车机是否有此键」列与 mac 一致写 "-"
                 offlineMode = !doc.RootElement.TryGetProperty("offline", out var om)
                               || om.ValueKind != System.Text.Json.JsonValueKind.False;
+                if (doc.RootElement.TryGetProperty("vehicle", out var id) && id.GetString() is string hex
+                    && hex.Length == 64 && hex.All(Uri.IsHexDigit)) vehicle = hex;
+                if (doc.RootElement.TryGetProperty("backup_warning", out var warning))
+                    backupWarning = warning.GetString() ?? "";
                 foreach (var it in doc.RootElement.GetProperty("items").EnumerateArray())
                 {
                     string G(string k) => it.TryGetProperty(k, out var v) && v.ValueKind == System.Text.Json.JsonValueKind.String ? (v.GetString() ?? "") : "";
                     bool missing = it.TryGetProperty("live_missing", out var lm) && lm.ValueKind == System.Text.Json.JsonValueKind.True;
                     var cur = G("current");
-                    if (cur == "") cur = G("default");
-                    catalog.Add(new Row(G("key"), G("kind"), G("module"), G("desc"), cur, missing));
+                    bool live = !offlineMode && !missing && G("source") == "live";
+                    bool Flag(string k) => it.TryGetProperty(k, out var flag) && flag.ValueKind == JsonValueKind.True;
+                    if (!live) cur = G("default");
+                    var snapshot = G("snapshot");
+                    bool backedUp = live && vehicle != "" && snapshot.Length == 64 && snapshot.All(Uri.IsHexDigit);
+                    catalog.Add(new Row(G("key"), G("kind"), G("module"), G("desc"), cur, missing,
+                        backedUp && Flag("editable"), backedUp && Flag("changed"), snapshot));
                     if (missing) missingCount++;
                 }
                 if (catalog.Count > 0) return;
@@ -188,13 +269,15 @@ internal static class PageConfig
         }
         catch { }
 
+        catalog.Clear();
+        offlineMode = true;
+        missingCount = 0;
+        vehicle = backupWarning = "";
         var candidates = new[]
         {
             Path.Combine(Backend.ScriptsDir, "catalog.tsv"),
             Path.Combine(AppContext.BaseDirectory, "catalog.tsv"),
-            "catalog.tsv",
-            "/Users/zhaoyueyin/tesla-rootssh-win/catalog.tsv",
-            "/Users/zhaoyueyin/tesla-rootssh-mac/catalog.tsv"
+            "catalog.tsv"
         };
         foreach (var p in candidates)
         {
@@ -212,18 +295,20 @@ internal static class PageConfig
 
     private static void Export(DataGridView grid)
     {
-        var sfd = new SaveFileDialog { FileName = "车机配置表.csv", Filter = "CSV|*.csv" };
+        using var sfd = new SaveFileDialog { FileName = "车机配置表.csv", Filter = "CSV|*.csv" };
         if (sfd.ShowDialog() == DialogResult.OK)
         {
-            using var w = new StreamWriter(sfd.FileName, false, new UTF8Encoding(true));
-            w.WriteLine("可改,原始键名,当前值,中文说明,模块,车机是否有此键");
-            foreach (DataGridViewRow r in grid.Rows)
+            try
             {
-                string src = r.Tag is Row row && row.liveMissing ? "含默认值（本构建无此键）"
-                           : (offlineMode ? "-" : "是");
-                w.WriteLine($"{r.Cells[0].Value},{r.Cells[1].Value},{r.Cells[2].Value},{r.Cells[3].Value},{r.Cells[4].Value},{src}");
+                ConfigCsv.Save(sfd.FileName, grid.Rows.Cast<DataGridViewRow>().Select(r =>
+                {
+                    string src = r.Tag is Row row && row.liveMissing ? "含默认值（本构建无此键）"
+                               : (offlineMode ? "-" : "是");
+                    return r.Cells.Cast<DataGridViewCell>().Select(c => c.Value?.ToString() ?? "").Append(src);
+                }));
+                Msg("已导出：" + sfd.FileName);
             }
-            Msg("已导出：" + sfd.FileName);
+            catch (Exception ex) { Msg("导出失败：" + ex.Message); }
         }
     }
 }

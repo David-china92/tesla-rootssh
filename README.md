@@ -41,7 +41,7 @@ Windows 版（C# / .NET 10 WinForms）与 macOS 版（SwiftUI）功能与中文�
 5. `revwatch.sh` 用 `ssh -R` 把车机 `127.0.0.1:2222` 反向映射到电脑的 `127.0.0.1:2200`
 6. 电脑 `ssh -i id_tesla -p 2200 root@127.0.0.1` → 车机 root shell
 
-隧道建立后，图形界面提供**配置开关表**（读车机 `ldvs` 配置、改值、回读校验）、**自定义命令**、**文件管理**（浏览 / 编辑 / 上传 / 下载，保存前自动 `.bak`）、**AI 帮改**（用你自己的 OpenAI 兼容中转，让 AI 从内置候选里挑要改的项）、**车机补丁**（哨兵回放 / 库补丁组 / SR 显示增强）、**车辆模型 / 全屏 UI**（集成 MCU2-Model-Manager，安装/启动/注册/全屏开关）。
+隧道建立后，图形界面提供**配置开关表**（读车机 `ldvs` 配置、改值、回读校验）、**自定义命令**、**文件管理**（浏览 / 编辑 / 上传 / 下载，保存前自动 `.bak`）、**AI 帮改**（本地关键词筛选，手动确认改动）、**车机补丁**（哨兵回放 / 库补丁组 / SR 显示增强）、**车辆模型 / 全屏 UI**（集成 MCU2-Model-Manager，安装/启动/注册/全屏开关）。
 
 ---
 
@@ -221,7 +221,7 @@ sudo .venv/bin/python lvm_usb.py --device /dev/rdiskN --ips "192.168.x.y" --yes
 | **② 车机配置开关** | 隧道连通时用 `car_config.py --dump` 读车机真实当前值，否则回落到 `catalog.tsv`；勾选改值后写入并**回读校验**，支持「还原初始」「导出 CSV」 |
 | **③ 自定义命令** | 单行 Linux 命令通过 SSH 在车机执行，输出/报错实时显示，支持历史（↑↓）、停止、清屏 |
 | **④ 文件管理** | `ls -la` 浏览、编辑保存（自动生成 `.bak`）、还原 `.bak`、上传 / 下载（scp 走 :2200） |
-| **⑤ AI 帮改** | 填你自己的 OpenAI 兼容中转地址 / Key / 模型；AI **只从内置候选里选**可改项，写入仍走车机 `sdv` 并回读校验 |
+| **⑤ AI 帮改** | 关键词在本地匹配，仅列出已备份的可改开关。确认前请逐项检查目标值 |
 | **⑥ 车机补丁** | 都是「改车机自带二进制 / 库 → bind-mount 覆盖 → 重启服务」，不改 `/usr` 原件，车机重启后失效需重跑。**A 哨兵回放**：按**符号名**定位 `QtCarServer` 的 `hasMobileDashcamViewer / mobileDashcamViewerEnabled / hasWebcamFeature`（不再写死偏移）+ `libQtCarGUI` 三处（CN 跳转改 jmp、入口恒 true、`WebcamSwitch::updateSwitch` 去 premium 门控），建远程录像标志文件，并做**实时哨兵**（`hermes-livestream` 去 factory 门控 + `GUI_mobileCameraAccessEnabled=true`）；另有独立按钮**能力全放开**（参考 ZZctines/tesla-infoz-webcam-unlock）：对 `QtCarServer / libQtCarGUI / libQtCarVAPI` 三库按符号名把 10 个 `VehicleUtils` 摄像头能力函数（Capabilities / Feature / MobileDashcam / Summon / Selfie / SentryPreviews / CabinCamera / Photobooth）入口打成 `b001c39090` 恒 true + GUI 的 `WebCamSettings::isAvailable`，另建 `remote_photobooth_enabled`；**不闪灯**（独立按钮）：按符号名定位 `WebcamCommandHandler::headlightTimerTick()`，入口 3 字节换 `31 c0 c3`（`xor eax,eax; ret`，原厂 `41 57 41` 整段替换才栈平衡）—— 这个 tick 在摄像头会话激活期间把 `GUI_headLightFlashRequest` 写成 1，短路后开实时摄像头大灯不再闪；视频 / 音频 / WebRTC 与接近灯、回家照明、远光、转向灯全不动，跟 A 区共用 `/tmp/QtCarServer.patched` 副本，A 区重跑时会自动补回这 3 字节；**B 库补丁组**：`vent`（副驾出风 / 欢迎动画）、`theater`（剧场 / 全挡视频 / 挡内全屏 / Boombox）、`drivemodes`（加速模式 / 牵引力 / TLSSC / 自动换挡 / AP 限速 / USS 十区）、`otahide`（关闭 OTA / 屏蔽更新弹窗）、`summon`（智能召唤 1000m / 配置变化不重启）、`fsd`（FSD 控制权 / 全能力放开 24 处）、`noelon`（17 个服务桩 + odin 远程执行面封堵）；**C SR 显示增强**：`libApVizGodot` 18 处 dd 补丁 + 注入 lane_smooth 代码页 + `ap_visualization.zip` shader / 配色改写；**D EAP 无模块**（sdv 开关法）：`VAPI_autopilot=Enhanced(2)` + 一组 EAP `FEATURE_*` 开关 + 每 5 秒 keepalive + `/home/tesla/fixip.sh` 开机自启，不碰证书 / `.so` / FSD 专属开关；**E 车机重启后一键恢复**：每次启用都记进 `/home/tesla/.trs_state.json`（`/home` 重启保留），重启后照单重放 |
 | **⑦ 车辆模型 / 全屏** | 集成 **MCU2-Model-Manager v0.2.0**（仅 Model 3 Intel MCU2，已验证中国区 2026.26.200.11 / 2025.45.32.1）。安装/更新随包的上游 Release、启动/停止车辆模型进程、注册应用栏图标、恢复原厂 3D 模型；**全屏 UI** 通过 `mcu2ctl` 按 `libQtCarGUI` 符号与代码特征定位后修改 `QtCar` 运行态开关（不写文件、不重启 QtCar）；`2026.26` 自动展开，`2025.45` 需手拖左侧栏。模型浏览、下载、360° 预览、切换和自定义 GitHub/GitLab 订阅仍在车机「车辆模型」App 内操作 |
 
@@ -363,8 +363,14 @@ open app/RootSSH.app
 **Q：②页的配置读出来是空的？**
 隧道未连通时回落到内置 `catalog.tsv`（320 项，只有默认值没有当前值）。连通后走 `car_config.py --dump` 读车机真实值。
 
+初读备份只保存目录中的配置项。软件从本次返回的数据中识别唯一的 17 位 VIN，按其摘要分别保存初读值。未能识别、读取失败或记录损坏时不自动还原。旧版 `initial_config.json` 原样保留，不会自动迁移。新版首次读取的值只代表当时的车况，可能已包含之前的改动。
+
+首次读取时缺少的配置项会在之后读到非空值时单独备份，原始备份保持不变。“只看可改”仅列出当前值和初读值均为布尔值的已备份开关。修改和还原前会重新核对车辆、当前值和初读值。批量还原仅处理有差异的项目，失败时停止，已完成的项目不会自动撤销。命令行修改和还原现在也必须提供对应预览中的车辆和配置快照标识。
+
+macOS 文件编辑器在保存前，将打开时的原文暂存于用户的 `~/Library/Application Support/TeslaRootSSH/Recovery` 目录。确认成功后删除这份临时原文。失败或应用中断时会留下只读副本，可能包含私人数据。请先核对原文件和副本，确认恢复后再清理。
+
 **Q：AI 页会不会把我的车机数据传出去？**
-不会。API 地址 / Key / 模型只保存在本机，不打包进程序。发给模型的是候选键名与说明，写入始终由本地 `sdv` 执行并回读校验。
+候选在本地按关键词匹配。测试连接时会向填写的服务地址发送请求和 API 凭据，请只使用信任的地址。
 
 ---
 

@@ -165,7 +165,7 @@ $TS serve status
 - **只暴露某个本地端口**（车机本来就有 sshd 等）：`$TS serve --bg --tcp=2222 tcp://127.0.0.1:22` 然后 `ssh -p 2222 root@tesla-mcu`；`$TS serve reset` 清除。
 - **升级**：重跑 `install.sh --version <新版本> --auth-key …`（`--force` 强制重装当前版本）。
 - **手动加入 / 重登**：`$TS up --hostname=tesla-mcu --ssh --accept-dns=false --auth-key=…`
-- **卸载**：`sh install.sh --uninstall`（停进程、清自启项、删除安装目录）；再到 Tailscale 后台删掉设备。
+- **卸载**：`sh install.sh --uninstall`（核对安装目录、停进程、清理匹配的自启项和应用文件，保留状态、日志及其他文件）；再到 Tailscale 后台删掉设备。
 - **常用安装参数**（`sh install.sh --help`）：
 
   | 参数 / 环境变量 | 默认 | 说明 |

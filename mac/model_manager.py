@@ -119,6 +119,7 @@ fi
 printf 'RUNNING=%%s\n' "$RUNNING"
 printf 'REGISTERED=%%s\n' "$([ -d "$W" ] && echo 1 || echo 0)"
 printf 'MODEL_MOUNTED=%%s\n' "$(awk '$2=="%(model)s"{n=1} END{print n+0}' /proc/mounts 2>/dev/null)"
+printf 'MODEL_LAYERS=%%s\n' "$(awk -v t="%(model)s" '$5==t{n++} END{print n+0}' /proc/self/mountinfo 2>/dev/null)"
 printf 'MODEL_MOUNT_SRC=%%s\n' "$(awk -v t="%(model)s" '$5==t{src=$4} END{print src}' /proc/self/mountinfo 2>/dev/null)"
 printf 'VERSION=%%s\n' "$(cat "$H/.mcu2mm-version" 2>/dev/null)"
 printf 'STATE_B64=%%s\n' "$(base64 "$H/data/state/state.json" 2>/dev/null | tr -d '\n')"
@@ -200,6 +201,11 @@ def _status_dict():
     mount_src = vals.get("MODEL_MOUNT_SRC") or ""
     sr_zip_mounted = raw_mounted and _is_sr_zip_mount(mount_src)
     mounted = raw_mounted and not sr_zip_mounted
+    # 文件名或活动记录不足以认定挂载归属。清理前必须能确认唯一来源。
+    model_source = (mount_src.startswith(("/thirdparty/apviz-models/", "/home/thirdparty/apviz-models/"))
+                    and "/../" not in mount_src)
+    clear_allowed = ((vals.get("MODEL_MOUNTED") == "0" and not mount_src and vals.get("MODEL_LAYERS") == "0")
+                     or (mounted and model_source and vals.get("MODEL_LAYERS") == "1"))
     arch = vals.get("ARCH") or ""
     version = vals.get("VERSION") or ("0.2.0" if installed else "")
     fs = {"ok": False, "kind": "unknown", "state": bool(state.get("fullscreen_ui")),
@@ -233,6 +239,8 @@ def _status_dict():
             msg = "已安装 v%s，车辆模型进程当前未启动。车机重启后需重新 Root，再启动并注册图标。" % version
         elif not registered:
             msg = "已安装且进程运行中，但应用栏图标尚未注册；请点「注册到应用栏」（会重启 QtCar，停车操作）。"
+        elif mounted and not mount_src and not active:
+            msg = "已检测到资源覆盖，无法确认来源，已禁止清理。"
         elif mounted:
             msg = "已安装并运行，当前显示自定义模型%s。" % (("：" + active) if active else "")
         elif sr_zip_mounted:
@@ -250,7 +258,8 @@ def _status_dict():
         "helper": helper,
         "running": running,
         "registered": registered,
-        "model_mounted": mounted,
+        "model_mounted": mounted and bool(model_source or active),
+        "clear_allowed": clear_allowed,
         "sr_zip_mounted": sr_zip_mounted,
         "version": version,
         "active_model": active,
@@ -454,6 +463,8 @@ def action_factory():
             "已中止以免误卸 SR 增强（如需卸除 SR 增强请到「车机补丁 → C 区」点回滚）。",
             steps,
         )
+    if not st.get("clear_allowed"):
+        return _fail("挂载来源无法确认或有多层覆盖，已停止清理，保留现有资源", steps)
     was_running = bool(st.get("running"))
     if was_running:
         rc, out, err = mcu_mod.ssh("sh %s/scripts/stop.sh" % q(HOME_DIR), timeout=30)

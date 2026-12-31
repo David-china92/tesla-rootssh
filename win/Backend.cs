@@ -96,7 +96,7 @@ public static class Backend
 
     public static string TeslaKey => Path.Combine(ScriptsDir, "ssh", "id_tesla");
 
-    public static (int code, string output) SshRun(string command, int timeoutMs = 30000)
+    public static (int code, string output) SshRun(string command, int timeoutMs = 30000, bool fileContent = false)
     {
         var psi = new ProcessStartInfo
         {
@@ -123,15 +123,16 @@ public static class Backend
             var o = p.StandardOutput.ReadToEndAsync();
             var e = p.StandardError.ReadToEndAsync();
             if (!p.WaitForExit(timeoutMs)) { try { p.Kill(true); } catch { } return (124, "执行超时"); }
-            var txt = o.Result + e.Result;
+            // 诊断信息不能成为编辑器正文。命令页保留完整输出。
+            var txt = fileContent && p.ExitCode == 0 ? o.Result : o.Result + e.Result;
             return (p.ExitCode, txt);
         }
         catch (Exception ex) { return (1, ex.Message); }
     }
 
     // 异步执行（UI 不卡）
-    public static Task<(int code, string output)> SshRunAsync(string command, int timeoutMs = 30000)
-        => Task.Run(() => SshRun(command, timeoutMs));
+    public static Task<(int code, string output)> SshRunAsync(string command, int timeoutMs = 30000, bool fileContent = false)
+        => Task.Run(() => SshRun(command, timeoutMs, fileContent));
 
     // 隧道探测：与 mac car_config.py --tunnel-status 一致，失败时带具体原因
     public static (bool up, string error) TunnelStatus()

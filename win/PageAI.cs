@@ -49,11 +49,11 @@ internal static class PageAI
         }
 
         var h1 = Ui.H1("AI 帮改"); h1.Location = new Point(20, y); Add(h1); y += 36;
-        var sub = Ui.Sub1("用你自己的 OpenAI 兼容 API 中转。AI 只从内置候选里选可改项，写入仍走车机 sdv，并回读校验。"); sub.Location = new Point(20, y); Add(sub); y += 30;
+        var sub = Ui.Sub1("按本地关键词匹配。仅可修改配置页已读取且已备份的布尔值，请先核对目标值。"); sub.Location = new Point(20, y); Add(sub); y += 30;
 
         Lbl("API 配置（只保存在本机，不打包进 EXE，不上传）", 20, y, true); y += 24;
         Lbl("中转地址", 24, y + 4); var baseBox = new TextBox { Location = new Point(100, y), Width = 600, Text = "https://你的中转/v1" }; Add(baseBox); y += 30;
-        Lbl("API Key", 24, y + 4); var keyBox = new TextBox { Location = new Point(100, y), Width = 600, Text = "" }; Add(keyBox); y += 30;
+        Lbl("API Key", 24, y + 4); var keyBox = new TextBox { UseSystemPasswordChar = true, Location = new Point(100, y), Width = 600, Text = "" }; Add(keyBox); y += 30;
         Lbl("模型", 24, y + 4); var modelBox = new TextBox { Location = new Point(100, y), Width = 600, Text = "" }; Add(modelBox); y += 34;
         var bTest = Ui.Btn("测试连接", 90); bTest.Location = new Point(24, y); Add(bTest);
         var bDemo = Ui.Btn("填入示例", 90); bDemo.Location = new Point(122, y); Add(bDemo); y += 40;
@@ -78,12 +78,19 @@ internal static class PageAI
             BorderStyle = BorderStyle.FixedSingle
         };
         Add(cand); y += 232;
+        var target = new ComboBox { Location = new Point(200, y), Width = 175, DropDownStyle = ComboBoxStyle.DropDownList };
+        target.Items.AddRange(new[] { "请选择目标值", "设为 true", "设为 false" });
+        target.SelectedIndex = 0;
+        Add(target);
         var bWrite = Ui.Primary("确认写入（选中项）", 160); bWrite.Location = new Point(24, y); Add(bWrite);
 
         var pool = Pool();
         var shown = new List<(string key, string desc, string module)>();
         bMatch.Click += (s, e) =>
         {
+            target.SelectedIndex = 0;
+            shown.Clear();
+            cand.Items.Clear();
             var q = req.Text.Trim();
             if (q == "") return;
             var words = new List<string>(q.ToLower().Split(new[] { ' ', ',', '，', ';', '；', '/', '、' }, StringSplitOptions.RemoveEmptyEntries));
@@ -102,10 +109,10 @@ internal static class PageAI
                     (it.key.ToLower().Contains("lang") || it.desc.Contains("语言") || it.desc.Contains("英文"))) return true;
                 return false;
             });
-            shown = hits.ToList();
+            shown = hits.Where(x => PageConfig.Preview(x.key) != null).ToList();
             cand.Items.Clear();
             foreach (var it in shown) cand.Items.Add($"{it.key}   {it.desc}");
-            hint.Text = $"匹配到 {shown.Count} 个候选";
+            hint.Text = shown.Count > 0 ? $"匹配到 {shown.Count} 个候选" : "未匹配到可修改项，请先到配置页读取并确认备份。";
         };
         bTest.Click += async (s, e) =>
         {
@@ -128,28 +135,38 @@ internal static class PageAI
         bDemo.Click += (s, e) => { baseBox.Text = "https://你的中转/v1"; keyBox.Text = "sk-填你自己的"; hint.Text = "示例仅用于看界面，请换成真实配置"; };
         bWrite.Click += async (s, e) =>
         {
-            var picked = cand.CheckedIndices;
-            if (picked.Count == 0) { MessageBox.Show("请先勾选候选", "Tesla Root SSH"); return; }
-            if (!ServiceMgr.PortUp(2200)) { MessageBox.Show("隧道未连通：先在①页启动 SSH 通道", "Tesla Root SSH"); return; }
-            if (MessageBox.Show($"将写入 {picked.Count} 项到车机（写前自动记录原值，可回滚）。继续？", "确认写入",
-                    MessageBoxButtons.OKCancel) != DialogResult.OK) return;
-            bWrite.Enabled = false;
+            if (target.SelectedIndex < 1 || cand.CheckedIndices.Count == 0)
+            { hint.Text = "请勾选候选并选择目标值"; return; }
+            var v = target.SelectedIndex == 1 ? "true" : "false";
+            var picked = new List<(string key, string vehicle, string snapshot, string current)>();
+            foreach (int i in cand.CheckedIndices)
+            {
+                var key = shown[i].key;
+                if (PageConfig.Preview(key) is not { } preview)
+                { hint.Text = "配置已变化，请重新读取"; return; }
+                picked.Add((key, preview.vehicle, preview.snapshot, preview.current));
+            }
+            var details = string.Join("\n", picked.Select(x => $"{x.key}   {x.current} → {v}"));
+            if (MessageBox.Show($"确认修改以下 {picked.Count} 项？\n{details}", "核对改动",
+                    MessageBoxButtons.OKCancel, MessageBoxIcon.Warning, MessageBoxDefaultButton.Button2) != DialogResult.OK) return;
+            bMatch.Enabled = target.Enabled = cand.Enabled = bWrite.Enabled = false;
             var okN = 0; var failN = 0; var lines = new List<string>();
             try
             {
-                foreach (var oi in picked)
+                foreach (var item in picked)
                 {
-                    var i = (int)oi!;
-                    var key = shown[i].key;
-                    var desc = shown[i].desc;
-                    hint.Text = $"写入 {key}…（{okN + failN + 1}/{picked.Count}）";
-                    var v = Suggest(key, desc);
-                    var (rc, o) = Backend.RunPython("car_config.py", $"--write \"{key}\" \"{v}\"");
-                    var good = rc == 0 && o.Contains("\"ok\": true");
+                    if (root.IsDisposed) return;
+                    var key = item.key;
+                    hint.Text = $"正在核对 {key}…";
+                    var (rc, o) = await Task.Run(() => Backend.RunPython("car_config.py",
+                        $"--write \"{key}\" \"{v}\" --expect-vehicle {item.vehicle} --expect-snapshot {item.snapshot}"));
+                    if (root.IsDisposed) return;
+                    var good = rc == 0 && PageConfig.Success(o);
                     if (good) okN++; else failN++;
-                    lines.Add($"{key} = {v} → {(good ? "成功" : "失败：" + Trim(o, 120))}");
+                    lines.Add($"{key} = {v} → {(good ? "已核对" : "失败，停止后续操作")}");
+                    if (!good) break;
                 }
-                hint.Text = $"写入完成：成功 {okN}，失败 {failN}";
+                hint.Text = $"已核对 {okN}，失败 {failN}，未执行 {picked.Count - okN - failN}";
                 using var f = new Form
                 {
                     Text = "写入结果", Width = 780, Height = 460,
@@ -165,21 +182,21 @@ internal static class PageAI
                 f.ShowDialog(root.FindForm());
             }
             catch (Exception ex) { hint.Text = "写入异常：" + ex.Message; }
-            finally { bWrite.Enabled = true; }
+            finally
+            {
+                if (!root.IsDisposed)
+                {
+                    bMatch.Enabled = target.Enabled = cand.Enabled = bWrite.Enabled = true;
+                    target.SelectedIndex = 0;
+                    cand.Items.Clear();
+                    shown.Clear();
+                }
+            }
         };
         return root;
     }
 
     private static bool IsCjk(char c) => c >= 0x4E00 && c <= 0x9FFF;
-
-    // 按项性质推断要写入的值：语言项写 en_US，禁用类写 false，其余写 true
-    private static string Suggest(string key, string desc)
-    {
-        var k = key.ToLower();
-        if (k.Contains("lang") || desc.Contains("语言")) return "en_US";
-        if (k.StartsWith("disable") || k.Contains("disabled") || desc.StartsWith("禁用")) return "false";
-        return "true";
-    }
 
     private static string Trim(string s, int n) => s.Length <= n ? s : s.Substring(0, n) + "…";
 }

@@ -13,6 +13,9 @@ import os
 import sys
 import json
 import base64
+from functools import wraps
+from pathlib import Path
+import threading
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import mcu_mod  # noqa: E402
@@ -32,18 +35,54 @@ def _get_strict():
     if not ok:
         return None
     s = (o or "").strip()
-    if s == "__TRS_MISSING__" or not s:
+    if s == "__TRS_MISSING__":
         return {}
+    if not s:
+        return None
     try:
         d = json.loads(s)
-        return d if isinstance(d, dict) else None
+        if not isinstance(d, dict):
+            return None
+        groups = d.get("groups", [])
+        if not isinstance(groups, list) or not all(isinstance(g, str) for g in groups):
+            return None
+        if d.get("sr", 0) not in (0, 2, 3):
+            return None
+        return d
     except Exception:
         return None
 
 
-def get():
+def get(strict=False):
     d = _get_strict()
-    return d if isinstance(d, dict) else {}
+    return d if strict or isinstance(d, dict) else {}
+
+
+_guard = threading.Lock()
+
+
+def _single_writer(fn):
+    """同一用户的本地进程互斥。无法取得锁时拒绝覆盖旧记录。"""
+    @wraps(fn)
+    def guarded(*args, **kwargs):
+        with _guard:
+            try:
+                base = Path(os.environ.get("APPDATA") or Path.home()) if os.name == "nt" else (
+                    Path.home() / "Library" / "Application Support")
+                folder = base / "TeslaRootSSH"
+                folder.mkdir(mode=0o700, parents=True, exist_ok=True)
+                with (folder / "state.lock").open("a+b") as lock:
+                    if os.name == "nt":
+                        import msvcrt
+                        lock.seek(0)
+                        msvcrt.locking(lock.fileno(), msvcrt.LK_NBLCK, 1)
+                    else:
+                        import fcntl
+                        fcntl.flock(lock.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+                    return fn(*args, **kwargs)
+            except OSError:
+                return False
+    return guarded
 
 
 def put(d):
@@ -58,6 +97,7 @@ def put(d):
     return ok and "ok" in (o or "")
 
 
+@_single_writer
 def set_flag(name, on):
     d = _get_strict()
     if d is None:
@@ -69,6 +109,7 @@ def set_flag(name, on):
     return put(d)
 
 
+@_single_writer
 def group(gid, on):
     d = _get_strict()
     if d is None:
@@ -84,6 +125,7 @@ def group(gid, on):
     return put(d)
 
 
+@_single_writer
 def set_sr(side):
     d = _get_strict()
     if d is None:

@@ -417,7 +417,9 @@ def restore():
     if not mcu_mod.tunnel_up():
         return {"ok": False, "msg": "SSH 隧道未连通（先做 U 盘 Root + 启动服务）", "steps": steps}
 
-    st = trs_state.get() or {}
+    st = trs_state.get(strict=True)
+    if st is None:
+        return {"ok": False, "msg": "恢复记录读取失败或内容损坏，已停止，未执行恢复", "steps": steps}
     custom = _detect_custom()
     if not st and not any(custom.values()):
         return {"ok": False, "msg": "没有已安装记录（/home/tesla/.trs_state.json 不存在，也未检测到自定义组件）",
@@ -452,15 +454,17 @@ def restore():
             r = fn()
         except Exception as e:  # noqa: BLE001
             r = {"ok": False, "msg": str(e)}
-        ok = bool(r.get("ok"))
-        d = r.get("msg") or ""
+        failed_steps = [step.get("step", "未知步骤") for step in (r.get("steps") or [])
+                        if step.get("ok") is False]
+        ok = r.get("ok") is True and not failed_steps
+        d = ("未完成：" + "、".join(failed_steps)) if failed_steps else (r.get("msg") or "")
         modules.append(name)
         # 按实际成功写入/挂载的模块动态收集受影响服务（全跳过组不会触发重启）
         for s in (r.get("services") or []):
             if s:
                 need_services.add(s)
         # 构建下整组安全跳过（例如 fsd-cn 的 summon 全部条目未适配）不算恢复失败
-        if not ok and r.get("all_skipped"):
+        if not ok and r.get("all_skipped") and not failed_steps:
             steps.append({"step": name, "ok": True, "detail": ("本构建安全跳过：" + d)[:200]})
             warnings.append("%s 在当前构建安全跳过（未写入）" % name)
             results.append(r)
@@ -577,7 +581,10 @@ def main():
     ap.add_argument("--restore", action="store_true")
     a = ap.parse_args()
     if a.status:
-        raw = trs_state.get() or {}
+        raw = trs_state.get(strict=True)
+        if raw is None:
+            emit({"ok": False, "msg": "无法读取有效的恢复记录"})
+            return
         st_sum = {
             "mcu": bool(raw.get("mcu")), "webcam_full": bool(raw.get("webcam_full")),
             "live": bool(raw.get("live")), "eap": bool(raw.get("eap")),

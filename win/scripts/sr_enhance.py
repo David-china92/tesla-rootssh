@@ -1204,20 +1204,21 @@ def revert():
     step("停 apviz", ok, (o or e).strip()[:80])
 
     nl, hl, hz, cerr = _clear_layers()
-    if cerr:
-        step("逐层卸载", False, cerr)
+    if cerr or nl != 0:
+        step("逐层卸载", False, cerr or "剩余层 %d，保留副本" % nl)
     else:
-        step("逐层卸载", True, "剩余层 %d" % nl)
+        step("逐层卸载", True, "剩余层 0")
 
-    ok, o, e = ssh_ok("rm -f %s %s %s %s && echo CLEANED" % (CA, CZ, NA, NZ), timeout=60)
-    step("删除副本", ok and "CLEANED" in (o or ""), (o or e).strip()[:80])
-    lg = mcu_mod.legacy_cleanup()
-    if lg.get("mounts") or lg.get("removed") or not lg.get("ok"):
-        step("清理旧路径 /var/car-menu", bool(lg.get("ok")),
-             (lg.get("detail") or "")[:160])
+        ok, o, e = ssh_ok("rm -f %s %s %s %s && echo CLEANED" % (CA, CZ, NA, NZ), timeout=60)
+        step("删除副本", ok and "CLEANED" in (o or ""), (o or e).strip()[:80])
+        lg = mcu_mod.legacy_cleanup()
+        if lg.get("mounts") or lg.get("removed") or not lg.get("ok"):
+            step("清理旧路径 /var/car-menu", bool(lg.get("ok")),
+                 (lg.get("detail") or "")[:160])
 
     ok, det = _svc_restart(wait=6)
-    step("起 apviz", ok, det)
+    running = any(line.strip().startswith("run: apviz") for line in det.splitlines())
+    step("起 apviz", ok and running, det)
 
     st, _ = _stat_raw()
     sh1 = (st or {}).get("SH1", "")
@@ -1232,12 +1233,17 @@ def revert():
         {"id": 1, "expect": exp_lib[:16], "got": sh1[:16], "ok": bool(p_lib)},
         {"id": 2, "expect": exp_zip[:16], "got": sh2[:16], "ok": zip_ok},
     ]
-    if good:
+    if good and all(row["ok"] for row in steps):
         try:
             import trs_state
-            trs_state.set_sr(0)
+            saved = bool(trs_state.set_sr(0))
         except Exception:
-            pass
+            saved = False
+        step("更新恢复记录", saved)
+    failed = [row["step"] for row in steps if not row["ok"]]
+    if failed:
+        return {"ok": False, "msg": "回滚未完成：" + "、".join(failed),
+                "steps": steps, "checks": checks}
     supported = "、".join("%s lib %s… / zip %s…" % (v["label"], v["orig_lib"][:12],
                                                   v["orig_zip"][:12])
                           for v in PROFILES.values())

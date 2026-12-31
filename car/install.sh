@@ -223,18 +223,40 @@ pick_install_dir() {
         TS_DIR=/你的/可写目录 sh install.sh ..."
 }
 
+is_kit_dir() {
+	# 卸载时不把任意带 bin 的目录视为本应用的安装目录。
+	case "$1" in /*) ;; *) return 1 ;; esac
+	[ "$1" != / ] && [ ! -L "$1" ] && [ ! -L "$1/bin" ] || return 1
+	[ "$(CDPATH= cd -P "$1" 2>/dev/null && pwd)" = "$1" ] || return 1
+	for _part in config.env bin/start-tailscaled.sh bin/stop-tailscaled.sh bin/ts; do
+		[ -f "$1/$_part" ] && [ ! -L "$1/$_part" ] || return 1
+	done
+	grep -q '^# tailscale-kit ' "$1/config.env"
+}
+
 find_existing_dir() {
-	if [ -n "$INSTALL_DIR" ] && [ -d "$INSTALL_DIR/bin" ]; then
-		return 0
+	if [ -n "$INSTALL_DIR" ]; then
+		INSTALL_DIR="${INSTALL_DIR%/}"
+		is_kit_dir "$INSTALL_DIR"
+		return $?
 	fi
-	INSTALL_DIR=""
 	for _c in $CANDIDATE_DIRS; do
-		if [ -d "$_c/bin" ] && [ -f "$_c/config.env" ]; then
+		if is_kit_dir "$_c"; then
+			[ -z "$INSTALL_DIR" ] || return 1
 			INSTALL_DIR="$_c"
-			return 0
 		fi
 	done
-	return 1
+	[ -n "$INSTALL_DIR" ]
+}
+
+remove_kit_files() {
+	is_kit_dir "$INSTALL_DIR" || return 1
+	for _part in bin/ts bin/start-tailscaled.sh bin/stop-tailscaled.sh bin/status.sh \
+		bin/enable-autostart.sh bin/tailscale bin/tailscaled autostart.method config.env; do
+		rm -f "$INSTALL_DIR/$_part" || return 1
+	done
+	# 无清单的用户文件、日志和状态目录不作递归删除。
+	rmdir "$INSTALL_DIR/bin" "$INSTALL_DIR" 2>/dev/null || :
 }
 
 # ---------------------------------------------------------------------------
@@ -617,41 +639,44 @@ TSEOF
 # 卸载
 # ---------------------------------------------------------------------------
 do_uninstall() {
-	find_existing_dir || die "没有找到已安装的 tailscale-kit（可用 TS_DIR=... 指定安装目录）"
+	find_existing_dir || die "无法唯一确认安装目录，请检查 TS_DIR 和安装文件"
 	say "正在卸载：$INSTALL_DIR"
 	sh "$INSTALL_DIR/bin/stop-tailscaled.sh" >/dev/null 2>&1 || true
 
 	# systemd
-	if [ -f /etc/systemd/system/tailscale-kit.service ]; then
+	_start="$INSTALL_DIR/bin/start-tailscaled.sh"
+	if grep -Fxq "ExecStart=$_start --foreground" /etc/systemd/system/tailscale-kit.service 2>/dev/null; then
 		command -v systemctl >/dev/null 2>&1 && systemctl disable tailscale-kit.service >/dev/null 2>&1
 		rm -f /etc/systemd/system/tailscale-kit.service 2>/dev/null
 		command -v systemctl >/dev/null 2>&1 && systemctl daemon-reload >/dev/null 2>&1
 	fi
 	# rc.local
-	if [ -f /etc/rc.local ] && grep -q "$MARK" /etc/rc.local 2>/dev/null; then
-		if grep -v "$MARK" /etc/rc.local > "/etc/rc.local.tskit.$$" 2>/dev/null; then
+	if [ -f /etc/rc.local ] && grep -Fxq "sh $_start >/dev/null 2>&1 & $MARK" /etc/rc.local 2>/dev/null; then
+		if grep -Fxv "sh $_start >/dev/null 2>&1 & $MARK" /etc/rc.local > "/etc/rc.local.tskit.$$" 2>/dev/null; then
 			cat "/etc/rc.local.tskit.$$" > /etc/rc.local 2>/dev/null || true
 		fi
 		rm -f "/etc/rc.local.tskit.$$" 2>/dev/null
 	fi
-	# cron
-	if command -v crontab >/dev/null 2>&1; then
-		_REST=$(crontab -l 2>/dev/null | grep -v "$MARK" || true)
-		if [ -n "$_REST" ]; then
-			printf '%s\n' "$_REST" | crontab - 2>/dev/null || true
-		else
-			crontab -r 2>/dev/null || true
+	# 只有读取成功才处理本次安装的准确条目，绝不清空整张表。
+	if command -v crontab >/dev/null 2>&1 && _cur=$(crontab -l 2>/dev/null); then
+		_line="@reboot sh $_start >/dev/null 2>&1 & $MARK"
+		if printf '%s\n' "$_cur" | grep -Fxq "$_line"; then
+			_rest=$(printf '%s\n' "$_cur" | awk -v line="$_line" '$0 != line') || die "读取计划任务失败"
+			printf '%s\n' "$_rest" | crontab - || die "更新计划任务失败"
 		fi
 	fi
 	# local.d
-	rm -f /etc/local.d/tailscale-kit.start 2>/dev/null
+	grep -Fxq "sh $_start >/dev/null 2>&1 &" /etc/local.d/tailscale-kit.start 2>/dev/null && \
+		rm -f /etc/local.d/tailscale-kit.start 2>/dev/null
 	# runit
-	if [ -d /service/tailscale-kit ]; then
+	if [ ! -L /service/tailscale-kit ] && grep -Fxq "exec sh $_start --foreground" /service/tailscale-kit/run 2>/dev/null; then
 		command -v sv >/dev/null 2>&1 && { sv down tailscale-kit >/dev/null 2>&1 || true; sv exit tailscale-kit >/dev/null 2>&1 || true; }
-		rm -rf /service/tailscale-kit 2>/dev/null
+		rm -f /service/tailscale-kit/run 2>/dev/null
+		rmdir /service/tailscale-kit 2>/dev/null || :
 	fi
 
-	rm -rf "$INSTALL_DIR" 2>/dev/null || die "删除 $INSTALL_DIR 失败"
+	remove_kit_files || die "清理应用文件失败，保留剩余文件"
+	[ ! -d "$INSTALL_DIR" ] || warn "已保留状态、日志和未识别的文件，请人工核对：$INSTALL_DIR"
 	say "已卸载 tailscale-kit。别忘了在 Tailscale 管理后台删除这台设备（如果仍然存在）。"
 }
 
