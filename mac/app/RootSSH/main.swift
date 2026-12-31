@@ -464,6 +464,15 @@ extension Backend {
         defer { busy = false }
         usbMsg = "① 准备后台服务…"
         await startServices(silent: true)
+        // 写前复核：起服务的这几秒里 U 盘可能被拔掉 / 重新枚举（盘号变了），
+        // 提权后拿旧盘号去写会报「读不到设备几何信息」
+        if !FileManager.default.fileExists(atPath: target.device) {
+            let old = target.device
+            await refreshDisks()
+            usbMsg = "⚠️ U 盘 \(old) 已不在（拔出 / 重新枚举，盘号变了），已刷新列表，请确认新盘号后再点一次。"
+                   + (selectedDisk.isEmpty ? "" : "\n当前选中：\(selectedDisk)")
+            return
+        }
         usbMsg = "② 只写末 512 字节到 \(target.device)，请输入系统密码…"
         // 用 App 自身二进制写盘（不是 python）：TCC 的授权归属是真正执行 open() 的进程，
         // 走 python 时归属 python3.13，用户在「完全磁盘访问」里给 RootSSH.app 勾选不生效。
@@ -651,6 +660,15 @@ extension Backend {
               let img = bj["path"] as? String else {
             lvmBusy = false
             lvmMsg = "❌ 生成镜像失败：\n\(bo)"
+            return
+        }
+        // 写前复核：生成镜像这几秒里 U 盘可能被拔掉 / 重新枚举，盘号可能已变化
+        if !FileManager.default.fileExists(atPath: selectedDisk) {
+            let old = selectedDisk
+            await refreshDisks()
+            lvmBusy = false
+            lvmMsg = "⚠️ U 盘 \(old) 已不在（拔出 / 重新枚举，盘号变了），已刷新列表，请确认新盘号后再点一次。"
+                   + (selectedDisk.isEmpty ? "" : "\n当前选中：\(selectedDisk)")
             return
         }
         lvmMsg = "③ 整盘写入 128 MiB 到 \(selectedDisk)（会清空该 U 盘），请输入系统密码…"
@@ -2755,6 +2773,16 @@ struct RootSSHApp: App {
             j += "\"ok\": \(okv), "
             j += "\"path\": \"\(pp)\", "
             j += "\"errs\": \"\(er)\", "
+            // 几何信息：ioctl 双节点 / IOKit / diskutil 哪条读到、另一条 errno 是什么
+            let gd = DiskWriter.geometryDiag(dev)
+            let gsrc = DiskWriter.esc(gd.g?.source ?? "")
+            let gerr = DiskWriter.esc(gd.err)
+            let gtotal = gd.g?.total ?? 0
+            let gbps = gd.g?.bps ?? 0
+            j += "\"geom_source\": \"\(gsrc)\", "
+            j += "\"geom_err\": \"\(gerr)\", "
+            j += "\"geom_total\": \(gtotal), "
+            j += "\"geom_bps\": \(gbps), "
             j += "\"hint\": \"\(ht)\"}"
             print(j)
             if let f = r.fd { close(f) }

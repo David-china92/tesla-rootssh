@@ -9,7 +9,7 @@
 
 Windows 版（C# / .NET 10 WinForms）与 macOS 版（SwiftUI）功能与中文文案 1:1 对应，**卡密 / 联网激活已完全移除**。
 
-已对齐上游 [Tesla-USB-Root](https://github.com/Kaiser-DMr/Tesla-USB-Root) **v1.0.4（提交 `d7e092b`）**：SSH 三套密钥只读校验与缺失创建、`fixip.new` 原子替换触发命令、隧道探测错误原因提示。
+已对齐上游 [Tesla-USB-Root](https://github.com/Kaiser-DMr/Tesla-USB-Root) **v1.0.5（提交 `c1b4c1b`）**：v1.0.4 的 SSH 三套密钥只读校验与缺失创建、`fixip.new` 原子替换触发命令、隧道探测错误原因提示；以及 v1.0.5 的 **Windows 生成车机脚本强制 LF**（`make_fixip.py` 写 `fixip.sh` 用 LF 字节、CRLF 模板先规范、`car/offline-bundle.sh` 打包时 `tr -d '\r'`、`.gitattributes` 固定 `*.sh`/`*.command` 为 LF）。
 
 </div>
 
@@ -359,6 +359,10 @@ open app/RootSSH.app
 
 **Q：300.12 车机该点哪个按钮？**
 ①页 2b 区「制作 300.12 LVM 触发盘（整盘写）」。200.11 及以下还是「一键制作 U 盘并启动 SSH」。不确定固件版本就两个都试（互不干扰：LVM 盘整盘写，REMOVE_CMD 盘只动末扇区）。
+
+**Q：macOS 写盘报「读不到设备几何信息（/dev/disk4）（进程 euid=0）」？**
+这不是权限问题（euid=0 说明提权成功），而是几何信息那一步没读到容量。现在依次试三条路并把 errno 带出来：① `open` 双节点（`/dev/rdiskN` 与 `/dev/diskN`）+ `DKIOCGETBLOCKSIZE/BLOCKCOUNT`；② **IOKit 直接读 IOMedia 的 `Size`/`BlockSize` 属性（不 open 设备节点，open 被拒时也能拿到容量）**；③ `diskutil info -plist`（`TotalSize`/`DeviceBlockSize`）。三路全挂才报错，并给出「节点在不在 / 是不是整盘 / 是不是分区或合成 APFS 容器 / 要不要刷新 U 盘」的排查文本。
+另外 GUI 在提权前会复核所选盘节点是否还在（拔出或重新枚举后 `/dev/disk4` 可能已变成另一台设备），不在就自动刷新列表并提示重选。诊断命令：`Contents/MacOS/RootSSH --write-probe /dev/diskN`（输出 euid / CDHash / 两条 open 路径 errno / `geom_source`=`ioctl|iokit|diskutil` / `geom_err` / `geom_total` / `geom_bps`）。
 
 **Q：②页的配置读出来是空的？**
 隧道未连通时回落到内置 `catalog.tsv`（320 项，只有默认值没有当前值）。连通后走 `car_config.py --dump` 读车机真实值。

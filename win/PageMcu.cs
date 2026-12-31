@@ -815,8 +815,8 @@ internal static class PageMcu
                     sb.Append("：").Append(string.Join("；", merged));
                 }
             }
-            var s = sb.ToString();
-            return s == "" ? "（未返回内容）" : s;
+            var outText = sb.ToString();
+            return outText == "" ? "（未返回内容）" : outText;
         }
         catch { return raw.Length > 400 ? raw.Substring(raw.Length - 400) : raw; }
     }

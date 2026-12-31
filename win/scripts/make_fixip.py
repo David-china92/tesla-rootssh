@@ -27,6 +27,11 @@ def _auto_mac():
         return ''
 
 
+def _to_lf(text):
+    """把 CRLF / 孤立 CR 统一成 LF（不改内容，只改换行）。"""
+    return text.replace('\r\n', '\n').replace('\r', '\n')
+
+
 def render_fixip(here, ips, mac=None):
     if not ips:
         raise ValueError('没找到局域网 IPv4，检查网络连接')
@@ -41,6 +46,8 @@ def render_fixip(here, ips, mac=None):
     tpl_path = os.path.join(here, 'fixip.template.sh')
     with open(tpl_path, encoding='utf-8') as f:
         tpl = f.read()
+    # 模板在 Windows 上可能被 Git/编辑器保存成 CRLF；统一成 LF 后再注入（对齐上游 v1.0.5）。
+    tpl = _to_lf(tpl)
     out = (tpl.replace('__TESLA_AUTH_PUBKEY__', tesla_pub)
               .replace('__REV_PRIVATE_KEY__', rev_priv)
               .replace('__PC_IPS__', ' '.join(ips))
@@ -49,8 +56,11 @@ def render_fixip(here, ips, mac=None):
     if left:
         raise ValueError('fixip.sh 模板中仍有未替换占位符：%s' % left.group(0))
     dst = os.path.join(here, 'fixip.sh')
-    with open(dst, 'w', encoding='utf-8') as f:
-        f.write(out)
+    # 车机是 Linux /bin/sh；必须直接写 LF 字节，不能用文本模式 open(..., 'w')，
+    # 否则 Windows 会把每个 \n 翻译成 \r\n，车机脚本无法解析（对齐上游 v1.0.5）。
+    data = _to_lf(out).encode('utf-8')
+    with open(dst, 'wb') as f:
+        f.write(data)
     os.chmod(dst, 0o755)
     return dst
 

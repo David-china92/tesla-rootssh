@@ -89,12 +89,22 @@ make_tar() {
 	fi
 }
 
+copy_script_lf() {
+	# 车机是 Linux /bin/sh：脚本复制进包时先把 CRLF / 孤立 CR 规范成 LF，
+	# 不能原样 cp —— Windows 工作区可能因 autocrlf 把 .sh 检成 CRLF。
+	# 用纯 sh 的 tr + 临时文件，不依赖 dos2unix/sed -i 等平台差异。
+	# 注意函数内变量名不要与 copy_scripts 的 _dst 重名。
+	_srcf="$1"; _dstf="$2"
+	tr -d '\r' < "$_srcf" > "$_dstf.tmp" || die "复制 $(basename "$_srcf") 失败"
+	mv -f "$_dstf.tmp" "$_dstf" || die "复制 $(basename "$_srcf") 失败"
+}
+
 copy_scripts() {
 	# 把三个脚本 / 文档拷进 $1/tailscale-kit（安装包的一等公民）
 	_dst="$1/tailscale-kit"
 	mkdir -p "$_dst" || die "无法创建暂存目录"
-	cp "$SCRIPT_DIR/install.sh" "$_dst/install.sh" || die "复制 install.sh 失败"
-	cp "$SCRIPT_DIR/prepare-command.sh" "$_dst/prepare-command.sh" || die "复制 prepare-command.sh 失败"
+	copy_script_lf "$SCRIPT_DIR/install.sh" "$_dst/install.sh"
+	copy_script_lf "$SCRIPT_DIR/prepare-command.sh" "$_dst/prepare-command.sh"
 	chmod 0755 "$_dst/install.sh" "$_dst/prepare-command.sh" 2>/dev/null
 	if [ -f "$SCRIPT_DIR/README.md" ]; then
 		cp "$SCRIPT_DIR/README.md" "$_dst/README.md" || die "复制 README.md 失败"
