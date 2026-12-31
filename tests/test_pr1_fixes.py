@@ -1347,6 +1347,29 @@ class TestUiAndParity(unittest.TestCase):
                     open(os.path.join(WIN_DIR, fn), "rb") as fw:
                 self.assertEqual(fm.read(), fw.read(), fn)
 
+    def test_copy_paths_migrated_to_home_partition(self):
+        self.assertEqual(mcu_mod.CAR_MENU, "/home/tesla/car-menu")
+        self.assertTrue(mcu_mod.GUI_COPY.startswith("/home/tesla/car-menu/"))
+        self.assertTrue(mcu_mod.VAPI_COPY.startswith("/home/tesla/car-menu/"))
+        self.assertTrue(mcu_mod.NOFLASH_OFF.startswith("/home/tesla/car-menu/"))
+        self.assertTrue(car_patch.LAYOUT.startswith("/home/tesla/car-menu/"))
+        self.assertTrue(car_patch.ODIN_W.startswith("/home/tesla/car-menu/"))
+        self.assertEqual(SR.CM, "/home/tesla/car-menu")
+        from tesla_groups import FILES
+        for f in FILES.values():
+            self.assertTrue(f["copy"].startswith("/home/tesla/car-menu/"), f)
+
+    def test_ui_copy_path_text_updated(self):
+        with open(os.path.join(ROOT, "win", "PageMcu.cs"), encoding="utf-8") as f:
+            cs = f.read()
+        self.assertIn("/home/tesla/car-menu/libGUI.patch", cs)
+        self.assertNotIn("六组共用 /var/car-menu/libGUI.patch", cs)
+        with open(os.path.join(MAC_DIR, "app", "RootSSH", "main.swift"),
+                  encoding="utf-8") as f:
+            sw = f.read()
+        self.assertIn("/home/tesla/car-menu/libGUI.patch", sw)
+        self.assertNotIn("六组共用 /var/car-menu/libGUI.patch", sw)
+
     def test_win_page_mcu_aligns_restore_ui(self):
         with open(os.path.join(ROOT, "win", "PageMcu.cs"), encoding="utf-8") as f:
             cs = f.read()
