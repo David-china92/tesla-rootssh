@@ -547,17 +547,24 @@ done
             r = subprocess.run(["/bin/sh", "-n", p], capture_output=True, text=True)
             self.assertEqual(r.returncode, 0, r.stderr)
 
-        # 2) 关键安全防线：PID 锁、CPU1 隔离、xpin 安全关闭、原厂哈希校验、按需重启、EAP 先停后清、AllPlay 自启
+        # 2) 关键安全防线：原子锁 + PID 锁、CPU1 隔离、xpin 安全关闭、remount 失败回滚、SR 成对回滚、原厂哈希校验、按需重启、EAP 尊重 disabled 且先停后清、AllPlay 自启
         self.assertIn("PIDF=/tmp/boot_restore.pid", script)
+        self.assertIn("LOCKD=/tmp/boot_restore.lock", script)
+        self.assertIn("trap 'cleanup; exit 143' HUP INT TERM", script)
         self.assertIn("/sys/fs/cgroup/cpuset/low_prio_ui/cgroup.procs", script)
         self.assertIn("/sys/kernel/security/xpin/enforce", script)
+        self.assertIn("REMOUNT_EXEC_FAIL", script)
+        self.assertIn("STILL_NOEXEC_FAIL", script)
+        self.assertIn("SR_PAIR_ROLLBACK", script)
         self.assertIn("STOCK_HASH_MISMATCH", script)
         self.assertIn("no new mounts, skip service restart", script)
+        self.assertIn("eap disabled sentinel present, skip", script)
+        self.assertIn("EAP_IGNORE_BOOT_LOCK=1", script)
         self.assertIn("eap retry reset & relaunched", script)
         self.assertIn("allplay autostart launched", script)
         self.assertEqual(BR._parse_stock_hashes(script), {k.lower(): v for k, v in hashes.items()})
 
-        # 3) fixip 钩子异步拉起（setsid 不阻塞 udevd）、位于 EAP 钩子与 exit 0 之前、幂等、自动补齐 low_prio_ui
+        # 3) fixip 钩子异步拉起（setsid + 立刻写 PID 防 EAP 抢跑）、位于 EAP 钩子与 exit 0 之前、幂等、自动补齐 low_prio_ui
         base = (
             "#!/bin/sh\n"
             "if [ -d /sys/fs/cgroup/memory/apps ]; then\n"
@@ -570,6 +577,7 @@ done
         self.assertEqual(h1, BR.apply_hook(h1))
         self.assertIn(BR.HOOK_BEGIN, h1)
         self.assertIn("setsid /bin/sh /home/tesla/car-menu/boot_restore.sh", h1)
+        self.assertIn("echo $! > /tmp/boot_restore.pid", h1)
         self.assertIn("/sys/fs/cgroup/cpuset/low_prio_ui/cgroup.procs", h1)
         self.assertLess(h1.index("echo hi"), h1.index(BR.HOOK_BEGIN))
         self.assertLess(h1.index(BR.HOOK_BEGIN), h1.rindex("exit 0"))
@@ -628,6 +636,116 @@ done
             self.assertEqual(p.returncode, 0, p.stderr)
             self.assertFalse(os.path.exists(ldvs_calls))
 
+    def test_p0_p1_p2_audit_regressions(self):
+        import trs_state
+        import car_config
+        import sr_enhance as SR
+
+        # 1) trs_state: 瞬时 SSH 失败时绝不覆盖清空 .trs_state.json；正常写用原子 .tmp && mv -f
+        written = []
+        with mock.patch.object(trs_state, "_ssh_ok", return_value=(False, "", "timeout")), \
+                mock.patch.object(trs_state, "put", side_effect=lambda d: written.append(d) or True):
+            self.assertFalse(trs_state.set_flag("eap", True))
+            self.assertFalse(trs_state.group("summon", True))
+            self.assertFalse(trs_state.set_sr(2))
+        self.assertEqual(written, [])
+
+        put_cmds = []
+        with mock.patch.object(trs_state, "_ssh_ok", side_effect=lambda c, timeout=30: (put_cmds.append(c) or (True, "ok", ""))):
+            self.assertTrue(trs_state.put({"eap": 1}))
+        self.assertIn(".trs_state.json.tmp", put_cmds[0])
+        self.assertIn("mv -f", put_cmds[0])
+
+        # 2) car_config: ldvs 非零退出或空输出不能污染 initial_config.json；write_item 单次 SSH 完成
+        with mock.patch.object(car_config, "ssh_run",
+                               return_value=(0, "__TRS_BEGIN__\n__TRS_LDVS_RC=1\n__TRS_END__\n", "")):
+            vals, err = car_config.read_live()
+        self.assertIsNone(vals)
+        self.assertIn("rc=1", err)
+
+        with tempfile.TemporaryDirectory() as td:
+            with mock.patch.object(car_config, "BACKUP", td):
+                car_config.save_initial({})
+                self.assertFalse(os.path.exists(car_config.initial_path()))
+                car_config.save_initial({"K": "V"})
+                self.assertEqual(car_config.load_initial(), {"K": "V"})
+
+        w_calls = []
+        with tempfile.TemporaryDirectory() as td, \
+                mock.patch.object(car_config, "BACKUP", td), \
+                mock.patch.object(car_config, "ssh_run", side_effect=lambda c, timeout=30: (
+                    w_calls.append(c),
+                    (0, '__TRS_OLD="false"\n__TRS_SDV_BEGIN__\n\n__TRS_RC=0\n__TRS_SDV_END__\n__TRS_NOW="true"\n', ""),
+                )[1]):
+            wr = car_config.write_item("TEST_KEY", "true")
+        self.assertTrue(wr["ok"], wr)
+        self.assertEqual(len(w_calls), 1)
+        self.assertEqual(wr["old"], "false")
+        self.assertEqual(wr["now"], "true")
+
+        # 3) mcu_mod: _noflash_ready 直接回读 BINPATH（兼容 boot_restore.sh 挂载 /home 副本）
+        nf_cmds = []
+
+        def fake_nf_ssh(cmd, timeout=30):
+            nf_cmds.append(cmd)
+            if "cat " + mcu_mod.NOFLASH_OFF in cmd:
+                return True, "1234\n", ""
+            if mcu_mod.BINPATH in cmd and "od -An -v -tx1" in cmd:
+                return True, mcu_mod.HEADLIGHT_NEW + "\n", ""
+            return True, "", ""
+
+        with mock.patch.object(mcu_mod, "_is_mounted", return_value=True), \
+                mock.patch.object(mcu_mod, "ssh_ok", side_effect=fake_nf_ssh):
+            self.assertTrue(mcu_mod._noflash_ready())
+        self.assertFalse(any(mcu_mod.PATCHED in c for c in nf_cmds), nf_cmds)
+
+        # 4) mcu_mod.cleanup_stale_copies: GUI_GUARD 与 layout.json 受挂载状态保护
+        cl_cmds = []
+        with mock.patch.object(mcu_mod, "ssh_ok", side_effect=lambda c, timeout=180: (cl_cmds.append(c) or (True, "cleaned", ""))):
+            r_cl = mcu_mod.cleanup_stale_copies(
+                [{"orig": mcu_mod.VAPI_LIB, "copy": mcu_mod.VAPI_COPY, "fp": "1:2"}],
+                {},
+                (mcu_mod.CAR_MENU + "/layout.json", mcu_mod.GUI_GUARD, mcu_mod.NOFLASH_OFF),
+            )
+        self.assertTrue(r_cl["ok"])
+        self.assertIn("if ! awk -v t=%s" % mcu_mod.GUI_LIB, cl_cmds[0])
+        self.assertIn("layout.json", cl_cmds[0])
+
+        # 5) eap_mod: record_orig 仅记录 EAP 10 键，不记录无关 FEATURE_*；status 单次 ldvs
+        ka = eap_mod._keepalive_rendered()
+        self.assertNotIn("FEATURE_[A-Za-z0-9_]+", ka)
+        self.assertIn("EAP_IGNORE_BOOT_LOCK", ka)
+        self.assertIn("trap 'rm -f \"$PIDF\" \"$SNAP\" \"$ORIGTMP\"; exit 143' HUP INT TERM", ka)
+        st_cmds = []
+        with mock.patch.object(eap_mod, "tunnel_up", return_value=True), \
+                mock.patch.object(eap_mod, "ssh_ok", side_effect=lambda c, timeout=40: (
+                    st_cmds.append(c),
+                    (True, "__B__\neapdir=yes\nka=yes\ndis=no\nhook=1\npid=1\nrunning=yes\nvapi=Enhanced\nsummon=true\nautopark=true\nvbase=Basic\nvretry=0\nvgaveup=no\n__E__\n", ""),
+                )[1]):
+            st = eap_mod.status()
+        self.assertTrue(st["ok"])
+        self.assertEqual(st_cmds[0].count(eap_mod.LDVS), 1)
+
+        # 6) sr_enhance: _run_dd 使用 && 连接而非 ; 吞错，_stat_raw(with_hash=False) 跳过 sha256sum
+        dd_cmds = []
+        with mock.patch.object(SR, "ssh_ok", side_effect=lambda c, timeout=240: (dd_cmds.append(c) or (True, "__W__", ""))):
+            ok_dd, _ = SR._run_dd("/tmp/a", [(0, b"aa"), (4, b"bb")])
+        self.assertTrue(ok_dd)
+        self.assertIn(" && ", dd_cmds[0])
+        self.assertIn(" && echo __W__", dd_cmds[0])
+        sr_stat_cmds = []
+        with mock.patch.object(SR, "ssh_ok", side_effect=lambda c, timeout=60: (sr_stat_cmds.append(c) or (True, "__B__\nSZ 1\nSZ2 2\n__E__\n", ""))):
+            SR._stat_raw(with_hash=False)
+        self.assertNotIn("sha256sum", sr_stat_cmds[0])
+
+        # 7) car/install.sh: PID 进程身份校验、/tmp/tailscaled.log、--no-logs-no-support 与 CPU1 隔离
+        with open(os.path.join(os.path.dirname(MAC_DIR), "car", "install.sh"), encoding="utf-8") as f:
+            inst = f.read()
+        self.assertIn("ts_pid_alive()", inst)
+        self.assertIn('LOG="/tmp/tailscaled.log"', inst)
+        self.assertIn("--no-logs-no-support", inst)
+        self.assertIn("/sys/fs/cgroup/cpuset/low_prio_ui/cgroup.procs", inst)
+
     def test_modified_shared_scripts_byte_identical_mac_win(self):
         for rel in (
             "sr_enhance.py",
@@ -637,6 +755,8 @@ done
             "tesla_groups.py",
             "restore.py",
             "boot_restore.py",
+            "trs_state.py",
+            "car_config.py",
             "model_manager.py",
             "eap_mod.py",
             "fixip.template.sh",

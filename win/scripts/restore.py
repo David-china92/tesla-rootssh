@@ -180,6 +180,7 @@ def _wait_qtcar_ready(timeout=60):
     cmd = r'''
 end=$(( $(date +%%s) + %d ))
 last=""; stable=0
+[ ! -f /home/tesla/.Xauthority ] || export XAUTHORITY=/home/tesla/.Xauthority
 HAVE_X=0; command -v xwininfo >/dev/null 2>&1 && HAVE_X=1
 TO=""
 if command -v timeout >/dev/null 2>&1; then
@@ -234,15 +235,20 @@ if ! mount -o remount,bind,exec,nosuid,nodev /tmp/tailscale-kit; then
 fi
 P=$(cat "$TS/run/tailscaled.pid" 2>/dev/null || cat /tmp/tailscale-kit/run/tailscaled.pid 2>/dev/null)
 ALREADY=0
-if [ -n "$P" ] && kill -0 "$P" 2>/dev/null; then
+if [ -n "$P" ] && [ "$P" -gt 1 ] 2>/dev/null && kill -0 "$P" 2>/dev/null && \
+   { grep -qx 'tailscaled' "/proc/$P/comm" 2>/dev/null || grep -qa 'tailscaled' "/proc/$P/cmdline" 2>/dev/null; }; then
   ALREADY=1
 else
   sh /tmp/tailscale-kit/bin/start-tailscaled.sh
   P=$(cat /tmp/tailscale-kit/run/tailscaled.pid 2>/dev/null)
 fi
-if [ -n "$P" ] && kill -0 "$P" 2>/dev/null; then
+if [ -n "$P" ] && [ "$P" -gt 1 ] 2>/dev/null && kill -0 "$P" 2>/dev/null && \
+   { grep -qx 'tailscaled' "/proc/$P/comm" 2>/dev/null || grep -qa 'tailscaled' "/proc/$P/cmdline" 2>/dev/null; }; then
   if [ -d /sys/fs/cgroup/memory/system ]; then
     echo "$P" > /sys/fs/cgroup/memory/system/cgroup.procs 2>/dev/null || true
+  fi
+  if [ -d /sys/fs/cgroup/cpuset/low_prio_ui ]; then
+    echo "$P" > /sys/fs/cgroup/cpuset/low_prio_ui/cgroup.procs 2>/dev/null || true
   fi
   echo "TK_OK pid=$P already=$ALREADY cgroup=$(grep memory /proc/$P/cgroup 2>/dev/null)"
   exit 0
@@ -275,6 +281,15 @@ alive() {
   pgrep -x allplay-rootd >/dev/null 2>&1 && pgrep -x carplay-supervi >/dev/null 2>&1
 }
 if alive; then echo AP_ALREADY; exit 0; fi
+if [ -w /sys/kernel/security/xpin/enforce ]; then
+  echo 0 > /sys/kernel/security/xpin/enforce 2>/dev/null || true
+fi
+if [ -d /sys/fs/cgroup/memory/apps ]; then
+  echo $$ > /sys/fs/cgroup/memory/apps/cgroup.procs 2>/dev/null || true
+fi
+if [ -d /sys/fs/cgroup/cpuset/low_prio_ui ]; then
+  echo $$ > /sys/fs/cgroup/cpuset/low_prio_ui/cgroup.procs 2>/dev/null || true
+fi
 setsid /bin/sh "$AP" >> /home/allplay-tesla/autostart.log 2>&1 </dev/null &
 i=0
 while [ "$i" -lt 60 ]; do
@@ -508,10 +523,12 @@ def restore():
             model_restarted = True
     if custom.get("allplay"):
         run_step("自定义 AllPlay", _restore_allplay)
-    # 模型注册（register.sh）会重启 QtCar：重启后标志文件/开关可能被清掉，补跑一次刷新
+    # 模型注册（register.sh）会重启 QtCar：重启后标志文件/开关与全屏展开状态可能被清掉，补跑一次刷新
     if model_restarted and post_needed:
         run_step("刷新摄像头标志/开关（模型注册重启 QtCar 后）",
                  lambda: _restore_post_restart(has_mcu, has_live, bool(st.get("webcam_full"))))
+    if model_restarted and "fullscreen" in groups:
+        run_step("展开全屏 UI（模型注册重启 QtCar 后）", _restore_fullscreen_expand)
     # 5) noelon 必须在 A 区（mcu/live）之后：apply_live 首次会把
     #    /etc/sv/hermes-livestream/run 备份到 /tmp/hl_run.orig，noelon 先挂 sleep 桩
     #    会被当成原版备份，导致 A 区 RunSandbox 校验失败。
@@ -560,7 +577,14 @@ def main():
     ap.add_argument("--restore", action="store_true")
     a = ap.parse_args()
     if a.status:
-        emit({"ok": True, "state": trs_state.summary(), "raw": trs_state.get(), "custom": _custom_status()})
+        raw = trs_state.get() or {}
+        st_sum = {
+            "mcu": bool(raw.get("mcu")), "webcam_full": bool(raw.get("webcam_full")),
+            "live": bool(raw.get("live")), "eap": bool(raw.get("eap")),
+            "noflash": bool(raw.get("noflash")),
+            "groups": raw.get("groups") or [], "sr": int(raw.get("sr") or 0),
+        }
+        emit({"ok": True, "state": st_sum, "raw": raw, "custom": _custom_status()})
     elif a.restore:
         emit(restore())
     else:

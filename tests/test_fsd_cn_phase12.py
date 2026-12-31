@@ -91,9 +91,9 @@ class _FakeLibDevice:
 
 class TestPhase1Noelon(unittest.TestCase):
     def test_state_noelon_dynamic_target_count(self):
-        ok_odin = {"ICE_INFO_EXECUTE-SCRIPT.py": ("1", "0"),
-                   "ICE_INFO_SV-COMMAND.py": ("1", "0"),
-                   "CID_EXEC.py": ("1", "0")}
+        ok_odin = {"ICE_INFO_EXECUTE-SCRIPT.py": ("1", "1"),
+                   "ICE_INFO_SV-COMMAND.py": ("1", "1"),
+                   "CID_EXEC.py": ("1", "1")}
         # fsd-cn: 16/16 存在目标都桩化 + odin 完成 → on
         d = {"n_stub": "16", "n_target": "16", "no": ok_odin}
         st = car_patch._state_noelon(d)
@@ -106,11 +106,15 @@ class TestPhase1Noelon(unittest.TestCase):
         # 16/17 仍为 partial，不误判完成
         st_bad = car_patch._state_noelon({"n_stub": "16", "n_target": "17", "no": ok_odin})
         self.assertEqual(st_bad["state"], "partial")
-        # 全未桩且 odin 未改 → off
+        # 全未桩且 odin 未改 → off；重启后 /home 副本仍在("1","0")但 /opt/odin 已回原厂 → 也应为 off
         st_off = car_patch._state_noelon({
             "n_stub": "0", "n_target": "16",
             "no": {k: ("0", "0") for k in ok_odin}})
         self.assertEqual(st_off["state"], "off")
+        st_post_reboot = car_patch._state_noelon({
+            "n_stub": "0", "n_target": "16",
+            "no": {k: ("1", "0") for k in ok_odin}})
+        self.assertEqual(st_post_reboot["state"], "off")
         # 目标数为 0 不能算完成
         st_zero = car_patch._state_noelon({"n_stub": "0", "n_target": "0", "no": ok_odin})
         self.assertNotEqual(st_zero["state"], "on")
@@ -122,7 +126,7 @@ class TestPhase1Noelon(unittest.TestCase):
             cmds.append(cmd)
             body = ["echo __B__", "NS 16", "NT 16", "NK 1"]
             for _, base, _o, _n in car_patch.ODIN_FILES:
-                body.append("NO %s 1 0" % base)
+                body.append("NO %s 1 1" % base)
             body.append("echo __E__")
             return True, "\n".join(body) + "\n", ""
 

@@ -630,21 +630,26 @@ def _junc_state(profile=None):
     return (sm if sm in (2, 3) else 0), j0
 
 
-def _stat_raw():
-    """一次 ssh 拿尺寸 / 哈希 / 挂载 / 服务 / xpin。返回 dict 或 None。"""
+def _stat_raw(with_hash=True):
+    """一次 ssh 拿尺寸 / 哈希（可选）/ 挂载 / 服务 / xpin。返回 dict 或 None。"""
     cmds = [
         "echo __B__",
         'echo "SZ $(stat -c %%s %s 2>/dev/null)"' % LIB,
         'echo "SZ2 $(stat -c %%s %s 2>/dev/null)"' % ZIP,
-        'echo "SH1 $(sha256sum %s 2>/dev/null | cut -d\' \' -f1)"' % LIB,
-        'echo "SH2 $(sha256sum %s 2>/dev/null | cut -d\' \' -f1)"' % ZIP,
+    ]
+    if with_hash:
+        cmds += [
+            'echo "SH1 $(sha256sum %s 2>/dev/null | cut -d\' \' -f1)"' % LIB,
+            'echo "SH2 $(sha256sum %s 2>/dev/null | cut -d\' \' -f1)"' % ZIP,
+        ]
+    cmds += [
         'echo "MTA $(awk -v t=%s \'$2==t\' /proc/mounts 2>/dev/null | wc -l)"' % LIB,
         'echo "MTB $(awk -v t=%s \'$2==t\' /proc/mounts 2>/dev/null | wc -l)"' % ZIP,
         'echo "SV $(sv status %s 2>/dev/null | head -1)"' % SVC,
         'echo "XP $(cat %s 2>/dev/null || echo NA)"' % XPIN,
         "echo __E__",
     ]
-    ok, o, e = ssh_ok("; ".join(cmds), timeout=60)
+    ok, o, e = ssh_ok("; ".join(cmds), timeout=90 if with_hash else 40)
     if not ok or "__B__" not in (o or ""):
         return None, (e or "无输出")
     body = o.split("__B__", 1)[1].split("__E__", 1)[0]
@@ -674,7 +679,7 @@ def _read(path, off, length, timeout=300):
 def _zip_cd():
     """读 zip 的 EOCD 与中央目录。返回 ({name: dict}, err)。
     注意 CD 里的相对头偏移只是「CD 内偏移」，写回时要加 cd_off。"""
-    st, err = _stat_raw()
+    st, err = _stat_raw(with_hash=False)
     if err:
         return None, err
     size = int(st.get("SZ2") or 0)
@@ -790,28 +795,28 @@ def _dd(path, off, blob):
 
 
 def _run_dd(path, writes, chunk=12000):
-    """把 [(off, blob)] 分批（每批命令行 ≤ chunk 字符）dd 进车机上的 path。"""
+    """把 [(off, blob)] 分批（每批命令行 ≤ chunk 字符）dd 进车机上的 path（任一失败即中止）。"""
     batches, cur, n = [], [], 0
     for off, blob in writes:
         c = _dd(path, off, blob)
         if cur and n + len(c) > chunk:
-            batches.append("; ".join(cur))
+            batches.append(" && ".join(cur))
             cur, n = [], 0
         cur.append(c)
         n += len(c)
     if cur:
-        batches.append("; ".join(cur))
+        batches.append(" && ".join(cur))
     for i, line in enumerate(batches):
-        ok, o, e = ssh_ok(line + "; echo __W__", timeout=240)
+        ok, o, e = ssh_ok(line + " && echo __W__", timeout=240)
         if not ok or "__W__" not in (o or ""):
             return False, "第 %d/%d 批失败：%s" % (i + 1, len(batches), (e or "无输出")[:160])
     return True, "%d 批 / %d 处" % (len(batches), len(writes))
 
 
 def _clear_layers():
-    """普通 umount 逐层清 LIB / ZIP 上的绑定层。返回 (层数剩余, lib_sha, zip_sha, err)。"""
+    """逐层清 LIB / ZIP 上的绑定层（普通 umount 失败时以 -l 兜底）。返回 (层数剩余, lib_sha, zip_sha, err)。"""
     cmd = ("for t in %s %s; do n=$(awk -v t=$t '$2==t' /proc/mounts | wc -l); "
-           "while [ \"$n\" -gt 0 ]; do umount $t || break; n=$((n-1)); done; done; "
+           "while [ \"$n\" -gt 0 ]; do umount $t 2>/dev/null || umount -l $t 2>/dev/null || break; n=$((n-1)); done; done; "
            "echo LAYERS $(awk -v a=%s -v b=%s '$2==a||$2==b' /proc/mounts | wc -l); "
            "echo STOCK $(sha256sum %s 2>/dev/null | cut -d' ' -f1) "
            "$(sha256sum %s 2>/dev/null | cut -d' ' -f1)"
@@ -889,7 +894,7 @@ def _zip_plan(profile=None):
         if zlib.crc32(raw) != e["crc"]:
             return None, None, "%s 原 CRC 不符（读到的数据不对）" % name
         new = _zip_transform(name, raw)
-        npk = zlib.compress(new, 9)[2:-4]
+        npk = new if e["method"] == 0 else zlib.compress(new, 9)[2:-4]
         if len(npk) > e["csize"]:
             return None, None, "%s 压缩后比原版还大（%d > %d）" % (name, len(npk), e["csize"])
         crc = zlib.crc32(new)
@@ -963,7 +968,7 @@ def apply(do_restart=True, side=2):
     def fail(msg):
         return _fail(steps, msg, restore_apviz)
 
-    st, err = _stat_raw()
+    st, err = _stat_raw(with_hash=False)
     if st is None:
         return fail("读取车机状态失败：%s" % err)
     if not st.get("SZ"):
@@ -990,6 +995,9 @@ def apply(do_restart=True, side=2):
     if cerr:
         step("清旧挂载", False, cerr)
         return fail("清旧挂载失败：%s" % cerr)
+    if nl2 != 0:
+        step("清旧挂载", False, "仍有 %d 层旧挂载未清，无法核对原版哈希" % nl2)
+        return fail("旧挂载仍有 %d 层未清，已中止（未改任何文件）" % nl2)
     step("清旧挂载", True, "剩余层 %d" % nl2)
     p_lib = detect_lib_profile(hl)
     p_zip = detect_zip_profile(hz)
@@ -1006,7 +1014,7 @@ def apply(do_restart=True, side=2):
 
     # 清层后重读尺寸：清层前看到的是被挂载覆盖后的尺寸（上一次已打过补丁的 2,627,856），
     # 拿它去套原版 ELF 的布局约束必然失败 → 重复点「一键启用」永远过不去。
-    st, err = _stat_raw()
+    st, err = _stat_raw(with_hash=False)
     if st is None or not st.get("SZ"):
         return fail("重读车机状态失败：%s" % (err or "无尺寸"))
     size = int(st["SZ"])
@@ -1129,15 +1137,16 @@ def apply(do_restart=True, side=2):
     if not ok:
         return fail("落位失败：%s" % e)
 
-    # remount,bind,exec 失败时回滚刚挂上的层（避免留下 noexec 层阻断库加载）
-    ok, o, e = ssh_ok("sv stop %s 2>/dev/null; sleep 2; "
+    # remount,bind,exec 失败时回滚刚挂上的层（避免留下 noexec 层阻断库加载）；挂载前安全关 xpin
+    ok, o, e = ssh_ok("if [ -w %s ]; then echo 0 > %s 2>/dev/null || true; fi; "
+                      "sv stop %s 2>/dev/null; sleep 2; "
                       "if mount --bind %s %s; then "
                       "if mount -o remount,bind,exec,nosuid,nodev %s; then "
                       "if mount --bind %s %s; then echo MOUNTED; "
                       "else umount %s 2>/dev/null; echo ZIP_MOUNT_FAIL; fi; "
                       "else umount %s 2>/dev/null; echo REMOUNT_FAIL; fi; "
                       "else echo LIB_MOUNT_FAIL; fi"
-                      % (SVC, CA, LIB, LIB, CZ, ZIP, LIB, LIB), timeout=120)
+                      % (XPIN, XPIN, SVC, CA, LIB, LIB, CZ, ZIP, LIB, LIB), timeout=120)
     mounted_ok = bool(ok and "MOUNTED" in (o or ""))
     step("停 apviz → bind-mount", mounted_ok, (o or e).strip()[:120])
     if not mounted_ok:
@@ -1148,6 +1157,9 @@ def apply(do_restart=True, side=2):
     if do_restart:
         ok, det = _svc_restart(wait=6)
         step("重启 apviz", ok, det)
+    else:
+        # 挂载前停掉了 apviz，即便 --no-restart 也拉回运行态，避免留下黑屏
+        ssh_ok("sv start %s 2>/dev/null || true" % SVC, timeout=30)
 
     # 7) 上挂载后回读：哈希 + 关键字节
     kc_ok, kc_lines = _keycheck(LIB, kc_side, prof)

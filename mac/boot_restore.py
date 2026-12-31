@@ -6,14 +6,16 @@
   · /home 重启保留，补丁副本仍在 /home/tesla/car-menu/，但 bind-mount 全部消失；
   · --install 在车机 /home/tesla/fixip.sh 的 EAP 自启块（或 exit 0）之前插入幂等自启块，
     通过 setsid 后台异步拉起纯 busybox sh 的 /home/tesla/car-menu/boot_restore.sh
-    （不阻塞 udevd，PID 锁 /tmp/boot_restore.pid 防重入，并与 eap-keepalive.sh 协同避免竞态）；
+    （不阻塞 udevd，mkdir 原子锁 + PID 锁防重入，并与 eap-keepalive.sh 协同避免竞态）；
   · 进程迁入 /sys/fs/cgroup/memory/apps 与 /sys/fs/cgroup/cpuset/low_prio_ui（cpus=0,2-3），
     彻底避开 audiod 与声卡 irq/25 独占的 CPU 1，降低音频 RT 限流触发休眠前看门狗重启的风险；
   · 重挂前安全关闭 xpin（若内核存在可写 /sys/kernel/security/xpin/enforce）；
   · 安装时采集原厂文件 SHA-256 写入 STOCK_* 常量；每次开机先比对当前 /usr 原件 SHA-256，
     不匹配（例如 OTA 换固件）即跳过该副本，绝不误挂旧补丁，也绝不无条件重启未挂载的服务；
+  · remount,bind,exec 失败立即回滚 umount，绝不把 noexec 可执行库留在挂载点上；
+  · SR 双文件（libApVizGodot + ap_visualization）成对校验，缺一则回滚不挂半套；
   · 仅对本轮实际新挂成功的副本重启对应服务，随后等待 QtCar 就绪、重建录像标志 / sdv 开关 /
-    全屏展开、在 libUtils + summon 生效时先停旧 keepalive 再清退避并拉起 EAP，以及自动启动 AllPlay。
+    全屏展开、在 libUtils + summon 生效且未禁用时先停旧 keepalive 再清退避并拉起 EAP，以及自动启动 AllPlay。
 
 子命令：
   --status / --install / --uninstall
@@ -33,6 +35,7 @@ STATE = "/home/tesla/.trs_state.json"
 BOOT_SH = CAR_MENU + "/boot_restore.sh"
 BOOT_LOG = CAR_MENU + "/boot_restore.log"
 BOOT_PID = "/tmp/boot_restore.pid"
+BOOT_LOCK = "/tmp/boot_restore.lock"
 FIXIP = "/home/tesla/fixip.sh"
 EAP_DIR = "/home/thirdparty/eap-patch"
 EAP_PID = "/tmp/eap-keepalive.pid"
@@ -108,8 +111,8 @@ def collect_stock_hashes():
     if need:
         cmds = []
         for key, orig in need:
-            cmds.append("printf 'HS %s ' %s; sha256sum %s 2>/dev/null | cut -d' ' -f1"
-                        % (key, _q(key), _q(orig)))
+            cmds.append("printf 'HS %%s %%s\\n' %s \"$(sha256sum %s 2>/dev/null | cut -d' ' -f1)\""
+                        % (_q(key), _q(orig)))
         cmd = "; ".join(cmds) + "; echo __HE__"
         ok2, out2, err2 = mcu_mod.ssh_ok(cmd, timeout=120)
         if not ok2 or "__HE__" not in (out2 or ""):
@@ -136,6 +139,7 @@ def render_boot_restore(stock_hashes):
         "STATE=%s" % STATE,
         "LOG=%s" % BOOT_LOG,
         "PIDF=%s" % BOOT_PID,
+        "LOCKD=%s" % BOOT_LOCK,
         "EAP=%s" % EAP_DIR,
         "EAP_PID=%s" % EAP_PID,
         "ALLPLAY_SH=%s" % ALLPLAY_SH,
@@ -158,16 +162,23 @@ def render_boot_restore(stock_hashes):
         '  tail -200 "$LOG" > /tmp/br.trim 2>/dev/null && cat /tmp/br.trim > "$LOG" 2>/dev/null',
         "fi",
         "",
-        "# 单实例 PID 锁（同时通知 eap-keepalive.sh 暂缓写 VAPI_autopilot，避免与 summon 挂载竞态）",
-        'if [ -f "$PIDF" ]; then',
+        "# 原子 mkdir 锁 + PID 文件（防双 udev 重入，同时通知 eap-keepalive.sh 暂缓写 VAPI_autopilot）",
+        'if ! mkdir "$LOCKD" 2>/dev/null; then',
         '  OLD=$(cat "$PIDF" 2>/dev/null)',
-        '  if [ -n "$OLD" ] && kill -0 "$OLD" 2>/dev/null; then',
+        '  if [ -n "$OLD" ] && [ "$OLD" != "$$" ] && kill -0 "$OLD" 2>/dev/null; then',
         '    log "already running pid=$OLD, skip"',
         "    exit 0",
         "  fi",
+        '  rmdir "$LOCKD" 2>/dev/null || rm -rf "$LOCKD" 2>/dev/null || true',
+        '  mkdir "$LOCKD" 2>/dev/null || { log "lock busy, skip"; exit 0; }',
         "fi",
         'echo $$ > "$PIDF"',
-        'trap \'rm -f "$PIDF"\' EXIT HUP INT TERM',
+        'cleanup() {',
+        '  [ "$(cat "$PIDF" 2>/dev/null)" = "$$" ] && rm -f "$PIDF"',
+        '  rmdir "$LOCKD" 2>/dev/null || true',
+        "}",
+        "trap 'cleanup' EXIT",
+        "trap 'cleanup; exit 143' HUP INT TERM",
         "",
         "# 迁出 udevd 200MiB 限制，并避开 audiod/声卡独占的 CPU 1（cpuset/low_prio_ui = 0,2-3）",
         'if [ -d /sys/fs/cgroup/memory/apps ]; then',
@@ -183,19 +194,23 @@ def render_boot_restore(stock_hashes):
         '  log "xpin=$(cat /sys/kernel/security/xpin/enforce 2>/dev/null)"',
         "fi",
         "",
-        "has_state() { [ -f \"$STATE\" ] && grep -q \"$1\" \"$STATE\" 2>/dev/null; }",
-        "GROUPS_STR=$(sed -n 's/.*\"groups\":\\[\\([^]]*\\)\\].*/\\1/p' \"$STATE\" 2>/dev/null | head -n1)",
-        'has_group() { [ -n "$GROUPS_STR" ] && echo "$GROUPS_STR" | grep -q "\\\"$1\\\""; }',
-        'if [ -n "$GROUPS_STR" ]; then HAS_GROUPS=1; else HAS_GROUPS=0; fi',
-        "SR_SIDE=$(sed -n 's/.*\"sr\":\\([0-9][0-9]*\\).*/\\1/p' \"$STATE\" 2>/dev/null | head -n1)",
+        "# 剥离 JSON 空白后解析（兼容紧凑/格式化 JSON、1/true、顶层 noelon 及空 groups）",
+        'ST_FLAT=""',
+        '[ -f "$STATE" ] && ST_FLAT=$(tr -d \' \\t\\r\\n\' < "$STATE" 2>/dev/null)',
+        'has_state() { [ -n "$ST_FLAT" ] && echo "$ST_FLAT" | grep -qE "\\"$1\\":(1|true)"; }',
+        'GROUPS_STR=$(echo "$ST_FLAT" | sed -n \'s/.*"groups":\\[\\([^]]*\\)\\].*/\\1/p\' | head -n1)',
+        'has_group() { [ -n "$GROUPS_STR" ] && echo "$GROUPS_STR" | grep -q "\\"$1\\""; }',
+        'LIB_GROUPS=$(echo "$GROUPS_STR" | sed \'s/"noelon"//g; s/[,\\"[:space:]]//g\')',
+        'if [ -n "$LIB_GROUPS" ]; then HAS_GROUPS=1; else HAS_GROUPS=0; fi',
+        'SR_SIDE=$(echo "$ST_FLAT" | sed -n \'s/.*"sr":\\([0-9][0-9]*\\).*/\\1/p\' | head -n1)',
         '[ -n "$SR_SIDE" ] || SR_SIDE=0',
-        "HAS_MCU=0; has_state '\"mcu\":1' && HAS_MCU=1",
-        "HAS_LIVE=0; has_state '\"live\":1' && HAS_LIVE=1",
-        "HAS_WEBCAM_FULL=0; has_state '\"webcam_full\":1' && HAS_WEBCAM_FULL=1",
-        "HAS_NOFLASH=0; has_state '\"noflash\":1' && HAS_NOFLASH=1",
-        "HAS_EAP=0; has_state '\"eap\":1' && HAS_EAP=1",
+        "HAS_MCU=0; has_state mcu && HAS_MCU=1",
+        "HAS_LIVE=0; has_state live && HAS_LIVE=1",
+        "HAS_WEBCAM_FULL=0; has_state webcam_full && HAS_WEBCAM_FULL=1",
+        "HAS_NOFLASH=0; has_state noflash && HAS_NOFLASH=1",
+        "HAS_EAP=0; has_state eap && HAS_EAP=1",
         "HAS_FULLSCREEN=0; has_group fullscreen && HAS_FULLSCREEN=1",
-        "HAS_NOELON=0; has_group noelon && HAS_NOELON=1",
+        "HAS_NOELON=0; { has_group noelon || has_state noelon; } && HAS_NOELON=1",
         "",
         "# mount_one 返回码：0=本轮新挂载成功，3=同 inode 已挂载（无需重启），1=缺件/挂载失败，2=原厂哈希不符（疑似 OTA）",
         "mount_one() {",
@@ -221,7 +236,16 @@ def render_boot_restore(stock_hashes):
         "  fi",
         '  if mount --bind "$copy" "$orig"; then',
         '    if [ "$need_exec" = 1 ]; then',
-        '      mount -o remount,bind,exec,nosuid,nodev "$orig" 2>/dev/null || true',
+        '      if ! mount -o remount,bind,exec,nosuid,nodev "$orig" 2>/dev/null; then',
+        '        umount "$orig" 2>/dev/null || umount -l "$orig" 2>/dev/null || true',
+        '        log "$key REMOUNT_EXEC_FAIL"',
+        "        return 1",
+        "      fi",
+        '      if awk -v t="$orig" \'$2==t {print $4}\' /proc/mounts 2>/dev/null | tail -n1 | grep -Eq \'(^|,)noexec(,|$)\'; then',
+        '        umount "$orig" 2>/dev/null || umount -l "$orig" 2>/dev/null || true',
+        '        log "$key STILL_NOEXEC_FAIL"',
+        "        return 1",
+        "      fi",
         "    fi",
         '    if awk -v t="$orig" \'$2==t\' /proc/mounts 2>/dev/null | grep -q .; then',
         '      log "$key MOUNTED src=$copy"',
@@ -238,6 +262,7 @@ def render_boot_restore(stock_hashes):
         "wait_qtcar_ready() {",
         "  end=$(( $(date +%s) + ${1:-45} ))",
         '  last=""; stable=0',
+        "  [ ! -f /home/tesla/.Xauthority ] || export XAUTHORITY=/home/tesla/.Xauthority",
         "  HAVE_X=0; command -v xwininfo >/dev/null 2>&1 && HAVE_X=1",
         '  TO=""',
         "  if command -v timeout >/dev/null 2>&1; then",
@@ -264,7 +289,8 @@ def render_boot_restore(stock_hashes):
         "",
         'log "=== boot restore start ==="',
         "M_GUI=0; M_VAPI=0; M_UTILS=0; M_QCS=0; M_HERMES=0; M_APVIZ=0",
-        "A_GUI=0; A_VAPI=0; A_UTILS=0; A_QCS=0; A_HERMES=0; A_APVIZ=0",
+        "A_GUI=0; A_VAPI=0; A_UTILS=0; A_QCS=0; A_HERMES=0",
+        "M_APVIZ_LIB=0; A_APVIZ_LIB=0; M_APVIZ_ZIP=0; A_APVIZ_ZIP=0",
         "",
         "if [ \"$HAS_GROUPS\" = 1 ] || [ \"$HAS_MCU\" = 1 ] || [ \"$HAS_WEBCAM_FULL\" = 1 ]; then",
         "  mount_one \"$LIBGUI\" \"$CAR/libGUI.patch\" \"$STOCK_LIBGUI\" libGUI 1",
@@ -284,9 +310,17 @@ def render_boot_restore(stock_hashes):
         "fi",
         "if [ \"${SR_SIDE:-0}\" -gt 0 ] 2>/dev/null; then",
         "  mount_one \"$APVIZLIB\" \"$CAR/libApVizGodot.patch\" \"$STOCK_LIBAPVIZGODOT\" libApVizGodot 1",
-        '  case "$?" in 0) M_APVIZ=1; A_APVIZ=1;; 3) A_APVIZ=1;; esac',
+        '  case "$?" in 0) M_APVIZ_LIB=1; A_APVIZ_LIB=1;; 3) A_APVIZ_LIB=1;; esac',
         "  mount_one \"$APVIZZIP\" \"$CAR/ap_visualization.patch\" \"$STOCK_AP_VISUALIZATION\" ap_visualization 0",
-        '  case "$?" in 0) M_APVIZ=1; A_APVIZ=1;; 3) A_APVIZ=1;; esac',
+        '  case "$?" in 0) M_APVIZ_ZIP=1; A_APVIZ_ZIP=1;; 3) A_APVIZ_ZIP=1;; esac',
+        "  # SR 双文件必须成对生效；若只挂成一半，立即回滚本轮新挂层，避免 shader/so 不匹配导致 apviz 崩溃",
+        '  if [ "$A_APVIZ_LIB" = 1 ] && [ "$A_APVIZ_ZIP" = 1 ]; then',
+        '    { [ "$M_APVIZ_LIB" = 1 ] || [ "$M_APVIZ_ZIP" = 1 ]; } && M_APVIZ=1',
+        '  elif [ "$M_APVIZ_LIB" = 1 ] || [ "$M_APVIZ_ZIP" = 1 ]; then',
+        '    [ "$M_APVIZ_LIB" = 1 ] && { umount "$APVIZLIB" 2>/dev/null || umount -l "$APVIZLIB" 2>/dev/null || true; }',
+        '    [ "$M_APVIZ_ZIP" = 1 ] && { umount "$APVIZZIP" 2>/dev/null || umount -l "$APVIZZIP" 2>/dev/null || true; }',
+        '    log "SR_PAIR_ROLLBACK lib=$A_APVIZ_LIB zip=$A_APVIZ_ZIP"',
+        "  fi",
         "fi",
         "",
         "# 仅重启本轮实际发生新挂载的受影响服务（OTA 哈希不符全跳过或已挂着重跑时零重启）",
@@ -346,17 +380,19 @@ def render_boot_restore(stock_hashes):
         '  log "fullscreen $st"',
         "fi",
         "if [ \"$HAS_EAP\" = 1 ]; then",
-        "  # 仅当 summon 已启用且 libUtils 确实处于挂载生效态时，才先停旧 keepalive 再清退避并重启",
-        "  if has_group summon && [ \"$A_UTILS\" = 1 ]; then",
+        "  # 尊重用户手动 disabled 哨兵；仅当 summon 已启用且 libUtils 处于挂载生效态时先停旧 keepalive 再清退避",
+        '  if [ -f "$EAP/disabled" ]; then',
+        '    log "eap disabled sentinel present, skip"',
+        "  elif has_group summon && [ \"$A_UTILS\" = 1 ]; then",
         '    EP=$(cat "$EAP_PID" 2>/dev/null)',
-        '    if [ -n "$EP" ] && kill -0 "$EP" 2>/dev/null; then',
+        '    if [ -n "$EP" ] && kill -0 "$EP" 2>/dev/null && grep -qa "eap-keepalive" "/proc/$EP/cmdline" 2>/dev/null; then',
         '      kill "$EP" 2>/dev/null || true',
-        "      i=0; while [ $i -lt 30 ] && kill -0 \"$EP\" 2>/dev/null; do sleep 0.1 2>/dev/null || sleep 1; i=$((i+1)); done",
+        "      i=0; while [ $i -lt 5 ] && kill -0 \"$EP\" 2>/dev/null; do sleep 1; i=$((i+1)); done",
+        '      kill -0 "$EP" 2>/dev/null && kill -9 "$EP" 2>/dev/null || true',
         "    fi",
-        '    rm -f "$EAP_PID" "$EAP/.vapi.gaveup" "$EAP/.vapi.retry" "$EAP/.vapi.next" "$EAP/disabled" 2>/dev/null || true',
-        '    rm -f "$PIDF" 2>/dev/null || true',
+        '    rm -f "$EAP_PID" "$EAP/.vapi.gaveup" "$EAP/.vapi.retry" "$EAP/.vapi.next" 2>/dev/null || true',
         '    if [ -f "$EAP/eap-keepalive.sh" ]; then',
-        '      /bin/sh "$EAP/eap-keepalive.sh" --once >/dev/null 2>&1 || true',
+        '      EAP_IGNORE_BOOT_LOCK=1 /bin/sh "$EAP/eap-keepalive.sh" --once >/dev/null 2>&1 || true',
         '      setsid /bin/sh "$EAP/eap-keepalive.sh" >>"$EAP/eap.log" 2>&1 </dev/null &',
         "    fi",
         '    log "eap retry reset & relaunched (summon+libUtils active)"',
@@ -383,11 +419,12 @@ def render_boot_restore(stock_hashes):
 def _hook_block():
     return "\n".join([
         HOOK_BEGIN,
-        "# 车机重启后后台按原厂 SHA-256 校验自动重挂补丁（不阻塞 udevd，PID 锁防重入）",
+        "# 车机重启后后台按原厂 SHA-256 校验自动重挂补丁（不阻塞 udevd；立刻写 PID 防 EAP 抢跑）",
         "if [ -f %s ]; then" % BOOT_SH,
         "  BR_PID=$(cat %s 2>/dev/null)" % BOOT_PID,
         '  if [ -z "$BR_PID" ] || ! kill -0 "$BR_PID" 2>/dev/null; then',
         "    setsid /bin/sh %s >> %s 2>&1 </dev/null &" % (BOOT_SH, BOOT_LOG),
+        "    echo $! > %s" % BOOT_PID,
         "  fi",
         "fi",
         HOOK_END,
@@ -402,7 +439,6 @@ def _ensure_low_prio_cpuset(text):
     lines = (text or "").splitlines()
     for i, ln in enumerate(lines):
         if ln.strip() == marker:
-            # 找到该 if ... fi 块末尾
             j = i + 1
             while j < len(lines) and lines[j].strip() != "fi":
                 j += 1
@@ -461,11 +497,11 @@ def _read_remote(path):
 
 def _write_remote(path, content, mode=None):
     b = _b64(content)
-    cmd = "printf '%%s' %s | base64 -d > %s.tmp && cat %s.tmp > %s && rm -f %s.tmp" % (
-        _q(b), _q(path), _q(path), _q(path), _q(path))
+    tmp = path + ".tmp"
+    cmd = "printf '%%s' %s | base64 -d > %s" % (_q(b), _q(tmp))
     if mode:
-        cmd += " && chmod %s %s" % (mode, _q(path))
-    cmd += " && echo WROTE"
+        cmd += " && chmod %s %s" % (mode, _q(tmp))
+    cmd += " && mv -f %s %s && echo WROTE" % (_q(tmp), _q(path))
     ok, o, e = mcu_mod.ssh_ok(cmd, timeout=60)
     return ok and "WROTE" in (o or ""), (o or e).strip()
 

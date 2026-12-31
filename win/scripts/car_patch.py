@@ -603,7 +603,7 @@ def _probe(ids, profile=None, _cleanup_rounds=0):
     for gid in lib_ids:
         for i, p in enumerate(_eff_patches(gid, prof)):
             n = len(p["new"]) // 2
-            lines.append("printf 'BT %%s %%s %%s\\n' %s %d \"$(od -An -tx1 -j %d -N %d %s "
+            lines.append("printf 'BT %%s %%s %%s\\n' %s %d \"$(od -An -v -tx1 -j %d -N %d %s "
                          "2>/dev/null | tr -d ' \\n')\""
                          % (gid, i, p["off"], n, FILES[p["var"]]["copy"]))
     if "noelon" in ids:
@@ -613,8 +613,8 @@ def _probe(ids, profile=None, _cleanup_rounds=0):
                      "&& echo x; done | wc -l | tr -d ' ')\"" % " ".join(NOELON_SVCS))
         lines.append("printf 'NK %%s\\n' \"$([ -f %s ] && echo 1)\"" % NE_STUB)
         for _, base, _o, new in ODIN_FILES:
-            lines.append("printf 'NO %%s %%s %%s\\n' %s \"$(grep -c '%s' %s/%s 2>/dev/null)\" "
-                         "\"$(grep -c '%s' %s 2>/dev/null)\""
+            lines.append("printf 'NO %%s %%s %%s\\n' %s \"$(grep -c '%s' %s/%s 2>/dev/null || echo 0)\" "
+                         "\"$(grep -c '%s' %s 2>/dev/null || echo 0)\""
                          % (base, new, ODIN_W, base, new,
                             [x[0] for x in ODIN_FILES if x[1] == base][0]))
     lines.append("echo __MI0__")
@@ -778,10 +778,12 @@ def _state_lib(gid, d, enabled_groups=None):
 def _state_noelon(d):
     n = int(d.get("n_stub") or 0)
     total = int(d.get("n_target") or 0)
+    # 检查实际生效路径 /opt/odin/...（orig）是否含封堵串，而不是只查 /home 持久副本（cur）：
+    # 避免 bind-mount 失败误报 on，或车机重启清挂载后因 /home 副本仍在而长期误报 partial
     odin_done = True
     for _, base, _o, _n in ODIN_FILES:
-        cur, orig = d["no"].get(base, ("0", "0"))
-        if (cur or "0") in ("0", ""):
+        _cur, orig = d["no"].get(base, ("0", "0"))
+        if (orig or "0") in ("0", ""):
             odin_done = False
     if total > 0 and n >= total and odin_done:
         st = "on"
@@ -879,13 +881,14 @@ def apply_lib(gid, restart=True):
         _invalidate_layout()
         mcu_mod._DYN_CACHE.clear()
 
-    # 副本不存在才从原版复制（之后一直复用同一份，六组叠加）
+    # 副本不存在才从原版原子复制（用 && + .tmp && mv，避免磁盘满留下半截副本）
     ens = ["mkdir -p /home/tesla/car-menu"]
     for var in vars_:
         f = FILES[var]
-        ens.append("[ -f %s ] || { cp -f %s %s && chmod 644 %s; }"
-                   % (f["copy"], f["path"], f["copy"], f["copy"]))
-    ok, o, e = ssh_ok("; ".join(ens), timeout=180)
+        tmp = f["copy"] + ".tmp"
+        ens.append("[ -f %s ] || { cp -f %s %s && chmod 644 %s && mv -f %s %s; }"
+                   % (f["copy"], f["path"], tmp, tmp, tmp, f["copy"]))
+    ok, o, e = ssh_ok(" && ".join(ens), timeout=180)
     steps.append({"step": "准备副本（%s）" % " / ".join(vars_), "ok": ok,
                   "detail": (o or e).strip()[:200]})
     if not ok:
@@ -1008,11 +1011,13 @@ def revert_lib(gid):
         steps.append({"step": "本构建安全跳过 %d 项" % len(skipped), "ok": True,
                       "detail": _skipped_summary(skipped, limit=200)})
 
-    # 其它组的状态先探测（用于判断共享字节是否仍被别的组需要）
+    # 其它组的状态先探测并补算重定位（用于判断共享字节是否仍被别的组需要）
     others = [x for x in ALL_IDS if KINDS[x] == "lib" and x != gid]
     d2, _ = _probe(others) if others else ({"bt": {}}, "")
     if d2 is None:
         d2 = {"bt": {}}
+    elif others and d2.get("sz"):
+        d2, _ = _reloc_if_unknown(others, d2)
     enabled_groups = _enabled_groups_state()
 
     cmds = []
@@ -1071,14 +1076,17 @@ def revert_lib(gid):
             steps.append({"step": "保留 %s 挂载" % var, "ok": True,
                           "detail": "还有其它组、A 区 GUI 守卫或摄像头全放开在用这份副本"})
             continue
-        # 先停用这份库的服务（进程还映射着 → umount EBUSY），再逐层卸（含 -l 兜底）
-        svcs_using = sorted({FILES[v]["svc"] for v in vars_})
-        for _sv in svcs_using:
-            ssh_ok("sv stop %s 2>/dev/null; sleep 1; echo stopped" % _sv, timeout=30)
+        # 只停用当前这份库对应的服务（避免多库循环里重复停其它服务），卸载成功才删副本
+        ssh_ok("sv stop %s 2>/dev/null; sleep 1; echo stopped" % f["svc"], timeout=30)
         uok, udet = mcu_mod._umount_all(f["path"])
-        ok, o, e = ssh_ok("rm -f %s; echo cleaned" % f["copy"], timeout=60)
+        if uok:
+            ok, o, e = ssh_ok("rm -f %s; echo cleaned" % f["copy"], timeout=60)
+            detail = ("%s；%s" % (udet, (o or e).strip()))[:200]
+        else:
+            ok = False
+            detail = ("%s（卸载未完成，保留副本防孤儿挂载）" % udet)[:200]
         steps.append({"step": "卸载并清理 %s" % var, "ok": uok and ok,
-                      "detail": ("%s；%s" % (udet, (o or e).strip()))[:200]})
+                      "detail": detail})
 
     for svc in sorted({FILES[v]["svc"] for v in vars_}):
         ok, o, e = ssh_ok("sv restart %s 2>/dev/null || sv start %s 2>/dev/null; sleep 5; sv status %s 2>/dev/null | head -1"
@@ -1137,6 +1145,7 @@ def apply_noelon():
                   + " ".join(_q(x) for x in stub_lines)
                   + " > " + NE_STUB)
     script = (
+        "if [ -w " + XPIN + " ]; then echo 0 > " + XPIN + " 2>/dev/null || true; fi; "
         "mkdir -p /var/lib/mcu-root-utils/no_elon; "
         + write_stub + "; chmod 755 " + NE_STUB + "; "
         "for s in " + svcs + "; do [ -f /etc/sv/$s/run ] && ( grep -q '" + NE_MARK +
@@ -1163,18 +1172,24 @@ def apply_noelon():
     ens = ["mkdir -p %s" % ODIN_W]
     for orig, base, old, new in ODIN_FILES:
         copy = "%s/%s" % (ODIN_W, base)
+        # 若已挂载则先卸载再从原件复制，避免自拷贝报错或叠层挂载
+        ens.append("( ! awk -v t=%s '$2==t' /proc/mounts 2>/dev/null | grep -q . || umount %s 2>/dev/null || umount -l %s 2>/dev/null || true )"
+                   % (orig, orig, orig))
         ens.append("cp -f %s %s && chmod 644 %s" % (orig, copy, copy))
         ens.append("sed -i 's/%s/%s/' %s" % (old.replace(".", "\\."), new, copy))
         ens.append("grep -c '%s' %s" % (new, copy))
-    ok, o, e = ssh_ok("; ".join(ens), timeout=120)
+    ok, o, e = ssh_ok(" && ".join(ens), timeout=120)
     steps.append({"step": "改写 odin 三个网络脚本", "ok": ok,
                   "detail": (o or e).strip().splitlines()[-1][:80] if ok else (e or "")[:120]})
 
     if ok:
-        mounts = " && ".join("mount --bind %s/%s %s" % (ODIN_W, b, orig)
-                             for orig, b, _o, _n in ODIN_FILES)
-        ok2, o2, e2 = ssh_ok(mounts + "; sv restart odin-engine 2>/dev/null; echo ok", timeout=90)
-        steps.append({"step": "bind-mount odin 脚本并重启 odin-engine", "ok": ok2,
+        mounts = " && ".join(
+            "( awk -v t=%s '$2==t' /proc/mounts 2>/dev/null | grep -q . || mount --bind %s/%s %s )"
+            % (orig, ODIN_W, b, orig)
+            for orig, b, _o, _n in ODIN_FILES
+        )
+        ok2, o2, e2 = ssh_ok(mounts + " && { sv restart odin-engine 2>/dev/null || true; echo ok; }", timeout=90)
+        steps.append({"step": "bind-mount odin 脚本并重启 odin-engine", "ok": ok2 and "ok" in (o2 or ""),
                       "detail": (o2 or e2).strip()[-120:]})
 
     st = status(["noelon"])
@@ -1190,17 +1205,33 @@ def apply_noelon():
 def revert_noelon():
     steps = []
     svcs = " ".join(NOELON_SVCS)
+    # 仅卸载确实挂了 noelon 桩的 run 文件（避免误卸 A 区 hermes-livestream/run）
     ok, o, e = ssh_ok("sh -c " + _q(
-        "for s in %s; do umount /etc/sv/$s/run 2>/dev/null; sv restart $s 2>/dev/null; done; echo done"
-        % svcs), timeout=180)
-    steps.append({"step": "恢复后台服务（卸桩并重启）", "ok": ok, "detail": (o or e).strip()[-80:]})
-    cmds = ["umount %s 2>/dev/null" % orig for orig, _b, _o, _n in ODIN_FILES]
-    cmds += ["rm -f %s/%s" % (ODIN_W, b) for _o2, b, _o, _n in ODIN_FILES]
-    ok, o, e = ssh_ok("; ".join(cmds) + "; sv restart odin-engine 2>/dev/null; echo done",
-                      timeout=120)
-    steps.append({"step": "恢复 odin 三个脚本", "ok": ok, "detail": (o or e).strip()[-80:]})
-    _note_group("noelon", False)
-    return {"ok": True, "msg": "已恢复后台服务与 odin 脚本", "steps": steps}
+        "for s in %s; do "
+        "  if [ -f /etc/sv/$s/run ] && grep -q '%s' /etc/sv/$s/run 2>/dev/null; then "
+        "    i=0; while [ $i -lt 5 ] && awk -v t=/etc/sv/$s/run '$2==t' /proc/mounts 2>/dev/null | grep -q .; do "
+        "      umount /etc/sv/$s/run 2>/dev/null || umount -l /etc/sv/$s/run 2>/dev/null; i=$((i+1)); "
+        "    done; "
+        "    sv restart $s 2>/dev/null || true; "
+        "  fi; "
+        "done; echo done"
+        % (svcs, NE_MARK)), timeout=180)
+    steps.append({"step": "恢复后台服务（卸桩并重启）", "ok": ok and "done" in (o or ""), "detail": (o or e).strip()[-80:]})
+    odin_cmds = []
+    for orig, b, _o, _n in ODIN_FILES:
+        odin_cmds.append(
+            "i=0; while [ $i -lt 5 ] && awk -v t=%s '$2==t' /proc/mounts 2>/dev/null | grep -q .; do "
+            "umount %s 2>/dev/null || umount -l %s 2>/dev/null; i=$((i+1)); done; "
+            "if ! awk -v t=%s '$2==t' /proc/mounts 2>/dev/null | grep -q .; then rm -f %s/%s; fi"
+            % (orig, orig, orig, orig, ODIN_W, b)
+        )
+    ok2, o2, e2 = ssh_ok("; ".join(odin_cmds) + "; sv restart odin-engine 2>/dev/null || true; echo done",
+                         timeout=120)
+    steps.append({"step": "恢复 odin 三个脚本", "ok": ok2 and "done" in (o2 or ""), "detail": (o2 or e2).strip()[-80:]})
+    allok = all(s["ok"] for s in steps)
+    if allok:
+        _note_group("noelon", False)
+    return {"ok": allok, "msg": "已恢复后台服务与 odin 脚本" if allok else "恢复后台服务/odin 存在失败步骤", "steps": steps}
 
 
 def _q(s):

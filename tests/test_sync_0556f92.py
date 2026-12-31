@@ -56,8 +56,8 @@ class TestSync0556f92LvmFiles(unittest.TestCase):
         tpl = os.path.join(MAC_DIR, "lvm", "ssh_agent.sh")
         with open(tpl, "rb") as f:
             t = f.read()
-        # 模板含 MaxStartups/MaxSessions 及 revwatch 蜂窝路由守卫后 7555 B，仍低于 8192 字节（16 扇区）硬上限
-        self.assertEqual(len(t), 7555)
+        # 模板含 MaxStartups/MaxSessions、cpuset/low_prio_ui 及 revwatch 守卫后 7950 B，仍低于 8192 字节（16 扇区）硬上限
+        self.assertEqual(len(t), 7950)
         self.assertLessEqual(len(t), 8192)
         txt = t.decode("utf-8")
         self.assertIn('REV_HOSTS=""', txt)

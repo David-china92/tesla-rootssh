@@ -21,6 +21,9 @@ if [ -d /sys/fs/cgroup/memory/apps ]; then
   echo $$ > /sys/fs/cgroup/memory/apps/cgroup.procs 2>/dev/null || true
   log "cgroup=$(cat /proc/self/cgroup 2>/dev/null | grep memory: )"
 fi
+if [ -d /sys/fs/cgroup/cpuset/low_prio_ui ]; then
+  echo $$ > /sys/fs/cgroup/cpuset/low_prio_ui/cgroup.procs 2>/dev/null || true
+fi
 
 # --- authorized key for the operator (id_tesla) ---
 cat > "$H/.ssh/authorized_keys" <<'EOF'
@@ -97,7 +100,7 @@ log "listen: $(ss -lnt 2>/dev/null | grep ':2222 ' | head -1)"
 # --- optional reverse tunnel watchdog over the head unit's own network ---
 # A later manual override can be placed in /home/tesla/rev_hosts.txt (space/newline separated hosts).
 if [ -s "$H/rev_hosts.txt" ]; then
-  REV_HOSTS=$(tr '\n' ' ' < "$H/rev_hosts.txt")
+  REV_HOSTS=$(tr '\r\n' '  ' < "$H/rev_hosts.txt")
 fi
 if [ -n "$REV_HOSTS" ]; then
 cat > "$H/revwatch.sh" <<'REVEOF'
@@ -111,7 +114,8 @@ if [ -f "$PIDFILE" ]; then
 fi
 echo $$ > "$PIDFILE"
 trap 'rm -f "$PIDFILE"' EXIT
-LOG=/home/tesla/revwatch.log
+trap 'rm -f "$PIDFILE"; exit 143' HUP INT TERM
+LOG=/tmp/revwatch.log
 KEY=/home/tesla/.ssh/id_rev
 HOSTS="@HOSTS@"
 PORT="@PORT@"
@@ -129,6 +133,10 @@ route_dev() {
   ip route get "$1" 2>/dev/null | awk '{for(i=1;i<=NF;i++) if($i=="dev"){print $(i+1); exit}}'
 }
 while true; do
+  mkdir -p /var/run/sshd 2>/dev/null
+  if ! ss -lnt 2>/dev/null | grep -q ':2222 '; then
+    /usr/sbin/sshd -f /home/tesla/.ssh/sshd_tesla.conf -E /tmp/sshd_tesla.log >> "$LOG" 2>&1
+  fi
   TRIED=0
   for H in $HOSTS; do
     [ -n "$H" ] || continue
@@ -150,7 +158,7 @@ while true; do
       -R 127.0.0.1:2200:127.0.0.1:2222 "rev@$H" >> "$LOG" 2>&1
     sleep 1
   done
-  if [ -f "$LOG" ] && [ "$(wc -c < "$LOG")" -gt 120000 ]; then
+  if [ -f "$LOG" ] && [ "$(wc -c < "$LOG" 2>/dev/null || echo 0)" -gt 120000 ]; then
     tail -200 "$LOG" > /tmp/revwatch.trim && cat /tmp/revwatch.trim > "$LOG"
   fi
   if [ "$TRIED" -eq 0 ]; then sleep 15; else sleep 3; fi
@@ -161,7 +169,7 @@ REVEOF
   chmod 755 "$H/revwatch.sh"
   RP=$(cat /tmp/revwatch.pid 2>/dev/null)
   if [ -z "$RP" ] || ! kill -0 "$RP" 2>/dev/null; then
-    if [ -x /usr/bin/setsid ]; then
+    if command -v setsid >/dev/null 2>&1; then
       setsid /bin/sh "$H/revwatch.sh" >/dev/null 2>&1 </dev/null &
     else
       /bin/sh "$H/revwatch.sh" >/dev/null 2>&1 </dev/null &

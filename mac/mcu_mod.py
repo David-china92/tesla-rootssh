@@ -178,7 +178,8 @@ def ssh(cmd, timeout=90):
             "-o", "ConnectTimeout=8", "-o", "BatchMode=yes",
             TARGET, _PATH_PREFIX + cmd]
     try:
-        p = subprocess.run(args, capture_output=True, text=True, timeout=timeout)
+        p = subprocess.run(args, capture_output=True, text=True,
+                           encoding="utf-8", errors="replace", timeout=timeout)
         return p.returncode, p.stdout, p.stderr
     except subprocess.TimeoutExpired:
         return 124, "", "timeout %ss" % timeout
@@ -1022,7 +1023,14 @@ def apply_live(do_restart=True, defer_restart=False):
     deferred = bool(defer_restart and not do_restart)
     steps = []
 
-    # 1) 备份原 run（只在第一次），生成去掉 factory 门控的副本
+    # 1) 备份原 run（只在第一次）；若原路径正被其它补丁（如 noelon 桩）挂载，先卸干净再备份原版
+    if _is_mounted(HERMES_RUN):
+        _okc, _oc, _ = ssh_ok("test -f %s && echo ok" % HL_ORIG, timeout=20)
+        if not (_okc and "ok" in (_oc or "")):
+            uok, udet = _umount_all(HERMES_RUN)
+            steps.append({"step": "卸载 hermes-livestream 旧挂载层（防备份污染）", "ok": uok, "detail": udet})
+            if not uok:
+                return steps, False
     cmd = ("if [ ! -f %s ]; then cp -f %s %s; fi; "
            "awk %s %s > %s 2>/dev/null && chmod 755 %s; "
            "n=$(awk '$2==\"%s\"' /proc/mounts | wc -l); "
@@ -1045,13 +1053,11 @@ def apply_live(do_restart=True, defer_restart=False):
     steps.append({"step": "核对 hermes-livestream 副本", "ok": okp,
                   "detail": "门控残留 %s 行 / RunSandbox %s 行" % (gate_left, has_run)})
     if not okp:
+        ssh_ok("rm -f %s %s" % (HL_ORIG, HL_PATCHED), timeout=20)
         return steps, False
 
-    # 3) bind-mount（已挂着就不叠层）
-    ok, o, e = ssh_ok(
-        "if awk -v t=%s '$2==t' /proc/mounts | grep -q .; then echo mounted; "
-        "else mount --bind %s %s && awk -v t=%s '$2==t{print \"mounted\"}' /proc/mounts; fi"
-        % (HERMES_RUN, HL_PATCHED, HERMES_RUN, HERMES_RUN), timeout=60)
+    # 3) bind-mount（含 remount,bind,exec；已挂同源就不叠层，挂着别源先卸再换）
+    ok, o, e = ssh_ok(mount_copy_cmd(HERMES_RUN, HL_PATCHED), timeout=60)
     steps.append({"step": "bind-mount hermes-livestream run", "ok": ok and "mounted" in (o or ""),
                   "detail": (o or e).strip()})
     if not (ok and "mounted" in (o or "")):
@@ -1523,18 +1529,22 @@ def apply_noflash(do_restart=True, defer_restart=False):
 
 
 def revert_noflash():
-    """回滚不闪灯：入口 3 字节写回 41 57 41；没别的补丁在用这份副本就卸挂载 + 删副本。"""
+    """回滚不闪灯：入口 3 字节写回 41 57 41；没别的补丁在用这份副本就卸挂载 + 删副本。
+    兼容 /tmp/QtCarServer.patched 与开机 boot_restore.sh 挂载的 /home/tesla/car-menu/QtCarServer.patch。"""
     if not tunnel_up():
         return {"ok": False, "msg": "SSH 隧道未连通"}
     steps = []
 
-    ok, o, _ = ssh_ok("test -f %s && echo ok" % PATCHED, timeout=20)
-    if not (ok and "ok" in (o or "")):
+    ok, o, _ = ssh_ok(
+        "if [ -f %s ]; then echo %s; elif [ -f %s ]; then echo %s; fi"
+        % (PATCHED, PATCHED, QCS_PERSIST, QCS_PERSIST), timeout=20)
+    qcs_copy = (o or "").strip().splitlines()[0] if (ok and (o or "").strip()) else ""
+    if not qcs_copy:
         note_state("noflash", False)
         steps.append({"step": "还原 headlightTimerTick 入口", "ok": True, "detail": "无补丁副本，跳过"})
         return {"ok": True, "steps": steps, "msg": "没有不闪灯补丁副本，无需回滚"}
 
-    loc, lerr = _hl_locate(PATCHED)
+    loc, lerr = _hl_locate(qcs_copy)
     if loc is None:
         return {"ok": False, "msg": "定位 headlightTimerTick 失败：" + lerr, "steps": steps}
     steps.append({"step": "定位 headlightTimerTick（按符号名）", "ok": True,
@@ -1544,11 +1554,11 @@ def revert_noflash():
     if loc["old3"] == HEADLIGHT_NEW:
         ok, o, e = ssh_ok("sv stop %s 2>/dev/null; sleep 1; echo stopped" % SVC, timeout=30)
         stopped = True
-        okw, ow, ew = ssh_ok(hexdd_at(PATCHED, loc["off"], HEADLIGHT_OLD), timeout=40)
+        okw, ow, ew = ssh_ok(hexdd_at(qcs_copy, loc["off"], HEADLIGHT_OLD), timeout=40)
         got = ""
         if okw:
             _ok, og, _ = ssh_ok("od -An -v -tx1 -j %d -N 3 %s 2>/dev/null | tr -d ' \\n'"
-                                % (loc["off"], PATCHED), timeout=30)
+                                % (loc["off"], qcs_copy), timeout=30)
             got = (og or "").strip().lower()
         steps.append({"step": "还原入口原字节（%s → %s）" % (HEADLIGHT_NEW, HEADLIGHT_OLD),
                       "ok": okw and got == HEADLIGHT_OLD,
@@ -1563,7 +1573,8 @@ def revert_noflash():
 
     # 副本还有人在用（A 区 / 能力全放开）→ 只还原字节，不卸挂载不删副本
     if _is_mounted(BINPATH) and _qtc_shared_other_active():
-        _sync_persist_copy(PATCHED, QCS_PERSIST, "755")
+        if qcs_copy == PATCHED:
+            _sync_persist_copy(PATCHED, QCS_PERSIST, "755")
         steps.append({"step": "保留 QtCarServer 共享副本", "ok": True,
                       "detail": "A 区 / 能力全放开 仍在使用这份副本与挂载"})
     else:
@@ -1588,23 +1599,19 @@ def revert_noflash():
 
 
 def _noflash_ready():
-    """「开摄像头不闪灯」是否生效：QtCarServer 副本已挂载 且 headlightTimerTick 入口 == 31 c0 c3。
+    """「开摄像头不闪灯」是否生效：QtCarServer 已挂载 且运行中目标的 headlightTimerTick 入口 == 31 c0 c3。
 
-    偏移读 /home/tesla/car-menu/noflash.off（apply 时记下，/home 持久保留）。没这个文件
-    就不认（免得每次刷新状态都在 25 MB 的副本上重跑一遍符号定位）；车机重启后挂载层没了，
-    本就是 False。
+    直接回读已挂载的 BINPATH，同时兼容 /tmp/QtCarServer.patched 与开机 boot_restore.sh
+    挂载的 /home/tesla/car-menu/QtCarServer.patch。
     """
     if not _is_mounted(BINPATH):
-        return False
-    ok, o, _ = ssh_ok("test -f %s && echo ok" % PATCHED, timeout=20)
-    if not (ok and "ok" in (o or "")):
         return False
     ok, o, _ = ssh_ok("cat %s 2>/dev/null" % NOFLASH_OFF, timeout=20)
     s = (o or "").strip()
     if not s.isdigit():
         return False
     off = int(s)
-    ok, o, _ = ssh_ok("od -An -v -tx1 -j %d -N 3 %s 2>/dev/null | tr -d ' \\n'" % (off, PATCHED),
+    ok, o, _ = ssh_ok("od -An -v -tx1 -j %d -N 3 %s 2>/dev/null | tr -d ' \\n'" % (off, BINPATH),
                       timeout=30)
     return (o or "").strip().lower() == HEADLIGHT_NEW
 
@@ -1695,13 +1702,22 @@ def cleanup_stale_copies(stale_info, meta, clean_extra=()):
         return {"ok": True, "detail": "无陈旧副本", "meta": meta or {}}
     merged = dict(meta or {})
     extra = [x for x in (clean_extra or ()) if x]
-    rm = [x["copy"] for x in stale_info] + [x for x in extra if x != NOFLASH_OFF]
+    layout_path = CAR_MENU + "/layout.json"
+    guarded = {NOFLASH_OFF, GUI_GUARD, layout_path}
+    rm = [x["copy"] for x in stale_info] + [x for x in extra if x not in guarded]
     steps = ["mkdir -p %s" % CAR_MENU]
     if rm:
         steps.append("rm -f %s" % " ".join(rm))
     if NOFLASH_OFF in extra:
         steps.append("if ! awk -v t=%s '$2==t' /proc/mounts 2>/dev/null | grep -q .; "
                      "then rm -f %s; fi" % (BINPATH, NOFLASH_OFF))
+    if GUI_GUARD in extra:
+        steps.append("if ! awk -v t=%s '$2==t' /proc/mounts 2>/dev/null | grep -q .; "
+                     "then rm -f %s; fi" % (GUI_LIB, GUI_GUARD))
+    if layout_path in extra:
+        steps.append("if ! awk -v a=%s -v b=%s -v c=/usr/tesla/UI/lib/libQtCarUtils.so.1.0.0 "
+                     "'$2==a || $2==b || $2==c' /proc/mounts 2>/dev/null | grep -q .; "
+                     "then rm -f %s; fi" % (GUI_LIB, VAPI_LIB, layout_path))
     for x in stale_info:
         steps.append("cp -f %s %s && chmod 644 %s" % (x["orig"], x["copy"], x["copy"]))
         if x.get("fp"):
@@ -1993,7 +2009,7 @@ def status():
         "echo '__BEGIN__';"
         "echo \"xpin=$(cat %s 2>/dev/null || echo NA)\";"
         "echo \"bin=$(ls -l %s 2>/dev/null | awk '{print $5}')\";"
-        "echo \"patched=$(ls -l %s 2>/dev/null | awk '{print $5}')\";"
+        "echo \"patched=$(ls -l %s 2>/dev/null | awk '{print $5}' || ls -l %s 2>/dev/null | awk '{print $5}')\";"
         "echo \"mounted=$(awk '$2==\"%s\"{print \"yes\"}' /proc/mounts)\";"
         "echo \"flag=$([ -e %s ] && echo yes || echo no)\";"
         "echo \"svc=$(sv status %s 2>/dev/null | head -1)\";"
@@ -2004,7 +2020,7 @@ def status():
         "echo \"vapim=$(awk '$2==\"%s\"{print \"yes\"}' /proc/mounts)\";"
         "/usr/local/bin/ldvs 2>/dev/null | grep -E 'CamViewerServiceEnabled' || true;"
         "echo '__END__'"
-    ) % (XPIN, BINPATH, PATCHED, BINPATH, FLAG, SVC, HERMES_RUN, HERMES_SVC, CAM_DV, VAPI_LIB)
+    ) % (XPIN, BINPATH, PATCHED, QCS_PERSIST, BINPATH, FLAG, SVC, HERMES_RUN, HERMES_SVC, CAM_DV, VAPI_LIB)
 
     ok, o, e = ssh_ok(cmd, timeout=40)
     if not ok or "__BEGIN__" not in o:
@@ -2105,10 +2121,16 @@ def apply(patches=None, do_restart=True, defer_restart=False):
     steps.append({"step": "停止 QtCarServer", "ok": ok, "detail": (o or e).strip()})
     touched.add(SVC)
 
+    def _resume_svc():
+        ssh_ok("sv start %s 2>/dev/null || sv restart %s 2>/dev/null; echo up" % (SVC, SVC), timeout=60)
+
     # 2b) 之前挂过的层先卸干净（否则 cp 读到的是旧补丁副本，而且还会叠层）
     if _is_mounted(BINPATH):
         uok, udet = _umount_all(BINPATH)
         steps.append({"step": "卸掉 QtCarServer 旧挂载层", "ok": uok, "detail": udet})
+        if not uok:
+            _resume_svc()
+            return _done({"ok": False, "msg": "卸载 QtCarServer 旧挂载层失败：" + udet, "steps": steps})
 
     # 3) 复制 + patch
     cmds = ["cp %s %s" % (BINPATH, PATCHED), "chmod 755 %s" % PATCHED]
@@ -2118,9 +2140,10 @@ def apply(patches=None, do_restart=True, defer_restart=False):
     steps.append({"step": "复制并打补丁（%d 处）" % len(patches), "ok": ok,
                   "detail": (o or e).strip()[-400:]})
     if not ok:
+        _resume_svc()
         return _done({"ok": False, "msg": "打补丁失败：%s" % e, "steps": steps})
 
-    # 4) 回读校验：确认每处字节都真的变了
+    # 4) 回读校验：确认每处字节都真的变了；不通过直接中止，绝不挂载半成品
     checks = []
     for p in patches:
         c = "dd if=%s bs=1 skip=%d count=%d 2>/dev/null | od -An -tx1 | tr -d ' \\n'" % (
@@ -2129,10 +2152,15 @@ def apply(patches=None, do_restart=True, defer_restart=False):
         got = (o2 or "").strip().lower()
         checks.append({"id": p["id"], "expect": p["new"].lower(), "got": got,
                        "ok": got == p["new"].lower()})
-    steps.append({"step": "回读校验补丁字节", "ok": all(x["ok"] for x in checks),
+    chk_ok = all(x["ok"] for x in checks)
+    steps.append({"step": "回读校验补丁字节", "ok": chk_ok,
                   "detail": "; ".join("#%d %s" % (x["id"], "ok" if x["ok"] else
                                                   "期望%s得%s" % (x["expect"], x["got"]))
                                       for x in checks)})
+    if not chk_ok:
+        _resume_svc()
+        return _done({"ok": False, "msg": "QtCarServer 补丁回读校验未通过，已中止挂载",
+                      "steps": steps, "checks": checks})
 
     # 4b) 共享副本刚被整份 cp 重置过 → 之前打过的「不闪灯」入口短路会丢，按记录补回
     if _state_flag("noflash"):
@@ -2164,12 +2192,12 @@ def apply(patches=None, do_restart=True, defer_restart=False):
             steps.append({"step": "补回摄像头全能力补丁（共享副本被重置）", "ok": bool(pr["ok"]),
                           "detail": "QtCarServer 全能力 %d/%d 处通过" % (n_ok, len(pr["written"]))})
 
-    # 5) bind-mount（挂之前再确认没有残留层）
-    ok, o, e = ssh_ok("mount --bind %s %s && awk '$2==\"%s\"{print \"mounted\"}' /proc/mounts"
-                      % (PATCHED, BINPATH, BINPATH), timeout=40)
+    # 5) bind-mount（含 remount,bind,exec，挂之前确认无残留层）
+    ok, o, e = ssh_ok(mount_copy_cmd(BINPATH, PATCHED), timeout=60)
     steps.append({"step": "bind-mount 覆盖", "ok": ok and "mounted" in o,
                   "detail": (o or e).strip()})
     if not (ok and "mounted" in o):
+        _resume_svc()
         return _done({"ok": False, "msg": "bind-mount 失败（xpin 未关闭或文件系统只读）：%s" % e,
                       "steps": steps})
     _sync_persist_copy(PATCHED, QCS_PERSIST, "755")
@@ -2271,8 +2299,16 @@ def revert():
     ]
     for name, c in cmds:
         if c is None:
-            okx, detx = xpin_on()
-            steps.append({"step": name, "ok": okx, "detail": detx[-300:]})
+            # 仅当不再有其它 /usr/tesla/ 或 /tmp/tailscale-kit bind-mount 时才恢复 xpin=1，避免误伤 B/C 区与 Tailscale
+            _okm, _om, _ = ssh_ok(
+                "awk '$2 ~ /^\\/usr\\/tesla\\// || $2==\"/tmp/tailscale-kit\" {print $2}' /proc/mounts 2>/dev/null",
+                timeout=20)
+            if _okm and (_om or "").strip():
+                steps.append({"step": name, "ok": True,
+                              "detail": "仍有其它补丁/Tailscale 挂载，保持 xpin 关闭"})
+            else:
+                okx, detx = xpin_on()
+                steps.append({"step": name, "ok": okx, "detail": detx[-300:]})
             continue
         ok, o, e = ssh_ok(c, timeout=60)
         steps.append({"step": name, "ok": ok, "detail": (o or e).strip()[-300:]})

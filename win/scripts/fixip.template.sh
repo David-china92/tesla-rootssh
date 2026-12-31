@@ -71,7 +71,8 @@ if [ -f "$PIDFILE" ]; then
 fi
 echo $$ > "$PIDFILE"
 trap 'rm -f "$PIDFILE"' EXIT
-LOG=/home/tesla/revwatch.log
+trap 'rm -f "$PIDFILE"; exit 143' HUP INT TERM
+LOG=/tmp/revwatch.log
 SSH=/usr/bin/ssh
 KEY=/home/tesla/.ssh/id_rev
 CONF=/home/tesla/.ssh/sshd_tesla.conf
@@ -93,7 +94,9 @@ while true; do
   fi
   # 优先用 ARP 表里电脑 MAC 对应的当前 IP，再试常见地址
   CAND=""
-  IPMAC=$(ip neigh 2>/dev/null | awk '$5=="__PC_MAC__" && $NF!="FAILED" && $NF!="INCOMPLETE" {print $1}' | head -1)
+  PC_MAC="__PC_MAC__"
+  IPMAC=""
+  [ -n "$PC_MAC" ] && IPMAC=$(ip neigh 2>/dev/null | awk -v m="$PC_MAC" '$5==m && $NF!="FAILED" && $NF!="INCOMPLETE" {print $1}' | head -1)
   [ -n "$IPMAC" ] && CAND="$IPMAC "
   CAND="$CAND __PC_IPS__ 192.168.137.1"
   TRIED=0
@@ -121,7 +124,7 @@ while true; do
     sleep 1
   done
   # 日志太大就截短
-  if [ -f "$LOG" ] && [ "$(wc -c < "$LOG")" -gt 120000 ]; then
+  if [ -f "$LOG" ] && [ "$(wc -c < "$LOG" 2>/dev/null || echo 0)" -gt 120000 ]; then
     tail -200 "$LOG" > /tmp/revwatch.trim && cat /tmp/revwatch.trim > "$LOG"
   fi
   if [ "$TRIED" -eq 0 ]; then
@@ -133,32 +136,52 @@ done
 EOF
 chmod 755 /home/tesla/revwatch.sh.new
 chown tesla:tesla /home/tesla/revwatch.sh.new
+REV_CHANGED=0
+if [ ! -f /home/tesla/revwatch.sh ] || ! cmp -s /home/tesla/revwatch.sh.new /home/tesla/revwatch.sh 2>/dev/null; then
+  REV_CHANGED=1
+fi
 mv -f /home/tesla/revwatch.sh.new /home/tesla/revwatch.sh
 
+if [ "$REV_CHANGED" = 1 ] && [ -f /tmp/revwatch.pid ]; then
+  OLD_RW=$(cat /tmp/revwatch.pid 2>/dev/null)
+  if [ -n "$OLD_RW" ] && kill -0 "$OLD_RW" 2>/dev/null; then
+    kill "$OLD_RW" 2>/dev/null || true
+    sleep 1
+  fi
+fi
 if [ -f /tmp/revwatch.pid ] && kill -0 "$(cat /tmp/revwatch.pid 2>/dev/null)" 2>/dev/null; then
   log "watchdog already running pid=$(cat /tmp/revwatch.pid)"
 else
-  setsid /bin/sh /home/tesla/revwatch.sh >/home/tesla/revwatch.out 2>&1 </dev/null &
+  setsid /bin/sh /home/tesla/revwatch.sh >/tmp/revwatch.out 2>&1 </dev/null &
   log "watchdog launched pid=$!"
 fi
 sleep 1
 log "sshd2222=$(ss -lnt 2>/dev/null | grep ':2222 ' | head -1)"
 log "done $(date)"
+# 若内核开启 xpin，在启动 tailscale-kit 与 boot_restore 前先安全关闭
+if [ -w /sys/kernel/security/xpin/enforce ]; then
+  echo 0 > /sys/kernel/security/xpin/enforce 2>/dev/null || true
+fi
 # tailscale-kit (installed at /home/tailscale-kit; /home is noexec so use exec bind under /tmp)
 if [ -f /home/tailscale-kit/bin/tailscaled ]; then
   mkdir -p /tmp/tailscale-kit
+  TS_MNT_OK=1
   if ! awk '$2=="/tmp/tailscale-kit"' /proc/mounts 2>/dev/null | grep -q .; then
-    mount --bind /home/tailscale-kit /tmp/tailscale-kit 2>/dev/null
-    mount -o remount,bind,exec,nosuid,nodev /tmp/tailscale-kit 2>/dev/null
+    mount --bind /home/tailscale-kit /tmp/tailscale-kit 2>/dev/null || TS_MNT_OK=0
   fi
-  sh /tmp/tailscale-kit/bin/start-tailscaled.sh >> /tmp/rev_res.txt 2>&1 || true
+  if [ "$TS_MNT_OK" = 1 ] && mount -o remount,bind,exec,nosuid,nodev /tmp/tailscale-kit 2>/dev/null; then
+    setsid /bin/sh /tmp/tailscale-kit/bin/start-tailscaled.sh >> /tmp/rev_res.txt 2>&1 </dev/null &
+  else
+    log "tailscale-kit mount/remount failed"
+  fi
 fi
 # === boot-restore autostart (tesla-rootssh) ===
-# 车机重启后后台按原厂 SHA-256 校验自动重挂补丁（不阻塞 udevd，PID 锁防重入）
+# 车机重启后后台按原厂 SHA-256 校验自动重挂补丁（不阻塞 udevd；立刻写 PID 防 EAP 抢跑）
 if [ -f /home/tesla/car-menu/boot_restore.sh ]; then
   BR_PID=$(cat /tmp/boot_restore.pid 2>/dev/null)
   if [ -z "$BR_PID" ] || ! kill -0 "$BR_PID" 2>/dev/null; then
     setsid /bin/sh /home/tesla/car-menu/boot_restore.sh >> /home/tesla/car-menu/boot_restore.log 2>&1 </dev/null &
+    echo $! > /tmp/boot_restore.pid
   fi
 fi
 # === end boot-restore autostart ===

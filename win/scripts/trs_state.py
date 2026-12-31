@@ -24,27 +24,44 @@ def _ssh_ok(cmd, timeout=40):
     return mcu_mod.ssh_ok(cmd, timeout)
 
 
-def get():
-    ok, o, _ = _ssh_ok("cat %s 2>/dev/null" % STATE)
-    if not ok or not (o or "").strip():
+def _get_strict():
+    """区分「文件不存在」（返回 {}）与「SSH 失败/JSON 损坏」（返回 None），避免瞬时断连清空整份状态。"""
+    ok, o, _ = _ssh_ok(
+        "if [ -f %s ]; then cat %s; else echo __TRS_MISSING__; fi" % (STATE, STATE)
+    )
+    if not ok:
+        return None
+    s = (o or "").strip()
+    if s == "__TRS_MISSING__" or not s:
         return {}
     try:
-        d = json.loads(o)
-        return d if isinstance(d, dict) else {}
+        d = json.loads(s)
+        return d if isinstance(d, dict) else None
     except Exception:
-        return {}
+        return None
+
+
+def get():
+    d = _get_strict()
+    return d if isinstance(d, dict) else {}
 
 
 def put(d):
     s = json.dumps(d, ensure_ascii=False, separators=(",", ":"))
     b = base64.b64encode(s.encode("utf-8")).decode("ascii")
-    ok, o, e = _ssh_ok("mkdir -p /home/tesla && printf '%%s' '%s' | base64 -d > %s && echo ok"
-                       % (b, STATE), timeout=30)
+    tmp = STATE + ".tmp"
+    ok, o, e = _ssh_ok(
+        "mkdir -p /home/tesla && printf '%%s' '%s' | base64 -d > %s && mv -f %s %s && echo ok"
+        % (b, tmp, tmp, STATE),
+        timeout=30,
+    )
     return ok and "ok" in (o or "")
 
 
 def set_flag(name, on):
-    d = get()
+    d = _get_strict()
+    if d is None:
+        return False
     if on:
         d[name] = 1
     else:
@@ -53,7 +70,9 @@ def set_flag(name, on):
 
 
 def group(gid, on):
-    d = get()
+    d = _get_strict()
+    if d is None:
+        return False
     g = d.get("groups") or []
     if not isinstance(g, list):
         g = []
@@ -66,7 +85,9 @@ def group(gid, on):
 
 
 def set_sr(side):
-    d = get()
+    d = _get_strict()
+    if d is None:
+        return False
     if side:
         d["sr"] = int(side)
     else:

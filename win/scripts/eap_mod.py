@@ -63,8 +63,10 @@ CONF="$D/eap.conf"
 ORIG="$D/original.properties"
 PIDF="%EAP_PID%"
 SNAP="/tmp/eap.snap.$$"
+ORIGTMP="/tmp/eap.orig.$$"
 SDV="/usr/local/bin/sdv"
 LDVS="%LDVS%"
+EAP_KEY_RE='^(%EAP_ALL_KEYS%),'
 [ -f "$D/disabled" ] && exit 0
 
 trim() {
@@ -77,13 +79,21 @@ record_orig() {
   [ -s "$ORIG" ] && return 0
   # 先写临时文件；只有真的读到内容才落盘（ldvs 读空时不能留下 0 字节的 original.properties，
   # 否则 revert 无法还原原值；每 5 秒的 keepalive 也会一直白写）
-  TMP="/tmp/eap.orig.$$"
+  TMP="$ORIGTMP"
   : > "$TMP"
   if [ -s "$SNAP" ]; then
-    while IFS=, read -r k v _rest; do [ -n "$k" ] && echo "$k=$v" >> "$TMP"; done < "$SNAP"
+    while IFS=, read -r k v _rest; do
+      case "$k" in
+        %EAP_RESTORE_CASE%) echo "$k=$v" >> "$TMP" ;;
+      esac
+    done < "$SNAP"
   else
-    "$LDVS" 2>/dev/null | grep -E '^(VAPI_autopilot|FEATURE_[A-Za-z0-9_]+|GUI_actuallySmartSummonAvailable|GUI_useAutopark2),' \\
-        | while IFS=, read -r k v _rest; do [ -n "$k" ] && echo "$k=$v" >> "$TMP"; done
+    "$LDVS" 2>/dev/null | grep -E "$EAP_KEY_RE" \\
+        | while IFS=, read -r k v _rest; do
+            case "$k" in
+              %EAP_RESTORE_CASE%) echo "$k=$v" >> "$TMP" ;;
+            esac
+          done
   fi
   if [ -s "$TMP" ]; then
     mv -f "$TMP" "$ORIG"
@@ -159,22 +169,24 @@ vapi_guard() {  # $1 = 当前读到的 VAPI_autopilot 值
 
 once() {
   # boot_restore.sh 正在挂载补丁（含 summon）期间暂停本轮，避免未挂好前抢写 VAPI_autopilot 触发重启
-  BR_PID=$(cat /tmp/boot_restore.pid 2>/dev/null)
-  if [ -n "$BR_PID" ] && kill -0 "$BR_PID" 2>/dev/null; then
-    return 0
+  if [ "${EAP_IGNORE_BOOT_LOCK:-0}" != "1" ]; then
+    BR_PID=$(cat /tmp/boot_restore.pid 2>/dev/null)
+    if [ -n "$BR_PID" ] && kill -0 "$BR_PID" 2>/dev/null; then
+      return 0
+    fi
   fi
-  # 每轮只调一次 ldvs 抓快照（过滤出关心的键），避免每个开关重复全量导出拖高 QtCarDvServer CPU
-  "$LDVS" 2>/dev/null | grep -E '^(VAPI_autopilot|FEATURE_[A-Za-z0-9_]+|GUI_actuallySmartSummonAvailable|GUI_useAutopark2),' > "$SNAP"
+  # 每轮只调一次 ldvs 抓快照（精确过滤 10 个 EAP 键，避免扫描全车数百个 FEATURE_* 拖高 CPU）
+  "$LDVS" 2>/dev/null | grep -E "$EAP_KEY_RE" > "$SNAP"
   if [ ! -s "$SNAP" ]; then
     rm -f "$SNAP"
     # QtCarDvServer 刚重启/尚未就绪时跳过本轮，避免空读误消耗 VAPI 退避次数或无效刷 sdv
     return 0
   fi
   record_orig
-  # 1) VAPI_autopilot：Enhanced / SelfDriving 不动，其它写 Enhanced(2)（带退避）
+  # 1) VAPI_autopilot：仅在读到非空值时执行退避守护，避免半就绪空读误耗退避次数
   getdv VAPI_autopilot
   v="$_dv"
-  vapi_guard "$v"
+  [ -n "$v" ] && vapi_guard "$v"
   # 2) 必选 EAP 开关
   for kv in %EAP_FEATURES%; do
     k=${kv%%=*}; val=${kv#*=}
@@ -196,7 +208,8 @@ once() {
 
 case "$1" in
   --once)
-    trap 'rm -f "$SNAP"' EXIT
+    trap 'rm -f "$SNAP" "$ORIGTMP"' EXIT
+    trap 'rm -f "$SNAP" "$ORIGTMP"; exit 143' HUP INT TERM
     once ;;
   *)
     if [ -f "$PIDF" ]; then
@@ -207,7 +220,8 @@ case "$1" in
     if [ -d /sys/fs/cgroup/cpuset/low_prio_ui ]; then
       echo $$ > /sys/fs/cgroup/cpuset/low_prio_ui/cgroup.procs 2>/dev/null || true
     fi
-    trap 'rm -f "$PIDF" "$SNAP"' EXIT
+    trap 'rm -f "$PIDF" "$SNAP" "$ORIGTMP"' EXIT
+    trap 'rm -f "$PIDF" "$SNAP" "$ORIGTMP"; exit 143' HUP INT TERM
     while true; do
       [ -f "$D/disabled" ] && exit 0
       once
@@ -241,11 +255,21 @@ def _features_str():
     return " ".join("%s=%s" % (k, v) for k, v in EAP_FEATURES)
 
 
+def _all_eap_keys():
+    keys = ["VAPI_autopilot"]
+    keys.extend(k for k, _ in EAP_FEATURES)
+    keys.extend(k for _opt, k, _ in EAP_OPTIONAL)
+    return keys
+
+
 def _keepalive_rendered():
+    keys_pat = "|".join(_all_eap_keys())
     return (KEEPALIVE.replace("%EAP_DIR%", EAP_DIR)
             .replace("%EAP_PID%", EAP_PID)
             .replace("%LDVS%", LDVS)
-            .replace("%EAP_FEATURES%", _features_str()))
+            .replace("%EAP_FEATURES%", _features_str())
+            .replace("%EAP_ALL_KEYS%", keys_pat)
+            .replace("%EAP_RESTORE_CASE%", keys_pat))
 
 
 def status():
@@ -259,15 +283,17 @@ def status():
         "echo \"hook=$(grep -c '%s' %s 2>/dev/null || echo 0)\";"
         "echo \"pid=$(cat %s 2>/dev/null)\";"
         "P=$(cat %s 2>/dev/null); [ -n \"$P\" ] && kill -0 \"$P\" 2>/dev/null && echo running=yes || echo running=no;"
-        "echo \"vapi=$(%s 2>/dev/null | grep -E '^VAPI_autopilot,' | head -1 | cut -d, -f2)\";"
-        "echo \"summon=$(%s 2>/dev/null | grep -E '^GUI_actuallySmartSummonAvailable,' | head -1 | cut -d, -f2)\";"
-        "echo \"autopark=$(%s 2>/dev/null | grep -E '^GUI_useAutopark2,' | head -1 | cut -d, -f2)\";"
+        "%s 2>/dev/null | awk -F, '"
+        "$1==\"VAPI_autopilot\"{v=$2} "
+        "$1==\"GUI_actuallySmartSummonAvailable\"{s=$2} "
+        "$1==\"GUI_useAutopark2\"{a=$2} "
+        "$1==\"VAPI_autopilotBase\"{b=$2} "
+        "END{printf \"vapi=%%s\\nsummon=%%s\\nautopark=%%s\\nvbase=%%s\\n\",v,s,a,b}';"
         "echo \"vretry=$(cat %s/.vapi.retry 2>/dev/null)\";"
         "echo \"vgaveup=$([ -f %s/.vapi.gaveup ] && echo yes || echo no)\";"
-        "echo \"vbase=$(%s 2>/dev/null | grep -E '^VAPI_autopilotBase,' | head -1 | cut -d, -f2)\";"
         "echo __E__"
     ) % (EAP_DIR, EAP_SH, EAP_DISABLED, "eap-keepalive", FIXIP,
-         EAP_PID, EAP_PID, LDVS, LDVS, LDVS, EAP_DIR, EAP_DIR, LDVS)
+         EAP_PID, EAP_PID, LDVS, EAP_DIR, EAP_DIR)
     ok, o, e = ssh_ok(cmd, timeout=40)
     if not ok or "__B__" not in (o or ""):
         return {"ok": False, "msg": "读取车机状态失败：%s" % (e or "无输出")}
@@ -315,7 +341,7 @@ def _install_autostart_hook():
         "    setsid /bin/sh %s >>%s 2>&1 </dev/null &\n"
         "  fi\n"
         "fi\n"
-        "%s"
+        "%s\n"
         % (HOOK_BEGIN, EAP_DIR, EAP_SH, EAP_PID, EAP_SH, EAP_LOG, HOOK_END)
     )
     awk_prog = (
@@ -340,9 +366,9 @@ def _install_autostart_hook():
         "&& cat /tmp/fixip.sh.tmp > %s "
         "&& rm -f /tmp/fixip.sh.tmp /tmp/eap.hook.tmp "
         "&& echo inserted; "
-        "else printf '%%s' %s | base64 -d >> %s && echo appended; fi"
+        "else printf '#!/bin/sh\\n' > %s && printf '%%s' %s | base64 -d >> %s && chmod 755 %s && echo appended; fi"
         % (FIXIP, _q(HOOK_BEGIN), FIXIP, FIXIP, _q(_b64(block)),
-           _q(awk_prog), FIXIP, FIXIP, _q(_b64(block)), FIXIP)
+           _q(awk_prog), FIXIP, FIXIP, FIXIP, _q(_b64(block)), FIXIP, FIXIP)
     )
     ok, o, e = ssh_ok(cmd, timeout=30)
     return ok, (o or e).strip()
@@ -371,13 +397,13 @@ def apply(do_autostart=True):
         "  i=0; while [ $i -lt 30 ] && kill -0 \"$P\" 2>/dev/null; do sleep 0.1 2>/dev/null || sleep 1; i=$((i+1)); done; "
         "fi; rm -f %s" % (EAP_PID, EAP_PID)
     )
-    # 写目录 + keepalive 脚本（base64 避免引号/换行转义坑）；重启用时清掉上次的退避计数
+    # 写目录 + keepalive 脚本（base64 避免引号/换行转义坑）；重启用时清掉上次的退避计数，保留用户已有 eap.conf
     cmd = ("%s; mkdir -p %s && printf '%%s' %s | base64 -d > %s && chmod 755 %s && "
            "rm -f %s %s/.vapi.retry %s/.vapi.next %s/.vapi.gaveup && "
-           "printf '%%s' %s | base64 -d > %s && echo ok"
+           "( [ -f %s ] || printf '%%s' %s | base64 -d > %s ) && echo ok"
            % (stop_cmd, EAP_DIR, _q(_b64(ka)), EAP_SH, EAP_SH, EAP_DISABLED,
               EAP_DIR, EAP_DIR, EAP_DIR,
-              _q(_b64("# no_confirm_ulc=false\nspeed_limit_from_signs=false\n")), EAP_CONF))
+              EAP_CONF, _q(_b64("# no_confirm_ulc=false\nspeed_limit_from_signs=false\n")), EAP_CONF))
     ok, o, e = ssh_ok(cmd, timeout=60)
     steps.append({"step": "写入 eap-keepalive.sh / eap.conf", "ok": ok and "ok" in (o or ""),
                   "detail": (o or e).strip()[-200:]})
@@ -442,18 +468,27 @@ def revert():
         return {"ok": False, "msg": "SSH 隧道未连通"}
     steps = []
 
+    # 先置 disabled 再停 keepalive 并等待退出（必要时 kill -9），防止在途 once() 竞态覆盖还原结果
     ok, o, e = ssh_ok(
-        "P=$(cat %s 2>/dev/null); [ -n \"$P\" ] && kill \"$P\" 2>/dev/null; rm -f %s; echo stopped"
-        % (EAP_PID, EAP_PID), timeout=30)
+        "mkdir -p %s && : > %s; "
+        "P=$(cat %s 2>/dev/null); "
+        "if [ -n \"$P\" ] && kill -0 \"$P\" 2>/dev/null; then "
+        "  kill \"$P\" 2>/dev/null || true; "
+        "  i=0; while [ $i -lt 5 ] && kill -0 \"$P\" 2>/dev/null; do sleep 1; i=$((i+1)); done; "
+        "  kill -0 \"$P\" 2>/dev/null && grep -qa 'eap-keepalive' \"/proc/$P/cmdline\" 2>/dev/null && kill -9 \"$P\" 2>/dev/null || true; "
+        "fi; rm -f %s; echo stopped"
+        % (EAP_DIR, EAP_DISABLED, EAP_PID, EAP_PID), timeout=30)
     steps.append({"step": "停止 eap-keepalive", "ok": ok, "detail": (o or e).strip()})
 
-    # 还原原始值（VAPI_autopilot 的 ldvs 读出来是枚举名，sdv 写回要数值：Basic=4/Enhanced=2/SelfDriving=3）
+    # 仅还原 EAP 管理的 10 个键（不碰其它 FEATURE_*，避免误冲用户/A区配置与超时）
+    keys_case = "|".join(_all_eap_keys())
     restore_sh = (
         "while IFS='=' read -r k v; do [ -n \"$k\" ] || continue; "
+        "case \"$k\" in %s) ;; *) continue ;; esac; "
         "if [ \"$k\" = VAPI_autopilot ]; then case \"$v\" in "
-        "Basic) v=4;; Enhanced) v=2;; SelfDriving) v=3;; esac; fi; "
+        "None) v=0;; Highway) v=1;; Basic) v=4;; Enhanced) v=2;; SelfDriving) v=3;; esac; fi; "
         "%s \"$k\" \"$v\" >/dev/null 2>&1; done < %s; echo restored"
-        % (SDV, EAP_ORIG))
+        % (keys_case, SDV, EAP_ORIG))
     ok, o, e = ssh_ok(
         "if [ -f %s ]; then %s; else echo no_orig; fi" % (EAP_ORIG, restore_sh), timeout=90)
     steps.append({"step": "还原 original.properties 原值", "ok": ok, "detail": (o or e).strip()[-300:]})
